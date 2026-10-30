@@ -256,3 +256,10 @@ commit: cecc0ac
 **改动**:新增 `scripts/boot.sh`,把 README 第 2、3 步合成一条命令:CAN 缺才拉起(需要 sudo)、`setup.sh --check`、`capture_cameras.py`、点动离线测试,最后汇总,有失败项退出码为 1;`--no-cam` 跳过相机。不用 `set -e`,保证某项失败时其余项仍跑完。全程不会让臂动。README 和 COMMANDS 已指向它。
 **验证**:`bash -n` 通过;在 can1/can3 已就绪时实跑,4 项全过(未触发 sudo 分支,CAN 缺失时的路径未实测)。
 **以后如何避免**:无。
+
+## 2026-10-30 给 Codex 的合约加夹爪朝向备注
+
+**问题**:用户指出两个夹爪在零位是对向的,使用前需先转 90° 才是夹爪朝外的姿势,抓吐司前要先确定好夹爪位置,需要告诉 Codex。
+**改动**:`physrsi_real/episode.py` 的 `real_contract` 新增 `operator_note` 键。Codex 的用户提示词按协议固定为 `"evaluate task"`,不能改(改了就不是同一评测条件),任务信息只能经 `robodojo_contract` 工具返回,所以加在合约里。离线测试 20/20 通过。
+**未改**:`config.json` 的 `ready_q` 仍是 J6=0,即臂回准备位时夹爪还没转 90°,需要 Codex 自己先转;是否把转 90° 并入准备位由用户决定。
+**以后如何避免**:给 Codex 的任何额外信息都放进合约,不要动固定提示词。
