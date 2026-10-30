@@ -263,3 +263,8 @@ commit: cecc0ac
 **改动**:`physrsi_real/episode.py` 的 `real_contract` 新增 `operator_note` 键。Codex 的用户提示词按协议固定为 `"evaluate task"`,不能改(改了就不是同一评测条件),任务信息只能经 `robodojo_contract` 工具返回,所以加在合约里。离线测试 20/20 通过。
 **未改**:`config.json` 的 `ready_q` 仍是 J6=0,即臂回准备位时夹爪还没转 90°,需要 Codex 自己先转;是否把转 90° 并入准备位由用户决定。
 **以后如何避免**:给 Codex 的任何额外信息都放进合约,不要动固定提示词。
+
+## 2026-10-30 撤销合约里的夹爪朝向备注
+
+用户决定不靠提示词告诉 Codex,改为把"夹爪转 90°"并入准备位 `ready_q`。已删除 `real_contract` 里的 `operator_note`(离线测试 20/20)。`ready_q` 的 J6 符号待用户现场确认后再改。
+URDF 事实:joint6 轴为 link5 系 +x,限位 ±120°;零位时该轴指向基座 +x(夹爪朝向),所以 J6 是绕夹爪自身轴的滚转,不是俯视下的转动。URDF 里没有手指关节,无法从模型推出哪个符号对应"朝外"。

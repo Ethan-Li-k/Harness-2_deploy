@@ -225,9 +225,6 @@ def real_contract(task, cfg):
                     table_z_m=s['table_z_m'], fingertip_offset_m=s['tip_offset_m'],
                     min_distance_between_arms_m=s['min_arm_distance_m']),
                 cameras=dict(names=list(CAMERAS), image='RGB only, 640x480, no depth'),
-                operator_note='At the zero pose the two grippers face each other. Before use, each gripper must first be '
-                              'rotated by 90 degrees to reach the outward-facing posture. Before you start grasping the '
-                              'toast, first settle the gripper position and orientation and confirm it on the camera images.',
                 action_submissions=None, tool_calls=None, wall_timeout_s=None, native_horizon=None,
                 task_definition=task['public_task'], effective_reasoning_limit_seconds=P.REASONING_LIMIT_S,
                 reset='one per assigned ticket; no retry',
