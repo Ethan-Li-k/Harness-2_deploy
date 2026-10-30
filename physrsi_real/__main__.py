@@ -1,0 +1,191 @@
+"""PhysRSI-Eval evaluate(K0) 接真机 ARX X5 双臂。涉及机械臂的命令只能由操作员现场执行, Agent 不得运行。
+
+  python -m physrsi_real cameras                       只读: 三路 RGB 各存一张, 核对相机映射(不连机械臂)
+  python -m physrsi_real codex-check --system S        只做 Codex app-server 握手 + 建线程, 不发 turn、不连机械臂
+  python -m physrsi_real k0 --system S [--repeats 3]   evaluate: 每个 episode 一个全新 Codex 线程, 取平均
+  python -m physrsi_real k0 --system S --fake          同上, 但用假臂 + 灰图演练流程(会消耗模型额度)
+
+S 为 ref/repo/PhysRSI-Eval-code/configs/systems/ 下的名字(如 gpt-6-astra)或一个 system JSON 路径。
+运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定已完成(判成功), Ctrl+C = 中止。
+"""
+import argparse
+import json
+import sys
+import time
+import traceback
+
+import numpy as np
+from PIL import Image
+
+from . import ROOT, URDF
+from physrsi_eval import protocol as P
+from physrsi_eval.__main__ import load_system
+from physrsi_eval.agent import CodexAgent, ReasoningMeter
+from physrsi_eval.util import read_json, write_json
+
+from .episode import RealEpisode, RealToolHost, real_contract
+from .hardware import MAX_JOINT_VEL, Cameras, DualArm, FakeArm, FakeCameras, Keyboard
+from .kinematics import ARMS, DualKinematics
+
+HERE = ROOT / 'physrsi_real'
+HOME_TOL = np.radians(8.0)  # 判定"在零位", 需覆盖 J4 零位静态偏差(右臂约 6°)
+CHECKLIST = [
+    '两臂基座 1.5 m 半径内无人员、无易碎物',
+    '手放在电源开关 / 急停上',
+    '两臂都停在零位(折叠收拢)',
+    'can1 = 左臂, can3 = 右臂, 已对照实物',
+    '烤面包机未通电(防烫、防误触发)',
+    'config.json 里 table_z_m / tip_offset_m 已按实物核对',
+]
+
+
+def load():
+    cfg = json.loads((HERE / 'config.json').read_text())
+    task = json.loads((HERE / 'task.json').read_text())
+    return cfg, task
+
+
+def joint_limits_deg():
+    sys.path.insert(0, str(ROOT / 'scripts'))
+    from arx_readonly_check import ARM_MODELS, ARM_TYPE
+    return ARM_MODELS[ARM_TYPE].doc_limits_deg
+
+
+def slow_move(robot, kin, cfg, kb, q_goal, opening, label, joint_band=True):
+    """大范围慢速移动(回准备位 / 回零), 先做路径校验, 再等操作员按 y。返回是否执行完成。"""
+    q_now = robot.q()
+    goal = {arm: np.asarray(q_goal, float) for arm in ARMS}
+    reason = kin.check_path(q_now, goal, joint_band=joint_band)
+    if reason:
+        raise RuntimeError(f'{label} 路径校验未通过: {reason}')
+    duration = max(cfg['slow_move_min_s'], max(np.abs(goal[a] - q_now[a]).max() for a in ARMS) / MAX_JOINT_VEL)
+    if kb.ask(f'\n{label}: 双臂将用 {duration:.1f} s 移动(只校验高度和两臂间距, 不检查与物体碰撞)。'
+              f'清空路径后按 y, n 取消', 'yn') != 'y':
+        return False
+    kb.estop.clear()
+    if robot.move(goal, {arm: opening for arm in ARMS}, duration, kb) == 'estop':
+        print('  已急停, 臂保持当前位置')
+        return False
+    return True
+
+
+def run_episode(system, task, kin, robot, cams, kb, contract, folder):
+    """一次 evaluate episode, 流程同 physrsi_eval.loop.run_round(Context), 只是没有仿真进程。"""
+    episode = RealEpisode(task, kin, robot, cams, kb, folder / 'client')
+    host = RealToolHost(task, episode, contract)
+    prompt, tools = P.tool_specs('Context')
+    agent = CodexAgent(system, folder / 'agent')
+    try:
+        agent.start_thread(tools)
+        meter = ReasoningMeter(P.REASONING_LIMIT_S)
+        print(f'\n=== {folder.name}: Codex 开始(空格急停, g 判定完成) ===', flush=True)
+        status = agent.run_turn(prompt, host, meter, system['revision_window_s'])
+        if status == 'failed':  # 客户端 / 服务故障, 不是 agent 的决定: 本 episode 作废, 续跑时重来
+            raise RuntimeError('agent turn failed; see agent/events.jsonl')
+        if not host.closed:
+            host.close('actor_completed')
+        write_json(folder / 'agent' / 'reasoning-budget.json', meter.snapshot())
+        return host.receipt
+    finally:
+        agent.close()
+
+
+def k0(args):
+    cfg, task = load()
+    system = load_system(args.system)
+    task['public_task']['robot_and_action_contract'].update(model=system['model'], effort=system['effort'])
+    root = ROOT / cfg['runs_dir'] / (system['name'] + ('-fake' if args.fake else '')) / task['task_id'] / 'K0'
+    kin = DualKinematics(cfg, str(URDF), joint_limits_deg())
+    contract = real_contract(task, cfg)
+    with Keyboard() as kb:
+        if not args.fake:
+            for item in CHECKLIST:
+                if kb.ask(f'  [确认] {item} ? y 继续 / n 退出', 'yn') != 'y':
+                    sys.exit('未确认, 退出。没有连接机械臂。')
+        cams = FakeCameras(cfg) if args.fake else Cameras(cfg)
+        try:
+            robot = FakeArm() if args.fake else DualArm(cfg)
+            try:
+                q = robot.q()
+                if any(np.abs(q[a]).max() > HOME_TOL for a in ARMS):
+                    raise RuntimeError('连接时不在零位: ' + str({a: np.round(np.degrees(v), 1).tolist() for a, v in q.items()}))
+                print('从阻尼切到位置保持(3 s, 原地不动) ...')
+                robot.move(q, dict(robot.opening), 3.0, kb)
+                rows = []
+                for i in range(1, args.repeats + 1):
+                    folder = root / f'r{i}'
+                    receipt = read_json(folder / 'client' / 'receipt.json')
+                    if receipt is None:
+                        if folder.exists():
+                            folder.rename(folder.with_name(f'{folder.name}.void-{int(time.time())}'))
+                        kb.ask(f'\n[{folder.name}] 复位场景(吐司、烤面包机摆好; 夹爪里有吐司请先接住)后按 y', 'y')
+                        if not slow_move(robot, kin, cfg, kb, cfg['ready_q'], 1.0, '张开夹爪并回准备位'):
+                            raise RuntimeError('未回到准备位, 中止')
+                        kb.clear()
+                        receipt = run_episode(system, task, kin, robot, cams, kb, contract, folder)
+                    print(f'  {folder.name}: success={receipt["native_success"]} reason={receipt["termination_reason"]} '
+                          f'actions={receipt["native_control_steps"]}')
+                    rows.append(receipt)
+                summary = dict(task_id=task['task_id'], system=system['name'], repeats=rows,
+                               mean_score=sum(r['score'] for r in rows) / len(rows),
+                               successes=sum(bool(r['native_success']) for r in rows), judge='human')
+                write_json(root / 'summary.json', summary)
+                print(json.dumps({k: v for k, v in summary.items() if k != 'repeats'}, ensure_ascii=False, indent=1))
+                slow_move(robot, kin, cfg, kb, np.zeros(6), 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False)
+            except BaseException:
+                traceback.print_exc()
+                robot.hold()
+                if kb.ask('\n异常, 臂已保持当前位置。h = 慢速回零, x = 阻尼退出(先托住两臂)', 'hx') == 'h':
+                    slow_move(robot, kin, cfg, kb, np.zeros(6), 0.0, '回零', joint_band=False)
+                raise
+            finally:
+                robot.close()
+        finally:
+            cams.close()
+
+
+def cameras(args):
+    """只读: 三路 RGB 各取一帧, 存单图 + 横向拼图, 用于核对 cam_left_wrist / cam_right_wrist 映射。"""
+    cfg, _ = load()
+    out = ROOT / 'data' / 'camera_check' / ('physrsi_' + time.strftime('%Y%m%d_%H%M%S'))
+    out.mkdir(parents=True)
+    cams = Cameras(cfg)
+    try:
+        images = cams.grab()
+    finally:
+        cams.close()
+    for name, img in images.items():
+        Image.fromarray(img).save(out / f'{name}.png')
+        print(f'{name} ({cfg["cameras"][name]["serial"]}): {img.shape[1]}x{img.shape[0]}')
+    Image.fromarray(np.concatenate(list(images.values()), axis=1)).save(out / 'overview.png')
+    print(f'已保存到 {out}')
+
+
+def codex_check(args):
+    """只握手 + 建线程(带 4 个工具), 不发 turn, 不消耗模型推理。"""
+    system = load_system(args.system)
+    folder = ROOT / 'runs_real' / 'codex-check' / time.strftime('%Y%m%d_%H%M%S')
+    agent = CodexAgent(system, folder)
+    try:
+        thread = agent.start_thread(P.tool_specs('Context')[1])
+    finally:
+        agent.close()
+    print(f'Codex app-server OK: model={system["model"]} effort={system["effort"]} thread={thread}')
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='physrsi_real', description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('cameras')
+    sub.add_parser('codex-check').add_argument('--system', required=True)
+    p = sub.add_parser('k0')
+    p.add_argument('--system', required=True)
+    p.add_argument('--repeats', type=int, default=3)
+    p.add_argument('--fake', action='store_true', help='假臂 + 灰图, 不连硬件')
+    args = parser.parse_args()
+    {'cameras': cameras, 'codex-check': codex_check, 'k0': k0}[args.command](args)
+
+
+if __name__ == '__main__':
+    main()

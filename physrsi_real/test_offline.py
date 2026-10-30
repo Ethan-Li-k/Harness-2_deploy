@@ -1,0 +1,168 @@
+"""离线测试: 假臂 + 灰图 + 假键盘, 不连硬件、不调模型。
+
+    conda activate arx5
+    python -m physrsi_real.test_offline
+"""
+import json
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+import numpy as np
+
+from . import URDF
+from .__main__ import joint_limits_deg, load
+from .episode import RealEpisode, RealToolHost, real_contract
+from .hardware import FakeArm, FakeCameras
+from .kinematics import ARMS, DualKinematics, mat_to_quat, quat_to_mat
+
+CFG, TASK = load()
+KIN = DualKinematics(CFG, str(URDF), joint_limits_deg())
+READY = {a: np.array(CFG['ready_q']) for a in ARMS}
+results = []
+
+
+def check(name, ok, detail=''):
+    results.append(ok)
+    print(f'[{"ok" if ok else "FAIL"}] {name}' + (f'  {detail}' if detail else ''))
+
+
+class FakeKeyboard:
+    def __init__(self, answer='n'):
+        self.estop, self.goal, self.answer = threading.Event(), threading.Event(), answer
+
+    def ask(self, prompt, choices):
+        return self.answer
+
+
+def new_host(q0=READY, answer='n'):
+    robot, kb = FakeArm({a: v.copy() for a, v in q0.items()}), FakeKeyboard(answer)
+    robot.opening = {a: 1.0 for a in ARMS}
+    episode = RealEpisode(TASK, KIN, robot, FakeCameras(CFG), kb, Path(tempfile.mkdtemp()) / 'client')
+    return RealToolHost(TASK, episode, real_contract(TASK, CFG)), robot, kb
+
+
+def packet(reply):
+    return json.loads(reply['contentItems'][0]['text'])
+
+
+def action(pkt, dl=(0, 0, 0), dr=(0, 0, 0), closed=False, rid=None, steps=5):
+    target = {}
+    for arm, d in (('left', dl), ('right', dr)):
+        e = pkt['current_eef'][arm]
+        target[arm] = dict(position=(np.asarray(e['position']) + d).tolist(), quaternion_wxyz=e['quaternion_wxyz'],
+                           gripper_closed=closed)
+    return dict(request_id=rid or pkt['request_id'], mode='eef', reason='test move', steps=steps, target=target)
+
+
+def test_rotations():
+    rng = np.random.default_rng(0)
+    errs = []
+    for _ in range(200):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        q = q if q[0] >= 0 else -q
+        errs.append(np.abs(mat_to_quat(quat_to_mat(q)) - q).max())
+    check('四元数 <-> 旋转矩阵往返', max(errs) < 1e-9, f'max err {max(errs):.1e}')
+
+
+def test_fk_matches_sdk():
+    """自写 URDF 正解与 SDK forward_kinematics 的位移一致(SDK 输出系原点不在 base_link, 所以比位移)。"""
+    import bimanual
+    from arx_readonly_check import ARM_TYPE
+    rng = np.random.default_rng(1)
+    p0_sdk = np.asarray(bimanual.forward_kinematics(np.zeros(6), type=ARM_TYPE))[:3]
+    p0 = KIN.fk['left'].matrix(np.zeros(6))[:3, 3]
+    err = 0
+    for _ in range(20):
+        q = rng.uniform(KIN.lo, KIN.hi)
+        d_sdk = np.asarray(bimanual.forward_kinematics(q, type=ARM_TYPE))[:3] - p0_sdk
+        d = KIN.fk['left'].matrix(q)[:3, 3] - p0
+        err = max(err, np.linalg.norm(d - d_sdk))
+    check('URDF 正解与 SDK 正解位移一致(关节方向约定相同)', err < 2e-3, f'max err {err * 1000:.2f} mm')
+
+
+def test_paths():
+    zero = {a: np.zeros(6) for a in ARMS}
+    check('零位 -> 准备位 路径校验通过', KIN.check_path(zero, READY) is None)
+    check('准备位 -> 零位(回零, 不查关节余量带)通过', KIN.check_path(READY, zero, joint_band=False) is None)
+    check('准备位 -> 零位(查余量带)会被拦', KIN.check_path(READY, zero) is not None)
+    inward = {'left': np.r_[-1.2, READY['left'][1:]], 'right': np.r_[1.2, READY['right'][1:]]}
+    check('两臂 J1 内转相撞会被拦', KIN.check_path(READY, inward) is not None)
+
+
+def test_episode():
+    host, robot, kb = new_host()
+    contract = json.loads(host.call('robodojo_contract', {})['contentItems'][0]['text'])
+    check('contract 为真机描述且无步数上限', contract['native_horizon'] is None and 'real hardware' in contract['robot'])
+    pkt = packet(host.call('robodojo_start', {}))
+    images = [c for c in host.episode.last_observation() if c['type'] == 'inputImage']
+    check('start 返回 3 路图像和 14D 状态', len(images) == 3 and len(pkt['current_state']) == 14)
+
+    reply = host.call('robodojo_act', action(pkt, dl=(0, 0, .03), dr=(.03, 0, 0)))
+    new = packet(reply)
+    dz = new['current_eef']['left']['position'][2] - pkt['current_eef']['left']['position'][2]
+    dx = new['current_eef']['right']['position'][0] - pkt['current_eef']['right']['position'][0]
+    check('合法动作执行, 末端朝目标移动', reply['success'] and dz > .005 and dx > .005, f'左 dz {dz * 100:.1f} cm, 右 dx {dx * 100:.1f} cm')
+    dq = max(np.abs(np.asarray(new['current_state'][i * 7:i * 7 + 6]) - pkt['current_state'][i * 7:i * 7 + 6]).max() for i in (0, 1))
+    check('单步关节变化 <= 0.1 rad', dq <= .1 + 1e-9, f'{dq:.3f} rad')
+    check('每步时长 >= 1 s', min(robot.log) >= 1.0, f'{robot.log}')
+
+    for name, args in [('旧 request_id', action(new, rid=pkt['request_id'])),
+                       ('目标超过 5 cm', action(new, dl=(.06, 0, 0))),
+                       ('reason 含中文', dict(action(new), reason='向前'))]:
+        r = host.call('robodojo_act', args)
+        check(f'拒绝: {name}', not r['success'], r['contentItems'][0]['text'][:60])
+
+    n_before = len(robot.log)
+    r = host.call('robodojo_act', action(new, closed=True))
+    check('夹爪闭合: opening -> 0, 时长 >= 1 s', packet(r)['current_state'][6] == 0 and robot.log[n_before] >= 1.0)
+
+    kb.goal.set()
+    r = host.call('robodojo_act', action(packet(r)))
+    check('按 g: episode 以 native_terminal 成功收尾',
+          host.receipt['native_success'] and host.receipt['termination_reason'] == 'native_terminal'
+          and packet(r)['rollout_finished'])
+    check('收尾后物理工具关闭', not host.call('robodojo_act', action(new))['success'])
+
+
+def test_table_floor():
+    """一路往下压, 指尖到桌面高度下限前必被拦。"""
+    host, robot, _ = new_host()
+    pkt = packet(host.call('robodojo_start', {}))
+    rejected = None
+    for _ in range(60):
+        r = host.call('robodojo_act', action(pkt, dl=(0, 0, -.05), dr=(0, 0, -.05)))
+        if not r['success']:
+            rejected = r['contentItems'][0]['text']
+            break
+        pkt = packet(r)
+    tip_z = min(KIN.fk[a].points(KIN.root[a], robot.q()[a])[:, 2].min() for a in ARMS)
+    check('往下压到桌面前被安全包络拦下', rejected is not None and 'below' in rejected and tip_z >= KIN.z_min - 1e-6,
+          f'最低点 z={tip_z:.3f} m, 下限 {KIN.z_min:.3f} m')
+
+
+def test_estop_and_actor_completed():
+    host, _, kb = new_host()
+    pkt = packet(host.call('robodojo_start', {}))
+    kb.estop.set()
+    host.call('robodojo_act', action(pkt))
+    check('急停: operator_stop, 判失败',
+          host.receipt['termination_reason'] == 'operator_stop' and not host.receipt['native_success'])
+
+    host, _, _ = new_host(answer='y')
+    host.call('robodojo_start', {})
+    host.close('actor_completed')
+    check('agent 结束 turn: 操作员判 y -> 成功', host.receipt['native_success'] and host.receipt['score'] == 1.0)
+
+
+if __name__ == '__main__':
+    test_rotations()
+    test_fk_matches_sdk()
+    test_paths()
+    test_episode()
+    test_table_floor()
+    test_estop_and_actor_completed()
+    print(f'\n{sum(results)}/{len(results)} passed')
+    sys.exit(0 if all(results) else 1)

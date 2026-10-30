@@ -1,0 +1,233 @@
+"""真机版 Episode: 接口与 physrsi_eval.sim.Episode 相同(start / act / finish / last_observation),
+ToolHost 不用改就能驱动它。仿真里由 RoboDojo 判分, 这里由操作员判成功/失败。
+
+终止方式(无步数上限):
+  native_terminal                 操作员按 g 判定完成 -> 成功
+  operator_stop                   操作员按空格急停 -> 失败
+  actor_completed                 agent 自己结束 turn -> 操作员判分
+  effective_reasoning_time_limit  推理时间到 4200 s -> 操作员判分
+"""
+import json
+import uuid
+
+import numpy as np
+from PIL import Image
+
+from physrsi_eval import protocol as P
+from physrsi_eval.sim import ActionRejected, jpeg_url
+from physrsi_eval.tools import ToolHost, text
+from physrsi_eval.util import write_json
+
+from .hardware import step_duration
+from .kinematics import ARMS, mat_to_rotvec, quat_to_mat
+
+CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
+MAX_TRANSLATION_M = 0.05
+MAX_ROTATION_RAD = 0.35
+
+
+def _has_cjk(s):
+    return any('㐀' <= c <= '鿿' or '\U00020000' <= c <= '\U000323af' for c in s)
+
+
+def validate_action(args, request, current_eef):
+    """与 physrsi_eval.sim.validate_action 逐条相同(去掉 scipy 依赖)。"""
+    if not isinstance(args, dict) or args.get('request_id') != request['request_id']:
+        raise ActionRejected('Response must match the current observation request_id')
+    if not isinstance(args.get('reason'), str) or not args['reason'].strip():
+        raise ActionRejected('Brief visible evidence and action purpose are required')
+    if _has_cjk(args['reason']):
+        raise ActionRejected('Public decision text must be written in English')
+    if args.get('mode') != 'eef':
+        raise ActionRejected('Only bounded EEF actions are available')
+    if type(args.get('steps')) is not int or not 1 <= args['steps'] <= 5:
+        raise ActionRejected('Expected 1..5 execution steps')
+    target = args.get('target')
+    if not isinstance(target, dict) or set(target) != set(ARMS):
+        raise ActionRejected('EEF action requires explicit left and right targets')
+    for arm in ARMS:
+        t = target[arm]
+        if not isinstance(t, dict) or set(t) != {'position', 'quaternion_wxyz', 'gripper_closed'}:
+            raise ActionRejected('unexpected arm target fields')
+        p, q = np.asarray(t['position'], float), np.asarray(t['quaternion_wxyz'], float)
+        if p.shape != (3,) or q.shape != (4,) or not np.isfinite(np.r_[p, q]).all():
+            raise ActionRejected('Finite EEF position/quaternion required')
+        if abs(np.linalg.norm(q) - 1) > 1e-4 or type(t['gripper_closed']) is not bool:
+            raise ActionRejected('Unit quaternion and explicit boolean gripper required')
+        if np.linalg.norm(p - np.asarray(current_eef[arm]['position'])) > MAX_TRANSLATION_M + 1e-9:
+            raise ActionRejected('EEF target exceeds 5 cm')
+        old = quat_to_mat(current_eef[arm]['quaternion_wxyz'])
+        if np.linalg.norm(mat_to_rotvec(quat_to_mat(q) @ old.T)) > MAX_ROTATION_RAD + 1e-9:
+            raise ActionRejected('EEF target exceeds 0.35 rad')
+
+
+class RealEpisode:
+    def __init__(self, task, kin, robot, cameras, kb, client_dir):
+        self.task, self.kin, self.robot, self.cameras, self.kb = task, kin, robot, cameras, kb
+        self.client = client_dir
+        self.client.mkdir(parents=True, exist_ok=True)
+        self.history, self.request, self.outcome, self.started = [], None, None, False
+
+    @property
+    def closed(self):
+        return self.outcome is not None
+
+    def start(self):
+        if self.started:
+            raise ActionRejected('assigned episode already started')
+        self.episode_id, self.started = uuid.uuid4().hex, True
+        write_json(self.client / 'reset.json', dict(episode_id=self.episode_id, q=_lists(self.robot.q())))
+        return self._observation()
+
+    def _current_eef(self, q):
+        eef = {}
+        for arm in ARMS:
+            position, quat, rpy = self.kin.eef(arm, q[arm])
+            eef[arm] = dict(position=position.tolist(), quaternion_wxyz=quat.tolist(), rpy_deg=rpy.tolist(),
+                            frame='environment_origin', link='link6',
+                            gripper_opening_command=float(self.robot.opening[arm]))
+        return eef
+
+    def _observation(self, result=None):
+        """字段与仿真观测包相同; step_id 计已执行动作数, 无步数上限所以 max/remaining 为 null。"""
+        q = self.robot.q()
+        images = self.cameras.grab()
+        decision = len(self.history)
+        self.current_eef = self._current_eef(q)
+        finished = result is not None
+        state = np.concatenate([np.r_[q[arm], self.robot.opening[arm]] for arm in ARMS]).tolist()
+        packet = dict(episode_id=self.episode_id, step_id=decision, task=self.task['task_id'], max_episode_steps=None,
+                      instruction=self.task['public_instruction'], remaining_steps=None, current_state=state,
+                      current_eef=self.current_eef, task_context=dict(task_definition=self.task['public_task']),
+                      robot_profile='arx_x5_real', request_id=None if finished else uuid.uuid4().hex,
+                      rollout_finished=finished, result=result,
+                      previous_result=self.history[-1] if self.history else None)
+        self.request = packet
+        write_json(self.client / f'request_{decision:03d}.json', packet)
+        folder = self.client / 'observations' / f'{decision:03d}'
+        folder.mkdir(parents=True, exist_ok=True)
+        content = [dict(type='inputText', text=json.dumps(packet, ensure_ascii=False))]
+        for camera in CAMERAS:
+            Image.fromarray(images[camera]).save(folder / f'{camera}.png')
+            content += [dict(type='inputText', text='camera_id=' + camera),
+                        dict(type='inputImage', imageUrl=jpeg_url(images[camera]))]
+        return content
+
+    def last_observation(self):
+        if not self.started:
+            return []
+        content = [dict(type='inputText', text=json.dumps(self.request, ensure_ascii=False))]
+        folder = self.client / 'observations' / f'{len(self.history):03d}'
+        for camera in CAMERAS:
+            content += [dict(type='inputText', text='camera_id=' + camera),
+                        dict(type='inputImage', imageUrl=jpeg_url(np.asarray(Image.open(folder / f'{camera}.png'))))]
+        return content
+
+    def _end(self, reason):
+        return self._observation(result=self.finish(reason))
+
+    def act(self, args):
+        if not self.started:
+            raise ActionRejected('native action before robodojo_start')
+        if self.closed:
+            raise ActionRejected('native episode is closed')
+        # 急停 / 判定完成的按键可能在模型思考期间按下, 先于动作处理
+        if self.kb.estop.is_set():
+            return self._end('operator_stop')
+        if self.kb.goal.is_set():
+            return self._end('native_terminal')
+        validate_action(args, self.request, self.current_eef)
+        q_now = self.robot.q()
+        q_tgt = self.kin.plan(q_now, args['target'], args['steps'])
+        reason = self.kin.check(q_now, q_tgt)
+        if reason:
+            raise ActionRejected('Safety envelope: ' + reason + '; nothing was executed')
+        opening = {arm: float(not args['target'][arm]['gripper_closed']) for arm in ARMS}
+        duration = step_duration(self.kin, q_now, q_tgt, opening != self.robot.opening)
+        decision = len(self.history)
+        write_json(self.client / f'response_{decision:03d}.json', args)
+        print(f'  #{decision:03d} {duration:.1f}s  {args["reason"][:100]}', flush=True)
+        status = self.robot.move(q_tgt, opening, duration, self.kb)
+        self.history.append(dict(decision=decision, response=args, q_command=_lists(q_tgt), duration_s=duration,
+                                 status=status, terminal=status == 'estop' or self.kb.goal.is_set()))
+        write_json(self.client / 'history.json', self.history)
+        if status == 'estop':
+            return self._end('operator_stop')
+        if self.kb.goal.is_set():
+            return self._end('native_terminal')
+        return self._observation()
+
+    def finish(self, reason):
+        if self.outcome is None:
+            if not self.started:
+                self.outcome = dict(reason=reason, valid=False, native_success=False, native_score=0.0,
+                                    native_control_steps=0, note='episode never started')
+            else:
+                if reason == 'native_terminal':
+                    success = True
+                elif reason == 'operator_stop':
+                    success = False
+                else:
+                    success = self.kb.ask(f'\n[{reason}] 判分: 吐司是否已放入烤面包机? y=成功 n=失败', 'yn') == 'y'
+                self.outcome = dict(reason=reason, valid=True, native_success=success,
+                                    native_score=1.0 if success else 0.0, native_control_steps=len(self.history),
+                                    judge='human')
+            self.outcome['decisions'] = len(self.history)
+            write_json(self.client / 'result.json', self.outcome)
+        return self.outcome
+
+
+def _lists(q):
+    return {arm: np.asarray(v).tolist() for arm, v in q.items()}
+
+
+class RealToolHost(ToolHost):
+    """只改两处: contract 换成真机描述; 收尾原因沿用 episode 的(区分 operator_stop)。"""
+
+    def __init__(self, task, episode, contract):
+        super().__init__('Context', task, episode, 0)
+        self.real_contract = contract
+
+    def contract(self, args):
+        if args != {}:
+            raise ActionRejected('contract takes no arguments')
+        return [text(self.real_contract)]
+
+    def act(self, args):
+        content = self.episode.act(args)
+        if self.episode.closed:
+            self.close(self.episode.outcome['reason'])
+        return content
+
+
+def real_contract(task, cfg):
+    """robodojo_contract 的真机版: 与仿真 public_contract 同样的键, 数值换成真机; 不含任务策略。"""
+    s = cfg['safety']
+    return dict(robot='ARX X5 (2023 model) dual arms, real hardware, one parallel two-finger gripper per arm',
+                frame='shared environment_origin: midpoint between the two arm bases at base height; x forward, '
+                      'y left, z up; both bases are aligned with this frame',
+                arm_base_positions_m={arm: cfg['arms'][arm]['base_xyz_m'] for arm in ARMS},
+                eef_link='link6', gripper_axis='link6 +x', position_unit='metre', orientation='unit quaternion wxyz',
+                gripper_closed='boolean', mode='eef',
+                proprioception='14D: left six measured joint radians and commanded opening, then right six measured '
+                               'joint radians and commanded opening',
+                opening='0 closed, 1 open; commanded opening is not a measured gap or grasp confirmation',
+                action_steps=[1, 5],
+                action_semantics='from the measured joints, `steps` bounded IK iterations toward the fixed EEF target '
+                                 '(task error capped at 2 cm / 0.1 rad and each joint at 0.05 rad per iteration); the '
+                                 'joint change of one action is then capped at %.2f rad and executed in about 1 s. '
+                                 'The target may not be reached in one action.' % s['max_joint_delta_per_action_rad'],
+                max_translation_m=MAX_TRANSLATION_M, max_rotation_rad=MAX_ROTATION_RAD,
+                safety_envelope=dict(
+                    rule='an action is rejected with nothing executed if it would move further into any of these',
+                    joint_limit_band_deg=s['joint_margin_deg'],
+                    min_point_height_m=round(s['table_z_m'] + s['table_clearance_m'], 4),
+                    table_z_m=s['table_z_m'], fingertip_offset_m=s['tip_offset_m'],
+                    min_distance_between_arms_m=s['min_arm_distance_m']),
+                cameras=dict(names=list(CAMERAS), image='RGB only, 640x480, no depth'),
+                action_submissions=None, tool_calls=None, wall_timeout_s=None, native_horizon=None,
+                task_definition=task['public_task'], effective_reasoning_limit_seconds=P.REASONING_LIMIT_S,
+                reset='one per assigned ticket; no retry',
+                terminal='physical actions close when the human judge confirms success, at an operator emergency '
+                         'stop, at the measured reasoning limit, or when you end your turn; the human judge grades '
+                         'success', program_stdio=None)

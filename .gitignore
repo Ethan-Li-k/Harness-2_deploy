@@ -1,0 +1,9 @@
+# 第三方仓库(各自有 .git, 按需重新 clone): ARX SDK 含闭源 .so, PhysRSI-Eval 为外部项目
+ref/repo/
+# 运行产物
+data/
+runs_real/
+Log/
+__pycache__/
+*.pyc
+setup.log

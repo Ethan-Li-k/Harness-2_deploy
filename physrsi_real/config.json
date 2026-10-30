@@ -1,0 +1,24 @@
+{
+ "_说明": "真机工位配置。左臂 can1 / 右臂 can3 按 USB2CAN 序列号固定; 共享环境系原点为两基座连线中点, x 前 y 左 z 上。tip_offset_m 为指尖到 link6 原点沿夹爪方向的距离, 2026-10-30 实测 13 cm (±0.5 cm)。table_z_m 为桌面在基座系下的高度, 2026-10-30 实测桌面比基座低 10 mm (±1 mm), 故为 -0.010。",
+ "arms": {
+  "left": {"can_port": "can1", "base_xyz_m": [0.0, 0.3, 0.0]},
+  "right": {"can_port": "can3", "base_xyz_m": [0.0, -0.3, 0.0]}
+ },
+ "cameras": {
+  "cam_high": {"kind": "orbbec", "serial": "CP28563000VV"},
+  "cam_left_wrist": {"kind": "realsense", "serial": "218622274805"},
+  "cam_right_wrist": {"kind": "realsense", "serial": "218622279615"}
+ },
+ "gripper": {"open": 4.0, "closed": 0.0},
+ "safety": {
+  "table_z_m": -0.010,
+  "table_clearance_m": 0.010,
+  "tip_offset_m": 0.13,
+  "joint_margin_deg": 5.0,
+  "min_arm_distance_m": 0.10,
+  "max_joint_delta_per_action_rad": 0.1
+ },
+ "ready_q": [0.0, 1.2, 1.0, -0.6, 0.0, 0.0],
+ "slow_move_min_s": 6.0,
+ "runs_dir": "runs_real"
+}
