@@ -250,3 +250,9 @@ commit: 无(已 `git init`,但尚无提交)
 - 配置里的高度值写清楚参考系和正负号,量完就更新 `_说明`。
 
 commit: cecc0ac
+
+## 2026-10-30 新增开机自检脚本
+
+**改动**:新增 `scripts/boot.sh`,把 README 第 2、3 步合成一条命令:CAN 缺才拉起(需要 sudo)、`setup.sh --check`、`capture_cameras.py`、点动离线测试,最后汇总,有失败项退出码为 1;`--no-cam` 跳过相机。不用 `set -e`,保证某项失败时其余项仍跑完。全程不会让臂动。README 和 COMMANDS 已指向它。
+**验证**:`bash -n` 通过;在 can1/can3 已就绪时实跑,4 项全过(未触发 sudo 分支,CAN 缺失时的路径未实测)。
+**以后如何避免**:无。

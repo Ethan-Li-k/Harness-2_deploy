@@ -87,4 +87,4 @@ python -m physrsi_real k0 --system gpt-6-astra           # 真机:3 个 episode,
 
 ## 开机流程
 
-见仓库根目录 `README.md`。
+见仓库根目录 `README.md`。一键自检:`bash scripts/boot.sh`(CAN 拉起 + SDK + 相机 + 点动离线测试,不会让臂动)。
