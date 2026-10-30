@@ -268,3 +268,28 @@ commit: cecc0ac
 
 用户决定不靠提示词告诉 Codex,改为把"夹爪转 90°"并入准备位 `ready_q`。已删除 `real_contract` 里的 `operator_note`(离线测试 20/20)。`ready_q` 的 J6 符号待用户现场确认后再改。
 URDF 事实:joint6 轴为 link5 系 +x,限位 ±120°;零位时该轴指向基座 +x(夹爪朝向),所以 J6 是绕夹爪自身轴的滚转,不是俯视下的转动。URDF 里没有手指关节,无法从模型推出哪个符号对应"朝外"。
+
+## 2026-10-30 零位改为 home_q_deg(左 J1=+90°,右 J1=-90°)
+
+**问题**:用户要求把当前折叠姿态设为新零位:can1 `[90, 0.2, 0.5, -3.2, 0.9, -1.1]`,can3 `[-90, 0.3, 0.3, -5.4, -1.5, -4.1]`(度)。
+
+**改动**(软件零位,不改电机编码器零点,FK/IK/限位仍按原关节角)
+- `physrsi_real/config.json`:`arms.left/right` 增加 `home_q_deg`。
+- `physrsi_real/__main__.py`:连接时的"在零位"检查、评测结束回零、异常回零都改用 `home_q_deg`;`slow_move` 支持每臂各自的目标;`--fake` 假臂从新零位起步。
+- `scripts/arx_keyboard_teleop.py`:`h` 回零和 `x` 退出检查按 `--port` 取对应 `home_q_deg`。
+- `scripts/arx_readonly_check.py`:打印读数与零位的偏差;`scripts/boot.sh` 提醒文字改为 J1 ±90°。
+- 测试:`physrsi_real.test_offline` 新增 3 项,23/23 通过;`test_arx_teleop_offline.py` 新增第 18 项(两臂在新零位可退出、J1=0 被判不在零位、回零到 home_q_deg,用时 6.3 s)。
+
+**注意**
+- 随后用户要求准备位也保持 J1=±90°:`ready_q` 改为每臂一组 `{"left": [+π/2, 1.2, 1.0, -0.6, 0, 0], "right": [-π/2, ...]}`,回准备位时底座不再转动。离线测试 24/24 通过。
+- 用户确认实物上 J1=±90° 朝前(朝烤面包机和吐司),之前"基座与环境系同向"的假设是错的。修正:
+  - `config.json` 每臂加 `base_yaw_deg`:左 -90°(基座 x 指向环境 -y),右 +90°(基座 x 指向环境 +y)。
+  - `kinematics.DualKinematics` 的基座变换加入 yaw,末端位姿、IK 目标、高度和两臂间距校验都在正确的环境系下计算。
+  - `episode.real_contract`:frame 描述改为"每个基座相对环境系偏航 arm_base_yaw_deg",新增 `arm_base_yaw_deg` 字段。
+  - 点动末端模式:`w/s a/d` 改为工位方向(前后/左右),按 `base_yaw_deg` 换算到基座系。
+  - 测试:`physrsi_real.test_offline` 25/25(准备位两臂末端都在基座前方 +0.243 m、y 偏移为 0;内转相撞测试改为相对准备位转 1.2 rad);点动测试第 19 项:两臂按 w 末端沿环境 +x 走 0.99 cm,按 a 沿 +y 走 0.99 cm。
+- `base_xyz_m`:两基座在中点左右各 0.3 m(间距 0.6 m),2026-10-30 用户确认为准确值。
+- 真机未执行。
+
+commit: 无
+

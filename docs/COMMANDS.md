@@ -12,6 +12,8 @@ ip -br link | grep can                        # 查看接口(UNKNOWN 状态属�
 
 左臂 = can1,右臂 = can3(按 USB2CAN 序列号固定)。
 
+零位 = `physrsi_real/config.json` 的 `home_q_deg`:左臂 J1≈+90°、右臂 J1≈-90°,其余关节折叠≈0°。连接前把 J1 转到这个角度。
+
 ## 只读检查(连接前臂必须停在零位)
 
 ```bash
@@ -31,7 +33,7 @@ python scripts/arx_keyboard_teleop.py --port can1
 |---|---|
 | `m` | 切换 关节模式 / 末端平移模式 |
 | `1`-`6`,`=` / `-` | 关节模式:选关节,正转 / 反转 |
-| `w/s` `a/d` `r/f` | 末端模式:±x、±y、±z |
+| `w/s` `a/d` `r/f` | 末端模式:前/后、左/右、上/下(工位方向,已按 `base_yaw_deg` 换算) |
 | `[` / `]` | 步长减 / 增(关节 1/2/3/5°,末端 0.5/1/2/5 cm) |
 | `,` / `.` | 夹爪闭 / 开(每次 0.5,范围 0~5) |
 | `p` | 打印状态 |
@@ -81,7 +83,7 @@ python -m physrsi_real k0 --system gpt-6-astra           # 真机:3 个 episode,
 | `g` | 操作员判定吐司已放入:本 episode 判成功并结束 |
 | `Ctrl+C` | 中止:臂保持当前位置,再选 `h` 慢速回零或 `x` 阻尼退出 |
 
-- 每个 episode 开始前,要求复位场景并按 `y`,之后双臂张开夹爪,用 ≥6 s 慢速移到准备位 `ready_q`。
+- 每个 episode 开始前,要求复位场景并按 `y`,之后双臂张开夹爪,用 ≥6 s 慢速移到准备位 `ready_q`(每臂一组,J1 与零位相同:左 +90°、右 -90°)。
 - 每个动作的执行方式:先离线做有界 IK,然后校验关节余量带 5°、所有关键点与指尖不低于桌面 +1 cm、两臂间距 ≥10 cm、单步关节变化 ≤0.1 rad;校验不通过就拒绝,臂不动。每个动作执行约 1 s。
 - 输出在 `runs_real/<system>/toast_into_toaster/K0/r<i>/`(client/ 下是观测、动作、图像和 receipt;agent/ 下是 Codex 事件日志),`summary.json` 记录平均分。中断后重跑同一条命令,已判分的 episode 会跳过。
 

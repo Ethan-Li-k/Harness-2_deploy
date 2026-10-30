@@ -21,7 +21,7 @@ check() {  # check <名称> <命令...>
   if "$@"; then RESULT+=("✓ $name"); else RESULT+=("✗ $name"); fi
 }
 
-echo "提醒: 两台臂应在折叠零位, J1 转回正前方 (折叠时 J1 可自由转动); 本脚本不会让臂动。"
+echo "提醒: 两台臂应在折叠零位, J1 左臂(can1)≈+90°、右臂(can3)≈-90° (见 physrsi_real/config.json home_q_deg; 折叠时 J1 可自由转动); 本脚本不会让臂动。"
 
 # --- 1. USB2CAN 软链 + CAN 网卡 ---
 can_ready() { ip -br link 2>/dev/null | grep -q '^can1 ' && ip -br link 2>/dev/null | grep -q '^can3 '; }

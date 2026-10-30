@@ -6,6 +6,7 @@
 - 一次只执行一步: 运动期间只响应空格(刹停), 其余按键丢弃, 防止长按自动重复排队连续运动。
 - 速度上限决定每步时长(>= 1 s); 从阻尼切到位置保持的第一步原地保持 3 s。
 - 退出走阻尼 -> 断开; 臂不在零位时阻尼会下沉, 所以普通退出要求先回零。
+- 零位取 config.json 的 home_q_deg(软件零位: 左臂 J1=+90°、右臂 J1=-90°), 关节角坐标系不变。
 
 用法 (由人执行):
     conda activate arx5
@@ -41,9 +42,12 @@ MIN_STEP_S, FIRST_HOLD_S, HOME_MIN_S, STOP_S = 1.0, 3.0, 3.0, 0.2
 # 实测桌面比基座低 10 mm (±1 mm), 取 0 即留出约 10 mm 余量。注意 SDK 的 FK 原点在"零位末端"而不是基座,
 # 所以这里改用 URDF 正解(位移已与 SDK 交叉验证一致); 指尖距离与 PhysRSI 共用 config.json, 保证两边同一个数。
 Z_FLOOR = 0.0
-TIP_OFFSET = json.load(open(ROOT / "physrsi_real" / "config.json"))["safety"]["tip_offset_m"]
+_CFG = json.load(open(ROOT / "physrsi_real" / "config.json"))
+TIP_OFFSET = _CFG["safety"]["tip_offset_m"]
+HOME = {a["can_port"]: np.radians(a["home_q_deg"]) for a in _CFG["arms"].values()}  # can 口 -> 回零目标 (rad)
+BASE_YAW = {a["can_port"]: np.radians(a["base_yaw_deg"]) for a in _CFG["arms"].values()}  # 基座 x 相对"前"的偏航
 URDF_FK = ArmFK(str(URDF), TIP_OFFSET)
-HOME_TOL = np.radians(8.0)               # 判定"在零位", 需覆盖 J4 零位静态偏差(右臂约 6°)
+HOME_TOL = np.radians(8.0)               # 判定"在零位": 与 HOME 比, 留给手动摆放的误差
 GRIPPER_RANGE = ARM_MODELS[ARM_TYPE].gripper_range
 GRIPPER_STEP = 0.5
 
@@ -55,7 +59,7 @@ HELP = """
   通用: m 切换模式  [ ] 步长减/增  , . 夹爪闭/开  p 打印状态
         h 慢速回零  空格 刹停  x 退出(需在零位)  X 强制阻尼退出  Ctrl+C 紧急阻尼退出
   关节: 1-6 选关节  = 正转  - 反转
-  末端: w/s ±x  a/d ±y  r/f ±z  (零位折叠时 IK 无解, 先用关节模式把 J2/J3 展开)
+  末端: w/s 前/后  a/d 左/右  r/f 上/下 (工位方向, 按 base_yaw_deg 换到基座系; 零位折叠时 IK 无解, 先用关节模式把 J2/J3 展开)
 """
 
 
@@ -115,8 +119,10 @@ class Keyboard:
 
 
 class Teleop:
-    def __init__(self, arm, kb):
-        self.arm, self.kb = arm, kb
+    def __init__(self, arm, kb, home, base_yaw=0.0):
+        self.arm, self.kb, self.home = arm, kb, np.asarray(home, dtype=float)
+        c, s = np.cos(base_yaw), np.sin(base_yaw)
+        self.env_to_base = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])  # 工位方向(x 前 y 左)-> 基座系
         self.mode, self.joint, self.step_idx = "joint", 0, 0
 
     def q(self) -> np.ndarray:
@@ -162,7 +168,7 @@ class Teleop:
               f"| 末端xyz(cm) {np.round(fk(q)[:3] * 100, 1)} | 夹爪 {self.arm.get_gripper_pos():.2f}")
 
     def go_home(self):
-        q_now, home = self.q(), np.zeros(6)
+        q_now, home = self.q(), self.home
         duration, _ = plan_step(q_now, home, is_home=True)
         print(f"  将用 {duration:.1f} s 回零, 路径不做碰撞检查, 确认路径无障碍后按 y, 其他键取消")
         self.kb.flush()
@@ -184,7 +190,9 @@ class Teleop:
             axis, sign = EE_KEYS[k]
             q_now = self.q()
             pose = fk(q_now)
-            pose[axis] += sign * EE_STEPS[self.step_idx]
+            step = np.zeros(3)
+            step[axis] = sign * EE_STEPS[self.step_idx]
+            pose[:3] += self.env_to_base @ step
             try:
                 q_tgt = np.asarray(bimanual.inverse_kinematics(pose, q_init=q_now, type=ARM_TYPE))
             except ValueError as e:
@@ -209,7 +217,7 @@ class Teleop:
         elif k == "h":
             self.go_home()
         elif k == "x":
-            if np.abs(self.q()).max() <= HOME_TOL:
+            if np.abs(self.q() - self.home).max() <= HOME_TOL:
                 return False
             print("  不在零位, 退出后阻尼会让臂下沉。请先按 h 回零, 或按 X 强制阻尼退出(请先托住臂)")
         elif k == "X":
@@ -229,7 +237,7 @@ def main():
     arm = SingleArm({"can_port": port, "type": ARM_TYPE})
     try:
         with Keyboard() as kb:
-            tele = Teleop(arm, kb)
+            tele = Teleop(arm, kb, HOME[port], BASE_YAW[port])
             print(f"\n从阻尼切到位置保持 ({FIRST_HOLD_S:.0f} s, 原地不动) ...")
             if not arm.set_joint_positions(tele.q(), duration=FIRST_HOLD_S):
                 raise RuntimeError("SDK 拒绝切换到位置保持")

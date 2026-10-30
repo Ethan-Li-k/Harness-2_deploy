@@ -9,6 +9,7 @@ SDK 闭源, 实例化 SingleArm 会使能电机并启动 200 Hz 控制循环, ID
     python scripts/arx_readonly_check.py --port can3   # 右臂
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -20,6 +21,7 @@ sys.path.insert(0, os.path.abspath(SDK_DIR))
 from bimanual import ARM_MODELS, SingleArm  # noqa: E402
 
 ARM_TYPE = 0             # X5 2023, 禁止改成 2
+CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "physrsi_real", "config.json")
 DRIFT_ABORT_RAD = 0.05   # 只读期间关节漂移超过此值说明臂在动(可能在坠落), 立刻阻尼
 # 只读检查判断"读数是否合理": 零位本身就是 J2/J3 的下限, 所以向外放宽容差(编码器误差);
 # 下发运动目标时则要反过来向内留 >= 5° 余量, 见 CLAUDE.md
@@ -29,7 +31,7 @@ SAMPLE_SECONDS, SAMPLE_HZ = 3.0, 10
 CHECKLIST = [
     "基座 1.5 m 半径内无人员、无易碎物",
     "手放在电源开关 / 急停上",
-    "机械臂处于零位附近(折叠收拢, 靠在机械限位上)",
+    "机械臂处于零位附近(折叠收拢, 靠在机械限位上; J1: can1≈+90°, can3≈-90°)",
     "当前只连接/只测这一台臂: {port}",
 ]
 
@@ -84,7 +86,9 @@ def main() -> None:
 
         bad = check_limits(q)
         print("\n读数合理性:", "通过" if not bad else "异常(读数超出物理限位, 先别动) -> " + "; ".join(bad))
-        print("零位时各关节应接近 0°; 偏差大说明零点丢失或 type 选错")
+        home = next(a["home_q_deg"] for a in json.load(open(CONFIG))["arms"].values() if a["can_port"] == port)
+        print("零位 home_q_deg  :", np.asarray(home))
+        print("与零位偏差 (deg) :", np.degrees(q) - home, "(折叠在零位时应都在几度以内; 偏差大说明 J1 没转到位、零点丢失或 type 选错)")
         print("\n请对照实物确认: 读数方向/大小与实际姿态一致后, 再进入运动测试。")
     finally:
         # 不回零: 退出只做阻尼 + 断开, 零位附近阻尼下臂不会坠落
