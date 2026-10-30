@@ -28,11 +28,11 @@ from .hardware import MAX_JOINT_VEL, Cameras, DualArm, FakeArm, FakeCameras, Key
 from .kinematics import ARMS, DualKinematics
 
 HERE = ROOT / 'physrsi_real'
-HOME_TOL = np.radians(8.0)  # 判定"在零位", 需覆盖 J4 零位静态偏差(右臂约 6°)
+HOME_TOL = np.radians(8.0)  # 判定"在零位": 与 config.json 的 home_q_deg 比, 留给手动摆放的误差
 CHECKLIST = [
     '两臂基座 1.5 m 半径内无人员、无易碎物',
     '手放在电源开关 / 急停上',
-    '两臂都停在零位(折叠收拢)',
+    '两臂都停在零位(折叠收拢, 左臂 J1≈+90°、右臂 J1≈-90°, 见 config.json home_q_deg)',
     'can1 = 左臂, can3 = 右臂, 已对照实物',
     '烤面包机未通电(防烫、防误触发)',
     'config.json 里 table_z_m / tip_offset_m 已按实物核对',
@@ -45,6 +45,11 @@ def load():
     return cfg, task
 
 
+def home_q(cfg):
+    """各臂回零目标 (rad)。软件零位, 关节角坐标系不变。"""
+    return {arm: np.radians(cfg['arms'][arm]['home_q_deg']) for arm in ARMS}
+
+
 def joint_limits_deg():
     sys.path.insert(0, str(ROOT / 'scripts'))
     from arx_readonly_check import ARM_MODELS, ARM_TYPE
@@ -52,9 +57,10 @@ def joint_limits_deg():
 
 
 def slow_move(robot, kin, cfg, kb, q_goal, opening, label, joint_band=True):
-    """大范围慢速移动(回准备位 / 回零), 先做路径校验, 再等操作员按 y。返回是否执行完成。"""
+    """大范围慢速移动(回准备位 / 回零), 先做路径校验, 再等操作员按 y。返回是否执行完成。
+    q_goal 为两臂共用的 6 维关节角, 或 {arm: 6 维关节角}。"""
     q_now = robot.q()
-    goal = {arm: np.asarray(q_goal, float) for arm in ARMS}
+    goal = {arm: np.asarray(q_goal[arm] if isinstance(q_goal, dict) else q_goal, float) for arm in ARMS}
     reason = kin.check_path(q_now, goal, joint_band=joint_band)
     if reason:
         raise RuntimeError(f'{label} 路径校验未通过: {reason}')
@@ -97,6 +103,7 @@ def k0(args):
     root = ROOT / cfg['runs_dir'] / (system['name'] + ('-fake' if args.fake else '')) / task['task_id'] / 'K0'
     kin = DualKinematics(cfg, str(URDF), joint_limits_deg())
     contract = real_contract(task, cfg)
+    home = home_q(cfg)
     with Keyboard() as kb:
         if not args.fake:
             for item in CHECKLIST:
@@ -104,10 +111,10 @@ def k0(args):
                     sys.exit('未确认, 退出。没有连接机械臂。')
         cams = FakeCameras(cfg) if args.fake else Cameras(cfg)
         try:
-            robot = FakeArm() if args.fake else DualArm(cfg)
+            robot = FakeArm(home) if args.fake else DualArm(cfg)
             try:
                 q = robot.q()
-                if any(np.abs(q[a]).max() > HOME_TOL for a in ARMS):
+                if any(np.abs(q[a] - home[a]).max() > HOME_TOL for a in ARMS):
                     raise RuntimeError('连接时不在零位: ' + str({a: np.round(np.degrees(v), 1).tolist() for a, v in q.items()}))
                 print('从阻尼切到位置保持(3 s, 原地不动) ...')
                 robot.move(q, dict(robot.opening), 3.0, kb)
@@ -131,12 +138,12 @@ def k0(args):
                                successes=sum(bool(r['native_success']) for r in rows), judge='human')
                 write_json(root / 'summary.json', summary)
                 print(json.dumps({k: v for k, v in summary.items() if k != 'repeats'}, ensure_ascii=False, indent=1))
-                slow_move(robot, kin, cfg, kb, np.zeros(6), 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False)
+                slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False)
             except BaseException:
                 traceback.print_exc()
                 robot.hold()
                 if kb.ask('\n异常, 臂已保持当前位置。h = 慢速回零, x = 阻尼退出(先托住两臂)', 'hx') == 'h':
-                    slow_move(robot, kin, cfg, kb, np.zeros(6), 0.0, '回零', joint_band=False)
+                    slow_move(robot, kin, cfg, kb, home, 0.0, '回零', joint_band=False)
                 raise
             finally:
                 robot.close()

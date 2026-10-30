@@ -130,7 +130,7 @@ class ArmFK:
 
 
 class DualKinematics:
-    """两臂共享环境系: 原点为两基座连线中点(基座高度), x 前 y 左 z 上; 两基座与环境系同向。"""
+    """两臂共享环境系: 原点为两基座连线中点(基座高度), x 前 y 左 z 上; 基座系相对环境系绕 z 转 base_yaw_deg。"""
 
     def __init__(self, cfg, urdf, limits_deg):
         s = cfg['safety']
@@ -138,6 +138,8 @@ class DualKinematics:
         self.root = {}
         for arm in ARMS:
             t = np.eye(4)
+            yaw = np.radians(cfg['arms'][arm]['base_yaw_deg'])
+            t[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
             t[:3, 3] = cfg['arms'][arm]['base_xyz_m']
             self.root[arm] = t
         lim = np.radians(np.asarray(limits_deg, float))

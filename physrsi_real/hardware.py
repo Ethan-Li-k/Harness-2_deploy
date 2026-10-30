@@ -80,7 +80,7 @@ class Keyboard:
 
 
 class DualArm:
-    """两台 SingleArm。连接即进入阻尼(PROTECT), 所以连接前两臂必须停在零位。"""
+    """两台 SingleArm。连接即进入阻尼(PROTECT), 所以连接前两臂必须停在零位(config.json home_q_deg)。"""
 
     def __init__(self, cfg):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
@@ -163,13 +163,20 @@ class Cameras:
 
     @staticmethod
     def _realsense(serial, w, h, fps):
+        import cv2
         import pyrealsense2 as rs
+        # D405 的 640x480 彩色模式虽然在支持列表里, 实测(2026-10-30, 两台都是)一帧都不出, 只有 848x480 能出帧。
+        # 所以按 848x480 取流, 再缩放回约定的 w x h (全视场压缩, 不裁剪)。
+        native_w = 848
         cfg = rs.config()
         cfg.enable_device(serial)
-        cfg.enable_stream(rs.stream.color, w, h, rs.format.rgb8, fps)
+        cfg.enable_stream(rs.stream.color, native_w, h, rs.format.rgb8, fps)
         pipe = rs.pipeline()
         pipe.start(cfg)
-        grab = lambda: np.asanyarray(pipe.wait_for_frames().get_color_frame().get_data()).copy()
+
+        def grab():
+            img = np.asanyarray(pipe.wait_for_frames().get_color_frame().get_data())
+            return cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA) if img.shape[1] != w else img.copy()
         return pipe, grab
 
     @staticmethod

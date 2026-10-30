@@ -12,14 +12,15 @@ from pathlib import Path
 import numpy as np
 
 from . import URDF
-from .__main__ import joint_limits_deg, load
+from .__main__ import HOME_TOL, home_q, joint_limits_deg, load
 from .episode import RealEpisode, RealToolHost, real_contract
 from .hardware import FakeArm, FakeCameras
 from .kinematics import ARMS, DualKinematics, mat_to_quat, quat_to_mat
 
 CFG, TASK = load()
 KIN = DualKinematics(CFG, str(URDF), joint_limits_deg())
-READY = {a: np.array(CFG['ready_q']) for a in ARMS}
+READY = {a: np.array(CFG['ready_q'][a]) for a in ARMS}
+HOME = home_q(CFG)
 results = []
 
 
@@ -84,11 +85,17 @@ def test_fk_matches_sdk():
 
 
 def test_paths():
-    zero = {a: np.zeros(6) for a in ARMS}
-    check('零位 -> 准备位 路径校验通过', KIN.check_path(zero, READY) is None)
-    check('准备位 -> 零位(回零, 不查关节余量带)通过', KIN.check_path(READY, zero, joint_band=False) is None)
-    check('准备位 -> 零位(查余量带)会被拦', KIN.check_path(READY, zero) is not None)
-    inward = {'left': np.r_[-1.2, READY['left'][1:]], 'right': np.r_[1.2, READY['right'][1:]]}
+    check('零位 home_q_deg: 左 J1=+90°, 右 J1=-90°', np.allclose(np.degrees([HOME['left'][0], HOME['right'][0]]), [90, -90]))
+    check('准备位 J1 与零位一致(±90°), 回准备位底座不转', all(np.isclose(READY[a][0], HOME[a][0], atol=1e-3) for a in ARMS))
+    check('零位 -> 准备位 路径校验通过', KIN.check_path(HOME, READY) is None)
+    check('准备位 -> 零位(回零, 不查关节余量带)通过', KIN.check_path(READY, HOME, joint_band=False) is None)
+    check('准备位 -> 零位(查余量带)会被拦', KIN.check_path(READY, HOME) is not None)
+    check('零位本身满足高度和两臂间距', not any(v.any() for v in KIN._violations(HOME)[1:]))
+    check('旧零位(J1=0)不再判为在零位', np.abs(np.zeros(6) - HOME['left']).max() > HOME_TOL)
+    fwd = {a: KIN.eef(a, READY[a])[0] - KIN.root[a][:3, 3] for a in ARMS}
+    check('准备位两臂都朝前(环境 +x)', all(fwd[a][0] > .2 and abs(fwd[a][1]) < 1e-6 for a in ARMS),
+          str({a: np.round(v, 3).tolist() for a, v in fwd.items()}))
+    inward = {'left': np.r_[READY['left'][0] - 1.2, READY['left'][1:]], 'right': np.r_[READY['right'][0] + 1.2, READY['right'][1:]]}
     check('两臂 J1 内转相撞会被拦', KIN.check_path(READY, inward) is not None)
 
 

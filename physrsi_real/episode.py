@@ -205,8 +205,9 @@ def real_contract(task, cfg):
     s = cfg['safety']
     return dict(robot='ARX X5 (2023 model) dual arms, real hardware, one parallel two-finger gripper per arm',
                 frame='shared environment_origin: midpoint between the two arm bases at base height; x forward, '
-                      'y left, z up; both bases are aligned with this frame',
+                      'y left, z up; each base frame is yawed about z by arm_base_yaw_deg relative to this frame',
                 arm_base_positions_m={arm: cfg['arms'][arm]['base_xyz_m'] for arm in ARMS},
+                arm_base_yaw_deg={arm: cfg['arms'][arm]['base_yaw_deg'] for arm in ARMS},
                 eef_link='link6', gripper_axis='link6 +x', position_unit='metre', orientation='unit quaternion wxyz',
                 gripper_closed='boolean', mode='eef',
                 proprioception='14D: left six measured joint radians and commanded opening, then right six measured '
