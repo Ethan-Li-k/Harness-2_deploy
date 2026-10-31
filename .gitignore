@@ -7,3 +7,5 @@ Log/
 __pycache__/
 *.pyc
 setup.log
+
+tmp/

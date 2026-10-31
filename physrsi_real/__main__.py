@@ -3,13 +3,16 @@
   python -m physrsi_real cameras                       只读: 三路 RGB 各存一张, 核对相机映射(不连机械臂)
   python -m physrsi_real codex-check --system S        只做 Codex app-server 握手 + 建线程, 不发 turn、不连机械臂
   python -m physrsi_real k0 --system S [--repeats 3]   evaluate: 每个 episode 一个全新 Codex 线程, 取平均
+  python -m physrsi_real k0 --system S --start home    每个 episode 从零位(折叠)开始, 不先去准备位; 结果存 K0-home/, 不与 K0/ 混算
   python -m physrsi_real k0 --system S --fake          同上, 但用假臂 + 灰图演练流程(会消耗模型额度)
 
 S 为 ref/repo/PhysRSI-Eval-code/configs/systems/ 下的名字(如 gpt-6-astra)或一个 system JSON 路径。
-运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定已完成(判成功), Ctrl+C = 中止。
+运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定已完成(判成功),
+Ctrl+C = 中止(臂原地保持, 再选 h 慢速回零 / x 阻尼退出; 复位期间再按 Ctrl+C 无效, 防止直接进阻尼下沉)。
 """
 import argparse
 import json
+import signal
 import sys
 import time
 import traceback
@@ -75,6 +78,25 @@ def slow_move(robot, kin, cfg, kb, q_goal, opening, label, joint_band=True):
     return True
 
 
+def recover(robot, kin, cfg, kb, home, why):
+    """异常 / Ctrl+C / 回零未完成后的复位: 先原地保持, 再由操作员选慢速回零或阻尼退出, 直到回零成功或选 x。
+    期间屏蔽 Ctrl+C: 连按 Ctrl+C 不会跳过复位直接走 close() 的阻尼(非零位阻尼臂会下沉)。回零途中仍可空格急停。"""
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        robot.hold()
+        while kb.ask(f'\n{why}, 臂已保持当前位置(复位期间 Ctrl+C 无效)。h = 慢速回零, x = 阻尼退出(先托住两臂)',
+                     'hx') == 'h':
+            try:
+                if slow_move(robot, kin, cfg, kb, home, 0.0, '回零', joint_band=False):
+                    print('  已回零')
+                    return
+            except Exception:
+                traceback.print_exc()
+                robot.hold()
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
 def run_episode(system, task, kin, robot, cams, kb, contract, folder):
     """一次 evaluate episode, 流程同 physrsi_eval.loop.run_round(Context), 只是没有仿真进程。"""
     episode = RealEpisode(task, kin, robot, cams, kb, folder / 'client')
@@ -100,7 +122,7 @@ def k0(args):
     cfg, task = load()
     system = load_system(args.system)
     task['public_task']['robot_and_action_contract'].update(model=system['model'], effort=system['effort'])
-    root = ROOT / cfg['runs_dir'] / (system['name'] + ('-fake' if args.fake else '')) / task['task_id'] / 'K0'
+    root = ROOT / cfg['runs_dir'] / (system['name'] + ('-fake' if args.fake else '')) / task['task_id'] / ('K0' if args.start == 'ready' else 'K0-home')
     kin = DualKinematics(cfg, str(URDF), joint_limits_deg())
     contract = real_contract(task, cfg)
     home = home_q(cfg)
@@ -126,8 +148,12 @@ def k0(args):
                         if folder.exists():
                             folder.rename(folder.with_name(f'{folder.name}.void-{int(time.time())}'))
                         kb.ask(f'\n[{folder.name}] 复位场景(吐司、烤面包机摆好; 夹爪里有吐司请先接住)后按 y', 'y')
-                        if not slow_move(robot, kin, cfg, kb, cfg['ready_q'], 1.0, '张开夹爪并回准备位'):
-                            raise RuntimeError('未回到准备位, 中止')
+                        if args.start == 'home':  # 不去准备位, 留在零位只张开夹爪; Codex 自己用 EEF 动作展开
+                            ok = slow_move(robot, kin, cfg, kb, home, 1.0, '张开夹爪并留在零位', joint_band=False)
+                        else:
+                            ok = slow_move(robot, kin, cfg, kb, cfg['ready_q'], 1.0, '张开夹爪并回准备位')
+                        if not ok:
+                            raise RuntimeError('未回到起始位, 中止')
                         kb.clear()
                         receipt = run_episode(system, task, kin, robot, cams, kb, contract, folder)
                     print(f'  {folder.name}: success={receipt["native_success"]} reason={receipt["termination_reason"]} '
@@ -138,12 +164,14 @@ def k0(args):
                                successes=sum(bool(r['native_success']) for r in rows), judge='human')
                 write_json(root / 'summary.json', summary)
                 print(json.dumps({k: v for k, v in summary.items() if k != 'repeats'}, ensure_ascii=False, indent=1))
-                slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False)
-            except BaseException:
-                traceback.print_exc()
-                robot.hold()
-                if kb.ask('\n异常, 臂已保持当前位置。h = 慢速回零, x = 阻尼退出(先托住两臂)', 'hx') == 'h':
-                    slow_move(robot, kin, cfg, kb, home, 0.0, '回零', joint_band=False)
+                if not slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False):
+                    recover(robot, kin, cfg, kb, home, '评测结束但未回零')
+            except BaseException as e:
+                if isinstance(e, KeyboardInterrupt):
+                    print('\n[Ctrl+C] 中止评测', flush=True)
+                else:
+                    traceback.print_exc()
+                recover(robot, kin, cfg, kb, home, '已中止' if isinstance(e, KeyboardInterrupt) else '异常')
                 raise
             finally:
                 robot.close()
@@ -189,9 +217,13 @@ def main():
     p = sub.add_parser('k0')
     p.add_argument('--system', required=True)
     p.add_argument('--repeats', type=int, default=3)
+    p.add_argument('--start', choices=['ready', 'home'], default='ready', help='episode 起始姿态: ready=准备位(默认), home=零位')
     p.add_argument('--fake', action='store_true', help='假臂 + 灰图, 不连硬件')
     args = parser.parse_args()
-    {'cameras': cameras, 'codex-check': codex_check, 'k0': k0}[args.command](args)
+    try:
+        {'cameras': cameras, 'codex-check': codex_check, 'k0': k0}[args.command](args)
+    except KeyboardInterrupt:  # 复位和关闭已在 k0 里做完, 这里只免掉一大段 traceback
+        sys.exit('已中止')
 
 
 if __name__ == '__main__':
