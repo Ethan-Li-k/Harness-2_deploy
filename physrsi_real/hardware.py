@@ -154,7 +154,7 @@ class Cameras:
         try:
             for name, cam in cfg['cameras'].items():
                 start = self._realsense if cam['kind'] == 'realsense' else self._orbbec
-                self.pipes[name] = start(cam['serial'], width, height, fps, cam.get('rotate_cw_deg', 0))
+                self.pipes[name] = start(cam['serial'], width, height, fps)
                 for _ in range(WARMUP_FRAMES):
                     self.pipes[name][1]()
         except Exception:
@@ -162,7 +162,7 @@ class Cameras:
             raise
 
     @staticmethod
-    def _realsense(serial, w, h, fps, rotate=0):
+    def _realsense(serial, w, h, fps):
         import cv2
         import pyrealsense2 as rs
         # D405 的 640x480 彩色模式虽然在支持列表里, 实测(2026-10-30, 两台都是)一帧都不出, 只有 848x480 能出帧。
@@ -176,13 +176,11 @@ class Cameras:
 
         def grab():
             img = np.asanyarray(pipe.wait_for_frames().get_color_frame().get_data())
-            if rotate:  # 相机横装时先转正(顺时针 rotate 度), 再缩放到约定的 w x h
-                img = np.rot90(img, -(rotate // 90) % 4)
-            return cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA) if img.shape[:2] != (h, w) else img.copy()
+            return cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA) if img.shape[1] != w else img.copy()
         return pipe, grab
 
     @staticmethod
-    def _orbbec(serial, w, h, fps, rotate=0):
+    def _orbbec(serial, w, h, fps):
         from pyorbbecsdk import Config, Context, OBFormat, OBLogLevel, OBSensorType, Pipeline
         ctx = Context()
         ctx.set_logger_level(OBLogLevel.ERROR)

@@ -7,7 +7,7 @@
  "cameras": {
   "cam_high": {"kind": "orbbec", "serial": "CP28563000VV"},
   "cam_left_wrist": {"kind": "realsense", "serial": "218622274805"},
-  "cam_right_wrist": {"kind": "realsense", "serial": "230322277171", "rotate_cw_deg": 90}
+  "cam_right_wrist": {"kind": "realsense", "serial": "230322277171"}
  },
  "gripper": {"open": 4.0, "closed": 0.0},
  "safety": {

@@ -12,7 +12,12 @@ from pathlib import Path
 import numpy as np
 
 from . import URDF
-from .__main__ import HOME_TOL, home_q, joint_limits_deg, load
+from physrsi_eval import protocol as P
+from physrsi_eval.loop import commit, prepare_workspace
+from physrsi_eval.util import read_json, write_json
+
+from . import sandbox
+from .__main__ import HOME_TOL, home_q, joint_limits_deg, load, run_chain
 from .episode import RealEpisode, RealToolHost, real_contract
 from .hardware import FakeArm, FakeCameras
 from .kinematics import ARMS, DualKinematics, mat_to_quat, quat_to_mat
@@ -37,11 +42,16 @@ class FakeKeyboard:
         return self.answer
 
 
-def new_host(q0=READY, answer='n'):
+def new_host(q0=READY, answer='n', folder=None, k=0, chain=None):
+    """k=0: Context(K0); k>=1: chain 的 Harness 轮次, workspace 在 folder/workspace(需先 prepare_workspace)。"""
     robot, kb = FakeArm({a: v.copy() for a, v in q0.items()}), FakeKeyboard(answer)
     robot.opening = {a: 1.0 for a in ARMS}
-    episode = RealEpisode(TASK, KIN, robot, FakeCameras(CFG), kb, Path(tempfile.mkdtemp()) / 'client')
-    return RealToolHost(TASK, episode, real_contract(TASK, CFG)), robot, kb
+    folder = folder or Path(tempfile.mkdtemp())
+    episode = RealEpisode(TASK, KIN, robot, FakeCameras(CFG), kb, folder / 'client')
+    if k == 0:
+        return RealToolHost(TASK, episode, real_contract(TASK, CFG)), robot, kb
+    host = RealToolHost(TASK, episode, real_contract(TASK, CFG), 'Harness', k, workspace=folder / 'workspace', chain=chain)
+    return host, robot, kb
 
 
 def packet(reply):
@@ -164,6 +174,107 @@ def test_estop_and_actor_completed():
     check('agent 结束 turn: 操作员判 y -> 成功', host.receipt['native_success'] and host.receipt['score'] == 1.0)
 
 
+PROGRAM = """import json, socket, sys
+sys.path.insert(0, 'tools')
+from mcp_client import call
+pkt = json.loads(call('robodojo_start', {})[0]['text'])
+target = {}
+for arm in ('left', 'right'):
+    e = pkt['current_eef'][arm]
+    target[arm] = dict(position=[e['position'][0], e['position'][1], e['position'][2] + 0.02],
+                       quaternion_wxyz=e['quaternion_wxyz'], gripper_closed=False)
+reply = call('robodojo_act', dict(request_id=pkt['request_id'], mode='eef', reason='program move', steps=5, target=target))
+print('ack', json.loads(reply[0]['text'])['step_id'], file=sys.stderr)
+try:
+    socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW).bind(('can1',))
+    sys.exit(3)
+except OSError:
+    pass
+"""
+
+
+def test_sandbox_program():
+    try:
+        sandbox.self_test()
+        check('bwrap 沙箱自检通过', True)
+    except RuntimeError as e:
+        check('bwrap 沙箱自检通过', False, str(e))
+        return
+    folder = Path(tempfile.mkdtemp()) / 'K01'
+    prepare_workspace(folder / 'workspace')
+    host, robot, _ = new_host(folder=folder, k=1, chain=folder.parent)
+    host.call('m1_files', dict(operation='write', path='tools/run.py', text=PROGRAM))
+    reply = host.call('m1_program', dict(path='tools/run.py'))
+    result = json.loads(reply['contentItems'][0]['text'])
+    check('m1_program: 程序在沙箱里经 stdio 驱动假臂, 且打不开 can1', reply['success'] and result['exit_code'] == 0
+          and len(robot.log) == 1 and len(host.episode.history) == 1, f'{result}, actions={len(robot.log)}')
+    host.call('m1_files', dict(operation='write', path='tools/evil.py', text="open('memory/x', 'w')"))
+    reply = host.call('m1_program', dict(path='tools/evil.py'))
+    result = json.loads(reply['contentItems'][0]['text'])
+    check('m1_program: 程序写不了 workspace', result['exit_code'] != 0 and not (folder / 'workspace/memory/x').exists())
+
+
+def test_harness_rounds():
+    chain = Path(tempfile.mkdtemp())
+    k1 = chain / 'K01'
+    prepare_workspace(k1 / 'workspace')
+    host, _, kb = new_host(folder=k1, k=1, chain=chain)
+    contract = json.loads(host.call('robodojo_contract', {})['contentItems'][0]['text'])
+    check('Harness contract: 真机描述 + prior_harness_outcomes / program_stdio',
+          'real hardware' in contract['robot'] and contract['prior_harness_outcomes'] == []
+          and contract['program_stdio'] is not None and contract['execution_budget']['phase'] == 'PHYSICAL_EPISODE')
+    pkt = packet(host.call('robodojo_start', {}))
+    check('Harness start 带 prior_harness_outcomes', pkt['prior_harness_outcomes'] == [])
+    kb.goal.set()
+    host.call('robodojo_act', action(pkt))
+    reply = host.call('robodojo_act', action(pkt))
+    check('收尾后物理动作关闭, 回复附 terminal_feedback', not reply['success']
+          and 'terminal_feedback' in reply['contentItems'][-1]['text'])
+    summary = dict(operation='write', path='memory/improvements/K1.json', text=json.dumps({'k': 1, 'summary': 'tried'}))
+    check('收尾后仍可写 workspace(修订)', host.call('m1_files', summary)['success'])
+    check('per-K summary 校验通过', P.summary_errors(k1 / 'workspace', None, 1) == [])
+    commit(k1)
+
+    k2 = chain / 'K02'
+    prepare_workspace(k2 / 'workspace', k1 / 'snapshot')
+    host, _, _ = new_host(folder=k2, k=2, chain=chain)
+    contract = json.loads(host.call('robodojo_contract', {})['contentItems'][0]['text'])
+    listing = json.loads(host.call('m1_development', dict(path=''))['contentItems'][0]['text'])
+    check('K2: 继承 K1 的 workspace, 看得到 K1 的结果和证据',
+          (k2 / 'workspace/memory/improvements/K1.json').is_file() and len(contract['prior_harness_outcomes']) == 1
+          and contract['prior_harness_outcomes'][0]['native_result']['success'] and 'H1/result.json' in listing)
+
+
+def test_run_chain():
+    root = Path(tempfile.mkdtemp()) / 'c1'
+    meta = dict(task_id=TASK['task_id'], system='fake', seeded=False, start='ready', judge='human')
+    played = []
+
+    def play(outcomes, crash_at=None):
+        def run(folder, k, previous):
+            played.append(k)
+            success = outcomes[k - 1]
+            write_json(folder / 'client' / 'receipt.json', dict(native_success=success, score=float(success),
+                                                                 termination_reason='actor_completed',
+                                                                 native_control_steps=k))
+            if k == crash_at:  # 判分之后、提交之前中断
+                raise KeyboardInterrupt
+            (folder / 'workspace' / 'memory' / f'note{k}').write_text(str(k))
+            return read_json(folder / 'client' / 'receipt.json')
+        return run
+
+    try:
+        run_chain(root, meta, 17, play([False, False, True], crash_at=2))
+    except KeyboardInterrupt:
+        pass
+    summary = run_chain(root, meta, 17, play([False, False, True]))
+    check('chain: K1 已提交不重跑, K2 中断作废后重跑, K3 成功即停', played == [1, 2, 2, 3]
+          and summary['first_success_k'] == 3 and summary['rounds'] == 3, f'{played} {summary}')
+    check('chain: 中断的 K02 改名为 void, workspace 逐轮继承',
+          len(list(root.glob('K02.void-*'))) == 1 and (root / 'K03/snapshot/memory/note1').is_file()
+          and (root / 'K03/snapshot/memory/note2').is_file() and not (root / 'K04').exists())
+
+
 if __name__ == '__main__':
     test_rotations()
     test_fk_matches_sdk()
@@ -171,5 +282,8 @@ if __name__ == '__main__':
     test_episode()
     test_table_floor()
     test_estop_and_actor_completed()
+    test_sandbox_program()
+    test_harness_rounds()
+    test_run_chain()
     print(f'\n{sum(results)}/{len(results)} passed')
     sys.exit(0 if all(results) else 1)

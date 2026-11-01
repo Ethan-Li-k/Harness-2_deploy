@@ -64,7 +64,7 @@ python scripts/capture_cameras.py            # 连接检查 + 取图(RealSense +
 
 最后会打印"连接检查":按 `EXPECTED` 里登记的 3 个序列号逐一核对是否在线、是否 USB3、能否取图,全部通过才以 0 退出。换相机后要同步更新脚本里的 `EXPECTED`。
 
-## PhysRSI-Eval 真机评测(吐司放入烤面包机, evaluate / K0)
+## PhysRSI-Eval 真机评测(吐司放入烤面包机, evaluate / K0, optimize / chain)
 
 由 Codex(默认 gpt-6-astra / xhigh)通过 PhysRSI 协议的 4 个工具控制双臂,只用三路 640x480 RGB,无步数上限,由人工判定成功或失败。配置文件为 `physrsi_real/config.json`,任务定义为 `physrsi_real/task.json`。
 
@@ -75,6 +75,7 @@ python -m physrsi_real cameras                           # 只读:三路 RGB 各
 python -m physrsi_real codex-check --system gpt-6-astra  # 只做 Codex 握手,不发 turn
 python -m physrsi_real k0 --system gpt-6-astra --fake    # 演练:假臂 + 灰图,会消耗模型额度
 python -m physrsi_real k0 --system gpt-6-astra           # 真机:3 个 episode,连接前两臂必须在零位
+python -m physrsi_real chain --system gpt-6-astra        # 真机 optimize:K1..K17,第一次成功即停,中断后同一命令续跑
 ```
 
 | 按键 | 作用 |
@@ -86,6 +87,14 @@ python -m physrsi_real k0 --system gpt-6-astra           # 真机:3 个 episode,
 - 每个 episode 开始前,要求复位场景并按 `y`,之后双臂张开夹爪,用 ≥6 s 慢速移到准备位 `ready_q`(每臂一组,J1 与零位相同:左 +90°、右 -90°)。
 - 每个动作的执行方式:先离线做有界 IK,然后校验关节余量带 5°、所有关键点与指尖不低于桌面 +1 cm、两臂间距 ≥10 cm、单步关节变化 ≤0.1 rad;校验不通过就拒绝,臂不动。每个动作执行约 1 s。
 - 输出在 `runs_real/<system>/toast_into_toaster/K0/r<i>/`(client/ 下是观测、动作、图像和 receipt;agent/ 下是 Codex 事件日志),`summary.json` 记录平均分。中断后重跑同一条命令,已判分的 episode 会跳过。
+
+### chain(optimize,K1..K17)
+
+- 一条 chain 共用一个持久 workspace(`skills/ tools/ policy/ memory/`)。每轮流程:复位场景 → 一次真机尝试 → 判分 → Codex 在同一线程里修订 workspace 并写 `memory/improvements/K<k>.json` → 提交为 `snapshot/`,作为下一轮的起点。第一次判成功就停,最多跑 `--horizon` 轮(默认 17)。
+- 修订期间(最长为 system 的 `revision_window_s`,一般是 1800 s)臂原地保持,操作员不要离开。夹爪里如果有吐司,等下一轮复位时再取出。
+- Harness 比 K0 多三个工具:`m1_files`(读写自己的 workspace)、`m1_program`(运行 workspace 里的 Python 程序,程序通过 stdio 调用 `robodojo_act`,每个动作同样经过安全校验和急停)、`m1_development`(读取本 chain 之前各轮的证据)。
+- **`m1_program` 只在 bwrap 沙箱里运行**(`physrsi_real/sandbox.py`):看不到 CAN 和网络,workspace 只读,看不到 `/home`,不继承宿主的环境变量,解释器为系统 `/usr/bin/python3`(3.8,带 numpy/PIL/cv2)。`chain` 启动时先做沙箱自检,不通过就退出,不会连接机械臂,也没有无沙箱的退路。上游的 `sandbox: auto` 在本机会退回无沙箱运行(bubblewrap 0.4.0 不支持 `--clearenv`,探测命令也没绑定 `/lib64`),所以不能用。
+- 输出在 `runs_real/<system>/toast_into_toaster/<chain>/K<kk>/`(`--start home` 时目录名为 `<chain>-home`)。每轮目录下有 `client/`、`agent/`、`workspace/`、`snapshot/`、`revision.json`;chain 目录下有 `curve.json`(每轮分数)和 `summary.json`(`first_success_k`)。已提交的轮次在续跑时跳过;判过分但没提交的轮次改名为 `.void-<时间>` 后重跑。
 
 ## 开机流程
 

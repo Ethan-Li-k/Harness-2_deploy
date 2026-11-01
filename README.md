@@ -74,3 +74,9 @@ python -m physrsi_real                                    # PhysRSI 真机评测
 | `docs/` | `plan/` 给 agent 的计划, `review/` 给 agent 的说明, `summary/` 给用户的总结 |
 | `ref/repo/` | 第三方仓库(不入库): `ARX5_beta` SDK、`PhysRSI-Eval-code` |
 | `data/` `runs_real/` `Log/` | 运行产物(不入库) |
+
+
+## Common command
+
+详见 [COMMANDS.md](docs/COMMANDS.md)
+

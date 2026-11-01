@@ -18,6 +18,7 @@ from physrsi_eval.sim import ActionRejected, jpeg_url
 from physrsi_eval.tools import ToolHost, text
 from physrsi_eval.util import write_json
 
+from . import sandbox  # noqa: F401  import 即把 m1_program 换成 bwrap 版本
 from .hardware import step_duration
 from .kinematics import ARMS, mat_to_rotvec, quat_to_mat
 
@@ -182,16 +183,23 @@ def _lists(q):
 
 
 class RealToolHost(ToolHost):
-    """只改两处: contract 换成真机描述; 收尾原因沿用 episode 的(区分 operator_stop)。"""
+    """只改两处: contract 换成真机描述; 收尾原因沿用 episode 的(区分 operator_stop)。
+    Harness(chain K1..)的 m1_files / m1_program / m1_development 全用上游实现; m1_program 的沙箱见 sandbox.py。"""
 
-    def __init__(self, task, episode, contract):
-        super().__init__('Context', task, episode, 0)
+    def __init__(self, task, episode, contract, condition='Context', k=0, workspace=None, chain=None):
+        super().__init__(condition, task, episode, k, workspace=workspace, chain=chain)
         self.real_contract = contract
 
     def contract(self, args):
         if args != {}:
             raise ActionRejected('contract takes no arguments')
-        return [text(self.real_contract)]
+        value = dict(self.real_contract)
+        if self.condition == 'Harness':  # Harness 专有的键直接取上游 public_contract, 与仿真保持一致
+            upstream = P.public_contract(self.task, 'Harness', prior_outcomes=self.evidence.prior_outcomes(self.k),
+                                         phase='POST_TERMINAL' if self.closed else 'PHYSICAL_EPISODE')
+            value.update({key: upstream[key] for key in ('execution_budget', 'prior_harness_outcomes',
+                                                          'budget_terminal_rule', 'program_stdio')})
+        return [text(value)]
 
     def act(self, args):
         content = self.episode.act(args)
