@@ -78,6 +78,7 @@ class RealEpisode:
             raise ActionRejected('assigned episode already started')
         self.episode_id, self.started = uuid.uuid4().hex, True
         write_json(self.client / 'reset.json', dict(episode_id=self.episode_id, q=_lists(self.robot.q())))
+        self.robot.rec.event('episode_start', episode_id=self.episode_id, client=str(self.client))
         return self._observation()
 
     def _current_eef(self, q):
@@ -148,7 +149,7 @@ class RealEpisode:
         decision = len(self.history)
         write_json(self.client / f'response_{decision:03d}.json', args)
         print(f'  #{decision:03d} {duration:.1f}s  {args["reason"][:100]}', flush=True)
-        status = self.robot.move(q_tgt, opening, duration, self.kb)
+        status = self.robot.move(q_tgt, opening, duration, self.kb, label=f'action {decision:03d}')
         self.history.append(dict(decision=decision, response=args, q_command=_lists(q_tgt), duration_s=duration,
                                  status=status, terminal=status == 'estop' or self.kb.goal.is_set()))
         write_json(self.client / 'history.json', self.history)
@@ -175,6 +176,7 @@ class RealEpisode:
                                     judge='human')
             self.outcome['decisions'] = len(self.history)
             write_json(self.client / 'result.json', self.outcome)
+            self.robot.rec.event('episode_end', reason=reason, success=self.outcome['native_success'])
         return self.outcome
 
 
@@ -202,7 +204,11 @@ class RealToolHost(ToolHost):
         return [text(value)]
 
     def act(self, args):
-        content = self.episode.act(args)
+        try:
+            content = self.episode.act(args)
+        except ActionRejected as error:  # 臂没动, client/ 里也不留痕; m1_program 发的动作连 Codex 事件日志都没有
+            self.episode.robot.rec.event('rejected', error=str(error), action=args)
+            raise
         if self.episode.closed:
             self.close(self.episode.outcome['reason'])
         return content

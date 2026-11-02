@@ -13,6 +13,7 @@
 S 为 ref/repo/PhysRSI-Eval-code/configs/systems/ 下的名字(如 gpt-6-astra)或一个 system JSON 路径。
 运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定已完成(判成功),
 Ctrl+C = 中止(臂原地保持, 再选 h 慢速回零 / x 阻尼退出; 复位期间再按 Ctrl+C 无效, 防止直接进阻尼下沉)。
+k0 / chain 全程写运行日志(机械臂动作 + 三路图像)到结果目录的 recordings/<时间戳>/, 见 recorder.py。
 """
 import argparse
 import json
@@ -35,6 +36,7 @@ from . import sandbox
 from .episode import RealEpisode, RealToolHost, real_contract
 from .hardware import MAX_JOINT_VEL, Cameras, DualArm, FakeArm, FakeCameras, Keyboard
 from .kinematics import ARMS, DualKinematics
+from .recorder import Recorder
 
 HERE = ROOT / 'physrsi_real'
 HOME_TOL = np.radians(8.0)  # 判定"在零位": 与 config.json 的 home_q_deg 比, 留给手动摆放的误差
@@ -78,7 +80,7 @@ def slow_move(robot, kin, cfg, kb, q_goal, opening, label, joint_band=True):
               f'清空路径后按 y, n 取消', 'yn') != 'y':
         return False
     kb.estop.clear()
-    if robot.move(goal, {arm: opening for arm in ARMS}, duration, kb) == 'estop':
+    if robot.move(goal, {arm: opening for arm in ARMS}, duration, kb, label=label) == 'estop':
         print('  已急停, 臂保持当前位置')
         return False
     return True
@@ -162,9 +164,9 @@ def run_chain(root, meta, horizon, play):
     return summary
 
 
-def session(args, cfg, kin, home, body):
+def session(args, cfg, kin, home, root, body):
     """一次真机会话: 检查清单 -> 连接 -> 确认在零位 -> 切位置保持 -> body(prepare, robot, cams, kb) -> 回零。
-    异常 / Ctrl+C 时原地保持, 由操作员选慢速回零或阻尼退出。
+    异常 / Ctrl+C 时原地保持, 由操作员选慢速回零或阻尼退出。运行日志写到 root/recordings/, 不进 K 轮目录。
     prepare(name) 在每轮开始前让操作员复位场景, 再慢速去起始姿态(--start)。"""
     with Keyboard() as kb:
         if not args.fake:
@@ -172,14 +174,15 @@ def session(args, cfg, kin, home, body):
                 if kb.ask(f'  [确认] {item} ? y 继续 / n 退出', 'yn') != 'y':
                     sys.exit('未确认, 退出。没有连接机械臂。')
         cams = FakeCameras(cfg) if args.fake else Cameras(cfg)
+        rec = Recorder(root / 'recordings' / time.strftime('%Y%m%d_%H%M%S'), cams, cfg['recording_fps'])
         try:
-            robot = FakeArm(home) if args.fake else DualArm(cfg)
+            robot = FakeArm(home, rec) if args.fake else DualArm(cfg, rec)
             try:
                 q = robot.q()
                 if any(np.abs(q[a] - home[a]).max() > HOME_TOL for a in ARMS):
                     raise RuntimeError('连接时不在零位: ' + str({a: np.round(np.degrees(v), 1).tolist() for a, v in q.items()}))
                 print('从阻尼切到位置保持(3 s, 原地不动) ...')
-                robot.move(q, dict(robot.opening), 3.0, kb)
+                robot.move(q, dict(robot.opening), 3.0, kb, label='切位置保持')
 
                 def prepare(name):
                     kb.ask(f'\n[{name}] 复位场景(吐司、烤面包机摆好; 夹爪里有吐司请先接住)后按 y', 'y')
@@ -195,6 +198,7 @@ def session(args, cfg, kin, home, body):
                 if not slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False):
                     recover(robot, kin, cfg, kb, home, '评测结束但未回零')
             except BaseException as e:
+                rec.event('abort', error=repr(e))
                 if isinstance(e, KeyboardInterrupt):
                     print('\n[Ctrl+C] 中止评测', flush=True)
                 else:
@@ -204,6 +208,7 @@ def session(args, cfg, kin, home, body):
             finally:
                 robot.close()
         finally:
+            rec.close()  # 先停后台取图, 再关相机
             cams.close()
 
 
@@ -239,7 +244,7 @@ def k0(args):
         write_json(root / 'summary.json', summary)
         print(json.dumps({k: v for k, v in summary.items() if k != 'repeats'}, ensure_ascii=False, indent=1))
 
-    session(args, cfg, kin, home, body)
+    session(args, cfg, kin, home, root, body)
 
 
 def chain(args):
@@ -258,7 +263,7 @@ def chain(args):
 
         print(json.dumps(run_chain(root, meta, args.horizon, play), ensure_ascii=False, indent=1))
 
-    session(args, cfg, kin, home, body)
+    session(args, cfg, kin, home, root, body)
 
 
 def cameras(args):

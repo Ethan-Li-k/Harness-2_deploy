@@ -84,9 +84,14 @@ python -m physrsi_real chain --system gpt-6-astra        # 真机 optimize:K1..K
 | `g` | 操作员判定吐司已放入:本 episode 判成功并结束 |
 | `Ctrl+C` | 中止:臂保持当前位置,再选 `h` 慢速回零或 `x` 阻尼退出 |
 
+- 右腕相机倒装,`config.json` 里 `cam_right_wrist` 设了 `rotate_180`,取图后转 180° 转正。`cameras` 命令和评测拿到的都是转正后的图;`scripts/capture_cameras.py` 不读这项,仍输出原始朝向。
 - 每个 episode 开始前,要求复位场景并按 `y`,之后双臂张开夹爪,用 ≥6 s 慢速移到准备位 `ready_q`(每臂一组,J1 与零位相同:左 +90°、右 -90°)。
 - 每个动作的执行方式:先离线做有界 IK,然后校验关节余量带 5°、所有关键点与指尖不低于桌面 +1 cm、两臂间距 ≥10 cm、单步关节变化 ≤0.1 rad;校验不通过就拒绝,臂不动。每个动作执行约 1 s。
 - 输出在 `runs_real/<system>/toast_into_toaster/K0/r<i>/`(client/ 下是观测、动作、图像和 receipt;agent/ 下是 Codex 事件日志),`summary.json` 记录平均分。中断后重跑同一条命令,已判分的 episode 会跳过。
+- 运行日志:`k0` / `chain`(含 `--fake`)从相机打开到退出全程记录,写到结果目录(`K0/`、`K0-home/` 或 chain 目录)的 `recordings/<时间戳>/`,启动时终端会打印路径。崩溃或中断时已写入的内容不丢。
+  - `arm.jsonl`:每行一条,`t` 为 `time.time()`。`move_start`(标签、目标关节角、时长)、`sample`(运动中约 50 Hz 的实测关节角和夹爪)、`move_end`、`hold`、`damp`、`rejected`(被拒动作及原因)、`episode_start` / `episode_end`、`abort`。回零、准备位这些 episode 之外的运动也在内。`action 012` 对应 `client/response_012.json`。
+  - `cam_*/<n>.jpg` + `frames.jsonl`:三路图像,默认每秒 2 组(`config.json` 的 `recording_fps`),约 1 GB/小时。`frames.jsonl` 记每组的取图起止时间,与 `arm.jsonl` 同一时钟。一组三张依次取,不是同一瞬间。三路串行取一组约 0.3 s,上限约 2.7 组/秒,设得再高也不会更快。评测取图和录制共用相机,观测最多多等约 0.3 s。
+  - 日志不在 `K*/client/` 下,`m1_development` 读不到,不影响 agent 能看到的信息。
 
 ### chain(optimize,K1..K17)
 

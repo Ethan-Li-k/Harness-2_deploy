@@ -15,6 +15,7 @@ import tty
 import numpy as np
 
 from .kinematics import ARMS
+from .recorder import NullRecorder
 
 MAX_JOINT_VEL = 0.25        # rad/s, 与键盘点动一致
 MAX_EE_VEL = 0.05           # m/s
@@ -82,7 +83,8 @@ class Keyboard:
 class DualArm:
     """两台 SingleArm。连接即进入阻尼(PROTECT), 所以连接前两臂必须停在零位(config.json home_q_deg)。"""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, rec=None):
+        self.rec = rec or NullRecorder()
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
         from arx_readonly_check import ARM_TYPE, SingleArm
         self.gripper_open = cfg['gripper']['open']
@@ -100,14 +102,25 @@ class DualArm:
         # get_joint_positions 返回 7 个值, 第 7 个是夹爪
         return {arm: np.asarray(a.get_joint_positions(), float)[:6] for arm, a in self.arms.items()}
 
+    def _sample(self, kind='sample', **fields):
+        """记一条实测状态(含夹爪实测值)。在主线程的轮询里做, 不开后台线程: SDK 线程安全性未知。
+        这里失败不能打断急停轮询, 原因见 Recorder.event。"""
+        try:
+            raw = {arm: np.asarray(a.get_joint_positions(), float) for arm, a in self.arms.items()}
+            self.rec.event(kind, q={arm: v[:6] for arm, v in raw.items()},
+                           gripper={arm: v[6] for arm, v in raw.items()}, **fields)
+        except Exception as error:
+            self.rec.event('sample_failed', error=repr(error), **fields)
+
     def check_health(self):
         for arm, a in self.arms.items():
             st = a.get_status()
             if st.get('fault') or st.get('offline') or st.get('overlimit') or st.get('gripper_offline'):
                 raise RuntimeError(f'{arm} 臂 SDK 报告异常: {st}')
 
-    def move(self, q_tgt, opening, duration, kb):
-        """两臂同时运动 duration 秒; 期间轮询急停和健康状态。返回 'done' 或 'estop'。"""
+    def move(self, q_tgt, opening, duration, kb, label=''):
+        """两臂同时运动 duration 秒; 期间轮询急停和健康状态, 并记录实测轨迹。返回 'done' 或 'estop'。"""
+        self.rec.event('move_start', label=label, q_target=q_tgt, opening=opening, duration_s=duration)
         for arm, a in self.arms.items():
             if not a.set_joint_positions(np.asarray(q_tgt[arm], float), duration=duration):
                 self.hold()
@@ -119,21 +132,26 @@ class DualArm:
         while time.time() < t_end:
             if kb.estop.is_set():
                 self.hold()
+                self._sample('move_end', status='estop')
                 return 'estop'
             self.check_health()
+            self._sample()
             time.sleep(POLL_S)
         time.sleep(SETTLE_S)
         self.check_health()
+        self._sample('move_end', status='done')
         return 'done'
 
     def hold(self):
         """把目标拉回当前位置并保持(位置模式, 不是阻尼, 臂不会下沉)。"""
         q = self.q()
+        self.rec.event('hold', q=q)
         for arm, a in self.arms.items():
             a.set_joint_positions(q[arm], duration=STOP_S)
         time.sleep(STOP_S)
 
     def close(self):
+        self.rec.event('damp')
         for a in self.arms.values():
             a.damp(2.0)
             a.close()
@@ -147,10 +165,13 @@ def step_duration(kin, q_now, q_tgt, gripper_changes):
 
 
 class Cameras:
-    """cfg['cameras']: {cam_name: {kind: realsense|orbbec, serial}}。全部 640x480 RGB @30 fps。"""
+    """cfg['cameras']: {cam_name: {kind: realsense|orbbec, serial, rotate_180(可选)}}。全部 640x480 RGB @30 fps。
+    rotate_180: 相机倒装, grab() 输出前转 180° 转正。"""
 
     def __init__(self, cfg, width=640, height=480, fps=30):
         self.pipes = {}
+        self.lock = threading.Lock()  # 评测取图和 Recorder 的后台线程共用 pipeline
+        self.upside_down = {name for name, cam in cfg['cameras'].items() if cam.get('rotate_180')}
         try:
             for name, cam in cfg['cameras'].items():
                 start = self._realsense if cam['kind'] == 'realsense' else self._orbbec
@@ -204,10 +225,11 @@ class Cameras:
 
     def grab(self):
         out = {}
-        for name, (_, grab) in self.pipes.items():
-            for _ in range(FRESH_FRAMES):
-                img = grab()
-            out[name] = img
+        with self.lock:
+            for name, (_, grab) in self.pipes.items():
+                for _ in range(FRESH_FRAMES):
+                    img = grab()
+                out[name] = np.rot90(img, 2).copy() if name in self.upside_down else img
         return out
 
     def close(self):
@@ -218,10 +240,11 @@ class Cameras:
 class FakeArm:
     """离线替身: 关节瞬间到位, 不连硬件。"""
 
-    def __init__(self, q0=None):
+    def __init__(self, q0=None, rec=None):
         self._q = {arm: np.zeros(6) for arm in ARMS} if q0 is None else {a: np.array(v, float) for a, v in q0.items()}
         self.opening = {arm: 0.0 for arm in ARMS}
         self.log = []
+        self.rec = rec or NullRecorder()
 
     def q(self):
         return {a: v.copy() for a, v in self._q.items()}
@@ -229,12 +252,15 @@ class FakeArm:
     def check_health(self):
         pass
 
-    def move(self, q_tgt, opening, duration, kb):
+    def move(self, q_tgt, opening, duration, kb, label=''):
         self.log.append(duration)
+        self.rec.event('move_start', label=label, q_target=q_tgt, opening=opening, duration_s=duration)
         if kb.estop.is_set():
+            self.rec.event('move_end', status='estop')
             return 'estop'
         self._q = {a: np.asarray(v, float).copy() for a, v in q_tgt.items()}
         self.opening = dict(opening)
+        self.rec.event('move_end', status='done')
         return 'done'
 
     def hold(self):

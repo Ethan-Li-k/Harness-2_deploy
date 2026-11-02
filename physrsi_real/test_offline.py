@@ -7,9 +7,13 @@ import json
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 from . import URDF
 from physrsi_eval import protocol as P
@@ -17,10 +21,11 @@ from physrsi_eval.loop import commit, prepare_workspace
 from physrsi_eval.util import read_json, write_json
 
 from . import sandbox
-from .__main__ import HOME_TOL, home_q, joint_limits_deg, load, run_chain
+from .__main__ import HOME_TOL, home_q, joint_limits_deg, load, run_chain, session
 from .episode import RealEpisode, RealToolHost, real_contract
-from .hardware import FakeArm, FakeCameras
+from .hardware import Cameras, DualArm, FakeArm, FakeCameras
 from .kinematics import ARMS, DualKinematics, mat_to_quat, quat_to_mat
+from .recorder import Recorder
 
 CFG, TASK = load()
 KIN = DualKinematics(CFG, str(URDF), joint_limits_deg())
@@ -40,6 +45,55 @@ class FakeKeyboard:
 
     def ask(self, prompt, choices):
         return self.answer
+
+    def clear(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+class StubSdkArm:
+    """SDK 替身。stub_dual_arm 绕过 DualArm.__init__ 直接塞进 arms, 全程不实例化真 SingleArm, 碰不到硬件。"""
+
+    def __init__(self, bad_reads=0):
+        self.bad_reads = bad_reads
+
+    def get_joint_positions(self):
+        if self.bad_reads > 0:
+            self.bad_reads -= 1
+            raise TypeError('stub read failure')
+        return np.arange(7.0)
+
+    def get_status(self):
+        return {}
+
+    def set_joint_positions(self, q, duration):
+        return True
+
+    def set_gripper_pos(self, pos, duration):
+        pass
+
+    def damp(self, duration):
+        pass
+
+    def close(self):
+        pass
+
+
+def stub_dual_arm(rec, bad_reads=0):
+    robot = DualArm.__new__(DualArm)
+    robot.rec, robot.gripper_open, robot.gripper_closed = rec, 4.0, 0.0
+    robot.arms = {a: StubSdkArm(bad_reads) for a in ARMS}
+    robot.opening = {a: 0.0 for a in ARMS}
+    return robot
+
+
+def read_arm_log(folder):
+    return [json.loads(line) for line in (folder / 'arm.jsonl').read_text().splitlines()]
 
 
 def new_host(q0=READY, answer='n', folder=None, k=0, chain=None):
@@ -107,6 +161,102 @@ def test_paths():
           str({a: np.round(v, 3).tolist() for a, v in fwd.items()}))
     inward = {'left': np.r_[READY['left'][0] - 1.2, READY['left'][1:]], 'right': np.r_[READY['right'][0] + 1.2, READY['right'][1:]]}
     check('两臂 J1 内转相撞会被拦', KIN.check_path(READY, inward) is not None)
+
+
+def test_camera_rotation():
+    """真实 config + 假取流走 Cameras.grab, 不连相机。"""
+    img = np.random.default_rng(2).integers(0, 255, (480, 640, 3), np.uint8)
+    fake = staticmethod(lambda serial, w, h, fps: (None, lambda: img))
+    with patch.object(Cameras, '_realsense', fake), patch.object(Cameras, '_orbbec', fake):
+        out = Cameras(CFG).grab()
+    check('右腕相机倒装: grab 后转 180°', np.array_equal(out['cam_right_wrist'], img[::-1, ::-1]))
+    check('其余相机不旋转', np.array_equal(out['cam_high'], img) and np.array_equal(out['cam_left_wrist'], img))
+
+
+def test_recording():
+    """episode 全流程写进运行日志, 图像后台落盘。"""
+    host, robot, kb = new_host()
+    folder = Path(tempfile.mkdtemp()) / 'rec'
+    robot.rec = rec = Recorder(folder, host.episode.cameras, 100)
+    pkt = packet(host.call('robodojo_start', {}))
+    new = packet(host.call('robodojo_act', action(pkt, dl=(0, 0, .02))))
+    host.call('robodojo_act', action(new, dl=(.06, 0, 0)))
+    kb.goal.set()
+    host.call('robodojo_act', action(new))
+    time.sleep(.2)
+    rec.close()
+
+    events = read_arm_log(folder)
+    kinds = [e['event'] for e in events]
+    check('日志按序记下 episode、动作、被拒动作',
+          kinds == ['episode_start', 'move_start', 'move_end', 'rejected', 'episode_end'], str(kinds))
+    start = events[1]
+    check('move_start 带标签、目标关节角和时长', start['label'] == 'action 000' and start['duration_s'] == 1.0
+          and start['q_target'] == host.episode.history[0]['q_command'])
+    check('被拒动作记下原因和动作内容', events[3]['error'] == 'EEF target exceeds 5 cm' and 'target' in events[3]['action'])
+    check('时间戳递增', all(a['t'] <= b['t'] for a, b in zip(events, events[1:])))
+    rows = [json.loads(line) for line in (folder / 'frames.jsonl').read_text().splitlines()]
+    counts = {c: len(list((folder / c).glob('*.jpg'))) for c in CFG['cameras']}
+    img = Image.open(folder / 'cam_high' / '000000.jpg')
+    check('图像后台落盘: 三路帧数一致, 与 frames.jsonl 对齐', len(rows) > 1 and set(counts.values()) == {len(rows)}
+          and img.size == (640, 480), f'{counts}, {len(rows)} 行')
+
+
+def test_dual_arm_log():
+    """真 DualArm.move 的轮询和采样, 接 SDK 替身。"""
+    kb = FakeKeyboard()
+    folder = Path(tempfile.mkdtemp()) / 'rec'
+    rec = Recorder(folder, FakeCameras(CFG), 1)
+    robot = stub_dual_arm(rec)
+    status = robot.move(HOME, {a: 1.0 for a in ARMS}, .1, kb, label='回零')
+    robot.hold()
+    robot.close()
+    rec.close()
+    events = read_arm_log(folder)
+    samples = [e for e in events if e['event'] == 'sample']
+    check('运动中连续采样实测关节和夹爪', status == 'done' and len(samples) >= 3 and len(samples[0]['q']['left']) == 6
+          and samples[0]['gripper']['right'] == 6.0, f'{len(samples)} 条')
+    check('收尾事件: move_end 带实测值, hold / damp 进日志', [e['event'] for e in events[-3:]] == ['move_end', 'hold', 'damp']
+          and events[-3]['status'] == 'done' and len(events[-3]['q']['right']) == 6)
+
+    # 下面两项是硬要求: 日志出错不能打断急停轮询, ToolHost._safe 会吞 TypeError, 抛出去就是轮询悄悄中断、臂还在走
+    rec = Recorder(Path(tempfile.mkdtemp()) / 'rec', FakeCameras(CFG), 1)
+    status = stub_dual_arm(rec, bad_reads=2).move(HOME, {a: 0.0 for a in ARMS}, .1, kb)
+    check('采样读数抛 TypeError: 不打断轮询', status == 'done')
+    robot = stub_dual_arm(rec)
+    rec.arm_log.close()
+    status = robot.move(HOME, {a: 0.0 for a in ARMS}, .1, kb)
+    kb.estop.set()
+    stopped = robot.move(HOME, {a: 0.0 for a in ARMS}, .1, kb)
+    rec.close()
+    check('日志文件写不进去: 运动和急停都照常', status == 'done' and stopped == 'estop', f'{status}, {stopped}')
+
+
+def test_session_recording():
+    """session() 的接线: --fake 分支, 不连硬件。"""
+    args = SimpleNamespace(fake=True, start='ready')
+    root = Path(tempfile.mkdtemp()) / 'K0'
+
+    def body(prepare, robot, cams, kb):
+        prepare('r1')
+        time.sleep(.1)
+
+    def crash(prepare, robot, cams, kb):
+        raise KeyboardInterrupt
+
+    with patch('physrsi_real.__main__.Keyboard', lambda: FakeKeyboard('y')):
+        session(args, CFG, KIN, HOME, root, body)
+        time.sleep(1.1)  # recordings/ 按秒命名
+        try:
+            session(args, CFG, KIN, HOME, root, crash)
+        except KeyboardInterrupt:
+            pass
+    first, second = sorted((root / 'recordings').iterdir())
+    labels = [e['label'] for e in read_arm_log(first) if e['event'] == 'move_start']
+    check('session 全程记录: 切保持、去准备位、回零', len(labels) == 3 and labels[:2] == ['切位置保持', '张开夹爪并回准备位']
+          and labels[2].startswith('评测结束'), str(labels))
+    check('session 取图进日志', (first / 'cam_right_wrist' / '000000.jpg').is_file())
+    check('中止也进日志', 'abort' in [e['event'] for e in read_arm_log(second)])
 
 
 def test_episode():
@@ -279,6 +429,10 @@ if __name__ == '__main__':
     test_rotations()
     test_fk_matches_sdk()
     test_paths()
+    test_camera_rotation()
+    test_recording()
+    test_dual_arm_log()
+    test_session_recording()
     test_episode()
     test_table_floor()
     test_estop_and_actor_completed()
