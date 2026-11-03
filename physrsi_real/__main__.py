@@ -13,7 +13,10 @@
 S 为 ref/repo/PhysRSI-Eval-code/configs/systems/ 下的名字(如 gpt-6-astra)或一个 system JSON 路径。
 运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定已完成(判成功),
 Ctrl+C = 中止(臂原地保持, 再选 h 慢速回零 / x 阻尼退出; 复位期间再按 Ctrl+C 无效, 防止直接进阻尼下沉)。
-k0 / chain 全程写运行日志(机械臂动作 + 三路图像)到结果目录的 recordings/<时间戳>/, 见 recorder.py。
+Codex 操控期间按 Ctrl+C 先选原因: 1 = 执行时间过长, 本轮判失败(0 分)并继续下一轮, 不退出;
+2 = 其它原因, 走上面的中止流程, 再次运行同一命令时可选择从终止的动作继续(见 run_round / restore_pose)。
+结果目录下每次 episode 尝试一个目录 <YYYYmmdd_HHMMSS>_<r<i>|K<kk>>/, 含 meta.json、client/、agent/ 和
+运行日志 recording/(机械臂动作 + 三路图像), 见 attempts.py / recorder.py。
 """
 import argparse
 import json
@@ -21,6 +24,7 @@ import signal
 import sys
 import time
 import traceback
+from contextlib import contextmanager
 
 import numpy as np
 from PIL import Image
@@ -32,9 +36,9 @@ from physrsi_eval.agent import CodexAgent, ReasoningMeter
 from physrsi_eval.loop import commit, prepare_workspace, revise
 from physrsi_eval.util import read_json, write_json
 
-from . import sandbox
-from .episode import RealEpisode, RealToolHost, real_contract
-from .hardware import MAX_JOINT_VEL, Cameras, DualArm, FakeArm, FakeCameras, Keyboard
+from . import attempts, sandbox
+from .episode import RESUME_PROMPT, RealAgent, RealEpisode, RealToolHost, real_contract
+from .hardware import GRIPPER_S, MAX_JOINT_VEL, Cameras, DualArm, FakeArm, FakeCameras, Keyboard
 from .kinematics import ARMS, DualKinematics
 from .recorder import Recorder
 
@@ -67,6 +71,16 @@ def joint_limits_deg():
     return ARM_MODELS[ARM_TYPE].doc_limits_deg
 
 
+@contextmanager
+def no_interrupt():
+    """块内屏蔽 Ctrl+C。"""
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
 def slow_move(robot, kin, cfg, kb, q_goal, opening, label, joint_band=True):
     """大范围慢速移动(回准备位 / 回零), 先做路径校验, 再等操作员按 y。返回是否执行完成。
     q_goal 为两臂共用的 6 维关节角, 或 {arm: 6 维关节角}。"""
@@ -89,8 +103,7 @@ def slow_move(robot, kin, cfg, kb, q_goal, opening, label, joint_band=True):
 def recover(robot, kin, cfg, kb, home, why):
     """异常 / Ctrl+C / 回零未完成后的复位: 先原地保持, 再由操作员选慢速回零或阻尼退出, 直到回零成功或选 x。
     期间屏蔽 Ctrl+C: 连按 Ctrl+C 不会跳过复位直接走 close() 的阻尼(非零位阻尼臂会下沉)。回零途中仍可空格急停。"""
-    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
+    with no_interrupt():
         robot.hold()
         while kb.ask(f'\n{why}, 臂已保持当前位置(复位期间 Ctrl+C 无效)。h = 慢速回零, x = 阻尼退出(先托住两臂)',
                      'hx') == 'h':
@@ -101,25 +114,71 @@ def recover(robot, kin, cfg, kb, home, why):
             except Exception:
                 traceback.print_exc()
                 robot.hold()
-    finally:
-        signal.signal(signal.SIGINT, old)
+
+
+def restore_pose(robot, kin, cfg, kb, folder, pause):
+    """续跑前把现场恢复成暂停时的样子: 操作员复原场景, 臂慢速回到暂停时的位姿。夹爪先张开, 到位后再闭合, 这样吐司能放回去。
+    暂停时的位姿可能贴着关节余量带(动作只禁止往带内更深处走), 所以不查余量带。"""
+    seen = sorted((folder / 'client' / 'observations').glob('*'))
+    kb.ask(f'\n[{folder.name}] 续跑: 恢复场景' + (f'(对照 Codex 最后看到的画面 {seen[-1]})' if seen else '') +
+           '; 吐司如果在夹爪里, 等臂到位后再放回。好了按 y', 'y')
+    goal = {arm: np.array(pause['q'][arm]) for arm in ARMS}
+    if not slow_move(robot, kin, cfg, kb, goal, 1.0, '张开夹爪并回到终止时的位姿', joint_band=False):
+        raise RuntimeError('未回到终止时的位姿, 中止')
+    if not all(pause['opening'].values()):
+        kb.ask('\n终止时有夹爪闭合: 需要的话现在把吐司放回, 手离开后按 y 闭合夹爪', 'y')
+        if robot.move(goal, pause['opening'], GRIPPER_S, kb, label='恢复夹爪') == 'estop':
+            raise RuntimeError('恢复夹爪时急停, 中止')
 
 
 def run_round(system, task, kin, robot, cams, kb, contract, folder, condition='Context', k=0, chain=None,
               previous=None):
     """一轮, 流程同 physrsi_eval.loop.run_round, 只是没有仿真进程。
-    Context = K0 的一个 episode; Harness = chain 的一轮, 物理动作结束后在同一线程里修订 workspace(臂原地保持)。"""
+    Context = K0 的一个 episode; Harness = chain 的一轮, 物理动作结束后在同一线程里修订 workspace(臂原地保持)。
+    folder 处于 paused 时是续跑: 接回 Codex 线程和 episode, 推理时间接着算, 只有这里之后才回到 running(之前出错仍可再续)。
+    Codex 操控中 Ctrl+C: 臂原地保持, 操作员选原因。1 = 本轮 operator_timeout 判 0 分, 照常收尾返回; 2 = 存 pause.json 后
+    把 KeyboardInterrupt 继续往外抛, 由 session 复位退出。此时 Codex 进程已随 Ctrl+C 退出, 所以修订要接回线程才能做。"""
     episode = RealEpisode(task, kin, robot, cams, kb, folder / 'client')
     workspace = folder / 'workspace' if condition == 'Harness' else None
     host = RealToolHost(task, episode, contract, condition, k, workspace=workspace, chain=chain)
     prompt, tools = P.tool_specs(condition)
-    agent = CodexAgent(system, folder / 'agent')
+    meter = ReasoningMeter(P.REASONING_LIMIT_S)
+    window = system['revision_window_s']
+    pause = attempts.pause_state(folder)
+    agent = RealAgent(system, folder / 'agent')
     try:
-        agent.start_thread(tools)
-        meter = ReasoningMeter(P.REASONING_LIMIT_S)
-        window = system['revision_window_s']
-        print(f'\n=== {folder.name}: Codex 开始(空格急停, g 判定完成) ===', flush=True)
-        status = agent.run_turn(prompt, host, meter, window)
+        if pause is None:
+            agent.start_thread(tools)
+        else:
+            agent.resume_thread(pause['thread_id'])
+            host.resume(pause)
+            meter.active = pause['reasoning']['effective_reasoning_seconds']
+            meter.excluded = pause['reasoning']['excluded_seconds']
+            prompt = RESUME_PROMPT
+            attempts.mark(folder, 'running')
+        print(f'\n=== {folder.name}: Codex 开始(空格急停, g 判定完成, Ctrl+C 选择终止原因) ===', flush=True)
+        try:
+            status = agent.run_turn(prompt, host, meter, window)
+        except KeyboardInterrupt:
+            if host.closed:  # 物理动作已关闭, Codex 在修订或收尾, 没有动作可续: 走 session 的中止流程
+                raise
+            with no_interrupt():
+                meter.turn(False)
+                robot.hold()
+                if kb.ask('\n[Ctrl+C] 臂已保持当前位置(选择期间 Ctrl+C 无效)。终止原因: '
+                          '1 = Codex 执行时间过长, 判失败(0 分); 2 = 其它原因(再次运行时可从这里继续)', '12') == '2':
+                    state = dict(episode.snapshot(), thread_id=agent.thread_id, reasoning=meter.snapshot())
+                    robot.rec.event('pause', decisions=state['decisions'], q=state['q'], opening=state['opening'])
+                    attempts.pause(folder, state)
+                    print(f'  已保存到 {folder.name}/pause.json, 再次运行同一命令时可选择继续', flush=True)
+                    raise
+                host.close('operator_timeout')
+            status = 'interrupted'
+            if condition == 'Harness':
+                thread_id = agent.thread_id
+                agent.close()
+                agent = RealAgent(system, folder / 'agent')
+                agent.resume_thread(thread_id)
         if status == 'failed':  # 客户端 / 服务故障, 不是 agent 的决定: 本轮作废, 续跑时重来
             raise RuntimeError('agent turn failed; see agent/events.jsonl')
         revised_in_turn = host.closed and status == 'completed'
@@ -134,29 +193,57 @@ def run_round(system, task, kin, robot, cams, kb, contract, folder, condition='C
         agent.close()
 
 
-def run_chain(root, meta, horizon, play):
-    """K1..K<horizon>, 第一次成功就停; 流程同 physrsi_eval.loop.run_chain。play(folder, k, previous) 跑一轮并返回 receipt。
-    可续跑: 已提交(有 receipt 且有 snapshot)的轮次保留; 中断的轮次改名为 .void-<时间> 后重跑(算一次额外尝试)。"""
+def run_k0(root, meta, repeats, prepare, play):
+    """r1..r<repeats>, 取平均。prepare(label) 新建本次尝试的目录并返回, play(folder) 跑一个 episode 并返回 receipt。
+    可续跑: 已判分的 episode 保留; 未判分的尝试已在会话开始前标为 void(attempts.open_group), 这里另开目录重跑;
+    操作员选了续跑的尝试除外, prepare 返回的就是它的目录。"""
+    rows = []
+    for i in range(1, repeats + 1):
+        label = f'r{i}'
+        folder = attempts.done(root, label, 'k0')
+        if folder is None:
+            folder = prepare(label)
+            receipt = play(folder)
+            attempts.mark(folder, 'graded')
+        else:
+            receipt = read_json(folder / 'client' / 'receipt.json')
+        print(f'  {folder.name}: success={receipt["native_success"]} reason={receipt["termination_reason"]} '
+              f'actions={receipt["native_control_steps"]}', flush=True)
+        rows.append(dict(receipt, attempt=folder.name))
+    summary = dict(meta, repeats=rows, mean_score=sum(r['score'] for r in rows) / len(rows),
+                   successes=sum(bool(r['native_success']) for r in rows), judge='human')
+    write_json(root / 'summary.json', summary)
+    return summary
+
+
+def run_chain(root, meta, horizon, prepare, play):
+    """K1..K<horizon>, 第一次成功就停; 流程同 physrsi_eval.loop.run_chain。prepare(label) 新建本轮尝试的目录并返回,
+    play(folder, k, previous) 跑一轮并返回 receipt。
+    可续跑: 已提交的轮次保留; 其余尝试已在会话开始前标为 void(attempts.open_group), 这里另开目录重跑(算一次额外尝试);
+    操作员选了续跑的尝试除外, 它沿用自己的目录和 workspace。"""
     root.mkdir(parents=True, exist_ok=True)
     write_json(root / 'chain.json', dict(meta, horizon=horizon))
-    rows = []
+    rows, previous = [], None
     for k in range(1, horizon + 1):
-        folder = root / f'K{k:02d}'
-        receipt = read_json(folder / 'client' / 'receipt.json')
-        if receipt is None or not (folder / 'snapshot').is_dir():
-            if folder.exists():
-                folder.rename(folder.with_name(f'{folder.name}.void-{int(time.time())}'))
-            previous = root / f'K{k - 1:02d}' / 'snapshot' if k > 1 else None
-            prepare_workspace(folder / 'workspace', previous)
+        folder = attempts.done(root, f'K{k:02d}', 'chain')
+        if folder is None:
+            folder = prepare(f'K{k:02d}')
+            if not (folder / 'workspace').exists():  # 续跑的尝试已有 workspace
+                prepare_workspace(folder / 'workspace', previous)
             receipt = play(folder, k, previous)
+            attempts.mark(folder, 'graded')
             commit(folder)
-        print(f'  K{k:02d}: success={receipt["native_success"]} reason={receipt["termination_reason"]} '
+            attempts.mark(folder, 'committed')
+        else:
+            receipt = read_json(folder / 'client' / 'receipt.json')
+        print(f'  {folder.name}: success={receipt["native_success"]} reason={receipt["termination_reason"]} '
               f'actions={receipt["native_control_steps"]}', flush=True)
-        rows.append(dict(k=k, score=receipt['score'], success=receipt['native_success'],
+        rows.append(dict(k=k, attempt=folder.name, score=receipt['score'], success=receipt['native_success'],
                          reason=receipt['termination_reason'], steps=receipt['native_control_steps']))
         write_json(root / 'curve.json', rows)
         if receipt['native_success']:
             break
+        previous = folder / 'snapshot'
     summary = dict(task_id=meta['task_id'], system=meta['system'],
                    first_success_k=next((r['k'] for r in rows if r['success']), None), rounds=len(rows),
                    best_score=max(r['score'] for r in rows), judge='human')
@@ -164,17 +251,20 @@ def run_chain(root, meta, horizon, play):
     return summary
 
 
-def session(args, cfg, kin, home, root, body):
+def session(args, cfg, kin, home, first, make, body):
     """一次真机会话: 检查清单 -> 连接 -> 确认在零位 -> 切位置保持 -> body(prepare, robot, cams, kb) -> 回零。
-    异常 / Ctrl+C 时原地保持, 由操作员选慢速回零或阻尼退出。运行日志写到 root/recordings/, 不进 K 轮目录。
-    prepare(name) 在每轮开始前让操作员复位场景, 再慢速去起始姿态(--start)。"""
+    异常 / Ctrl+C 时原地保持, 由操作员选慢速回零或阻尼退出。
+    make(label) 新建一次尝试的目录(attempts.new)。本次会话第一次尝试(标签 first)的目录在相机打开时就建好,
+    连接和切位置保持也记在它的 recording/ 里; 之后每次 prepare(label) 新建尝试目录, 运行日志切过去,
+    再让操作员复位场景、慢速去起始姿态(--start), 返回该目录; 续跑的尝试改为恢复到暂停时的现场(restore_pose)。"""
     with Keyboard() as kb:
         if not args.fake:
             for item in CHECKLIST:
                 if kb.ask(f'  [确认] {item} ? y 继续 / n 退出', 'yn') != 'y':
                     sys.exit('未确认, 退出。没有连接机械臂。')
         cams = FakeCameras(cfg) if args.fake else Cameras(cfg)
-        rec = Recorder(root / 'recordings' / time.strftime('%Y%m%d_%H%M%S'), cams, cfg['recording_fps'])
+        pending = [(first, make(first))]
+        rec = Recorder(pending[0][1] / 'recording', cams, cfg['recording_fps'])
         try:
             robot = FakeArm(home, rec) if args.fake else DualArm(cfg, rec)
             try:
@@ -184,15 +274,27 @@ def session(args, cfg, kin, home, root, body):
                 print('从阻尼切到位置保持(3 s, 原地不动) ...')
                 robot.move(q, dict(robot.opening), 3.0, kb, label='切位置保持')
 
-                def prepare(name):
-                    kb.ask(f'\n[{name}] 复位场景(吐司、烤面包机摆好; 夹爪里有吐司请先接住)后按 y', 'y')
-                    if args.start == 'home':  # 不去准备位, 留在零位只张开夹爪; Codex 自己用 EEF 动作展开
-                        ok = slow_move(robot, kin, cfg, kb, home, 1.0, '张开夹爪并留在零位', joint_band=False)
+                def prepare(label):
+                    if pending:
+                        expected, folder = pending.pop()
+                        if label != expected:
+                            raise RuntimeError(f'本次会话第一次尝试应为 {expected}, 实际是 {label}')
                     else:
-                        ok = slow_move(robot, kin, cfg, kb, cfg['ready_q'], 1.0, '张开夹爪并回准备位')
-                    if not ok:
-                        raise RuntimeError('未回到起始位, 中止')
+                        folder = make(label)
+                        rec.switch(folder / 'recording')
+                    pause = attempts.pause_state(folder)
+                    if pause is not None:
+                        restore_pose(robot, kin, cfg, kb, folder, pause)
+                    else:
+                        kb.ask(f'\n[{folder.name}] 复位场景(吐司、烤面包机摆好; 夹爪里有吐司请先接住)后按 y', 'y')
+                        if args.start == 'home':  # 不去准备位, 留在零位只张开夹爪; Codex 自己用 EEF 动作展开
+                            ok = slow_move(robot, kin, cfg, kb, home, 1.0, '张开夹爪并留在零位', joint_band=False)
+                        else:
+                            ok = slow_move(robot, kin, cfg, kb, cfg['ready_q'], 1.0, '张开夹爪并回准备位')
+                        if not ok:
+                            raise RuntimeError('未回到起始位, 中止')
                     kb.clear()
+                    return folder
 
                 body(prepare, robot, cams, kb)
                 if not slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False):
@@ -221,30 +323,45 @@ def setup(args):
     return cfg, task, system, runs, kin, real_contract(task, cfg), home_q(cfg)
 
 
+def open_group(root, kind, n, system, args):
+    """会话开始前(还没连机械臂): 有暂停的尝试时让操作员选续跑或作废, 其余未完成的尝试标 void。
+    返回 (本次第一个要跑的标签或 None, make)。"""
+    resume = attempts.paused(root)
+    if resume is not None:
+        with Keyboard() as kb:
+            choice = kb.ask(f'\n{resume.name} 上次因其它原因终止(已执行 {attempts.pause_state(resume)["decisions"]} 个动作)。'
+                            '1 = 从终止的动作继续, 2 = 作废, 这一轮重新开始', '12')
+        if choice == '2':
+            attempts.mark(resume, 'void', void_reason='operator chose not to resume')
+            resume = None
+    for name in attempts.open_group(root, kind, keep=resume):
+        print(f'未完成的尝试标为 void(目录保留, 不计分): {name}')
+
+    def make(label):
+        if resume is not None and read_json(resume / 'meta.json')['label'] == label:
+            return resume
+        return attempts.new(root, label, kind=kind, system=system['name'], model=system['model'],
+                            effort=system['effort'], start=args.start, fake=args.fake)
+    return attempts.next_label(root, kind, n), make
+
+
 def k0(args):
     cfg, task, system, runs, kin, contract, home = setup(args)
     root = runs / ('K0' if args.start == 'ready' else 'K0-home')
+    meta = dict(task_id=task['task_id'], system=system['name'])
+    first, make = open_group(root, 'k0', args.repeats, system, args)
 
     def body(prepare, robot, cams, kb):
-        rows = []
-        for i in range(1, args.repeats + 1):
-            folder = root / f'r{i}'
-            receipt = read_json(folder / 'client' / 'receipt.json')
-            if receipt is None:
-                if folder.exists():
-                    folder.rename(folder.with_name(f'{folder.name}.void-{int(time.time())}'))
-                prepare(folder.name)
-                receipt = run_round(system, task, kin, robot, cams, kb, contract, folder)
-            print(f'  {folder.name}: success={receipt["native_success"]} reason={receipt["termination_reason"]} '
-                  f'actions={receipt["native_control_steps"]}')
-            rows.append(receipt)
-        summary = dict(task_id=task['task_id'], system=system['name'], repeats=rows,
-                       mean_score=sum(r['score'] for r in rows) / len(rows),
-                       successes=sum(bool(r['native_success']) for r in rows), judge='human')
-        write_json(root / 'summary.json', summary)
+        def play(folder):
+            return run_round(system, task, kin, robot, cams, kb, contract, folder)
+
+        summary = run_k0(root, meta, args.repeats, prepare, play)
         print(json.dumps({k: v for k, v in summary.items() if k != 'repeats'}, ensure_ascii=False, indent=1))
 
-    session(args, cfg, kin, home, root, body)
+    if first is None:  # 都已判分: 只重写汇总, 不连机械臂
+        body(None, None, None, None)
+    else:
+        session(args, cfg, kin, home, first, make, body)
 
 
 def chain(args):
@@ -254,16 +371,19 @@ def chain(args):
     cfg, task, system, runs, kin, contract, home = setup(args)
     root = runs / (args.chain + ('' if args.start == 'ready' else '-home'))
     meta = dict(task_id=task['task_id'], system=system['name'], seeded=False, start=args.start, judge='human')
+    first, make = open_group(root, 'chain', args.horizon, system, args)
 
     def body(prepare, robot, cams, kb):
         def play(folder, k, previous):
-            prepare(folder.name)
             return run_round(system, task, kin, robot, cams, kb, contract, folder, 'Harness', k, chain=root,
                              previous=previous)
 
-        print(json.dumps(run_chain(root, meta, args.horizon, play), ensure_ascii=False, indent=1))
+        print(json.dumps(run_chain(root, meta, args.horizon, prepare, play), ensure_ascii=False, indent=1))
 
-    session(args, cfg, kin, home, root, body)
+    if first is None:  # 已成功或已满 horizon 轮: 只重写汇总, 不连机械臂
+        body(None, None, None, None)
+    else:
+        session(args, cfg, kin, home, first, make, body)
 
 
 def cameras(args):

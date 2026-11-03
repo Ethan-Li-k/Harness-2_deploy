@@ -4,6 +4,7 @@
     python -m physrsi_real.test_offline
 """
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -20,9 +21,9 @@ from physrsi_eval import protocol as P
 from physrsi_eval.loop import commit, prepare_workspace
 from physrsi_eval.util import read_json, write_json
 
-from . import sandbox
-from .__main__ import HOME_TOL, home_q, joint_limits_deg, load, run_chain, session
-from .episode import RealEpisode, RealToolHost, real_contract
+from . import attempts, sandbox
+from .__main__ import HOME_TOL, home_q, joint_limits_deg, load, open_group, run_chain, run_k0, run_round, session
+from .episode import RESUME_PROMPT, RealEpisode, RealToolHost, real_contract
 from .hardware import Cameras, DualArm, FakeArm, FakeCameras
 from .kinematics import ARMS, DualKinematics, mat_to_quat, quat_to_mat
 from .recorder import Recorder
@@ -40,11 +41,13 @@ def check(name, ok, detail=''):
 
 
 class FakeKeyboard:
-    def __init__(self, answer='n'):
+    def __init__(self, answer='n', by_choices=None):
         self.estop, self.goal, self.answer = threading.Event(), threading.Event(), answer
+        self.by_choices, self.prompts = by_choices or {}, []
 
     def ask(self, prompt, choices):
-        return self.answer
+        self.prompts.append(prompt)
+        return self.by_choices.get(choices, self.answer)
 
     def clear(self):
         pass
@@ -90,6 +93,55 @@ def stub_dual_arm(rec, bad_reads=0):
     robot.arms = {a: StubSdkArm(bad_reads) for a in ARMS}
     robot.opening = {a: 0.0 for a in ARMS}
     return robot
+
+
+SYSTEM = dict(name='fake', model='gpt-test', effort='xhigh', revision_window_s=60)
+
+
+class FakeAgent:
+    """RealAgent 替身, 不起进程。script() 给定每个 turn 依次运行的 fn(host), 可在里面抛 KeyboardInterrupt 模拟 Ctrl+C。"""
+    turns, log = [], []
+
+    def __init__(self, system, folder):
+        self.thread_id = None
+
+    @classmethod
+    def script(cls, *turns):
+        cls.turns, cls.log = list(turns), []
+
+    def start_thread(self, tools):
+        self.thread_id = 'thread-1'
+        self.log.append('start')
+
+    def resume_thread(self, thread_id):
+        self.thread_id = thread_id
+        self.log.append('resume ' + thread_id)
+
+    def run_turn(self, text, host, meter, window):
+        self.log.append(text)
+        meter.turn(True)
+        time.sleep(.01)
+        self.turns.pop(0)(host)
+        meter.turn(False)
+        return 'completed'
+
+    def close(self):
+        self.log.append('close')
+
+
+def play_round(folder, robot, kb, cams=None, condition='Context', k=0, chain=None, previous=None):
+    with patch('physrsi_real.__main__.RealAgent', FakeAgent):
+        return run_round(SYSTEM, TASK, KIN, robot, cams or FakeCameras(CFG), kb, real_contract(TASK, CFG), folder,
+                         condition, k, chain, previous)
+
+
+def interrupted(fn, *args, **kwargs):
+    """fn 是否以 KeyboardInterrupt 结束。"""
+    try:
+        fn(*args, **kwargs)
+    except KeyboardInterrupt:
+        return True
+    return False
 
 
 def read_arm_log(folder):
@@ -233,30 +285,40 @@ def test_dual_arm_log():
 
 
 def test_session_recording():
-    """session() 的接线: --fake 分支, 不连硬件。"""
+    """session() 的接线: --fake 分支, 不连硬件。每次尝试一个目录, 运行日志随 prepare 切过去。"""
     args = SimpleNamespace(fake=True, start='ready')
     root = Path(tempfile.mkdtemp()) / 'K0'
+
+    def make(label):
+        return attempts.new(root, label, kind='k0')
 
     def body(prepare, robot, cams, kb):
         prepare('r1')
         time.sleep(.1)
+        prepare('r2')
+        time.sleep(.6)  # recording_fps = 2: 让 r2 至少取到一组图
 
     def crash(prepare, robot, cams, kb):
         raise KeyboardInterrupt
 
     with patch('physrsi_real.__main__.Keyboard', lambda: FakeKeyboard('y')):
-        session(args, CFG, KIN, HOME, root, body)
-        time.sleep(1.1)  # recordings/ 按秒命名
+        session(args, CFG, KIN, HOME, 'r1', make, body)
         try:
-            session(args, CFG, KIN, HOME, root, crash)
+            session(args, CFG, KIN, HOME, 'r3', make, crash)
         except KeyboardInterrupt:
             pass
-    first, second = sorted((root / 'recordings').iterdir())
-    labels = [e['label'] for e in read_arm_log(first) if e['event'] == 'move_start']
-    check('session 全程记录: 切保持、去准备位、回零', len(labels) == 3 and labels[:2] == ['切位置保持', '张开夹爪并回准备位']
-          and labels[2].startswith('评测结束'), str(labels))
-    check('session 取图进日志', (first / 'cam_right_wrist' / '000000.jpg').is_file())
-    check('中止也进日志', 'abort' in [e['event'] for e in read_arm_log(second)])
+    folders = {label: attempts.find(root, label) for label in ('r1', 'r2', 'r3')}
+    check('尝试目录按 <时间>_<标签> 命名, 状态 running',
+          all(re.fullmatch(r'\d{8}_\d{6}_' + label, f.name) and read_json(f / 'meta.json')['status'] == 'running'
+              for label, f in folders.items()), str([f.name for f in folders.values()]))
+    r1, r2, r3 = (f / 'recording' for f in folders.values())
+    moves = {name: [e['label'] for e in read_arm_log(f) if e['event'] == 'move_start'] for name, f in (('r1', r1), ('r2', r2))}
+    check('session 按尝试分段记录: r1 = 切保持 + 去准备位, r2 = 去准备位 + 回零',
+          moves['r1'] == ['切位置保持', '张开夹爪并回准备位'] and len(moves['r2']) == 2
+          and moves['r2'][0] == '张开夹爪并回准备位' and moves['r2'][1].startswith('评测结束'), str(moves))
+    check('session 取图进日志, 每次尝试帧号从 0 起', (r1 / 'cam_right_wrist' / '000000.jpg').is_file()
+          and (r2 / 'cam_right_wrist' / '000000.jpg').is_file())
+    check('中止也进日志', 'abort' in [e['event'] for e in read_arm_log(r3)])
 
 
 def test_episode():
@@ -366,7 +428,10 @@ def test_sandbox_program():
 
 def test_harness_rounds():
     chain = Path(tempfile.mkdtemp())
-    k1 = chain / 'K01'
+    stale = attempts.new(chain, 'K01', kind='chain')  # 作废的一次 K01 尝试, m1_development 不该用它
+    write_json(stale / 'client' / 'receipt.json', dict(native_success=False))
+    attempts.mark(stale, 'void')
+    k1 = attempts.new(chain, 'K01', kind='chain')
     prepare_workspace(k1 / 'workspace')
     host, _, kb = new_host(folder=k1, k=1, chain=chain)
     contract = json.loads(host.call('robodojo_contract', {})['contentItems'][0]['text'])
@@ -384,21 +449,61 @@ def test_harness_rounds():
     check('收尾后仍可写 workspace(修订)', host.call('m1_files', summary)['success'])
     check('per-K summary 校验通过', P.summary_errors(k1 / 'workspace', None, 1) == [])
     commit(k1)
+    attempts.mark(k1, 'committed')
 
-    k2 = chain / 'K02'
+    k2 = attempts.new(chain, 'K02', kind='chain')
     prepare_workspace(k2 / 'workspace', k1 / 'snapshot')
     host, _, _ = new_host(folder=k2, k=2, chain=chain)
     contract = json.loads(host.call('robodojo_contract', {})['contentItems'][0]['text'])
     listing = json.loads(host.call('m1_development', dict(path=''))['contentItems'][0]['text'])
-    check('K2: 继承 K1 的 workspace, 看得到 K1 的结果和证据',
+    check('K2: 继承 K1 的 workspace, 看得到 K1 的结果和证据(不含作废的 K01 尝试)',
           (k2 / 'workspace/memory/improvements/K1.json').is_file() and len(contract['prior_harness_outcomes']) == 1
           and contract['prior_harness_outcomes'][0]['native_result']['success'] and 'H1/result.json' in listing)
+
+
+def test_run_k0():
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    meta = dict(task_id=TASK['task_id'], system='fake')
+    played = []
+
+    def prepare(label):
+        return attempts.new(root, label, kind='k0')
+
+    def play(crash_at=None):
+        def run(folder):
+            label = read_json(folder / 'meta.json')['label']
+            played.append(label)
+            if label == crash_at:  # 判分之前中断
+                raise KeyboardInterrupt
+            receipt = dict(native_success=label == 'r1', score=float(label == 'r1'),
+                           termination_reason='actor_completed', native_control_steps=1)
+            write_json(folder / 'client' / 'receipt.json', receipt)
+            return receipt
+        return run
+
+    try:
+        run_k0(root, meta, 3, prepare, play(crash_at='r2'))
+    except KeyboardInterrupt:
+        pass
+    voided = attempts.open_group(root, 'k0')
+    upcoming = attempts.next_label(root, 'k0', 3)
+    summary = run_k0(root, meta, 3, prepare, play())
+    states = sorted((m['label'], m['status']) for _, m in attempts.scan(root))
+    check('K0: r1 已判分不重跑, 中断的 r2 标 void(目录保留)后另开目录重跑',
+          played == ['r1', 'r2', 'r2', 'r3'] and upcoming == 'r2' and len(voided) == 1
+          and states == [('r1', 'graded'), ('r2', 'graded'), ('r2', 'void'), ('r3', 'graded')], f'{played} {states}')
+    check('K0 汇总: 每行带尝试目录名, 不含 void; 全部判分后 next_label 为 None',
+          [r['attempt'] for r in summary['repeats']] == [attempts.done(root, f'r{i}', 'k0').name for i in (1, 2, 3)]
+          and summary['successes'] == 1 and attempts.next_label(root, 'k0', 3) is None)
 
 
 def test_run_chain():
     root = Path(tempfile.mkdtemp()) / 'c1'
     meta = dict(task_id=TASK['task_id'], system='fake', seeded=False, start='ready', judge='human')
     played = []
+
+    def prepare(label):
+        return attempts.new(root, label, kind='chain')
 
     def play(outcomes, crash_at=None):
         def run(folder, k, previous):
@@ -414,15 +519,321 @@ def test_run_chain():
         return run
 
     try:
-        run_chain(root, meta, 17, play([False, False, True], crash_at=2))
+        run_chain(root, meta, 17, prepare, play([False, False, True], crash_at=2))
     except KeyboardInterrupt:
         pass
-    summary = run_chain(root, meta, 17, play([False, False, True]))
-    check('chain: K1 已提交不重跑, K2 中断作废后重跑, K3 成功即停', played == [1, 2, 2, 3]
-          and summary['first_success_k'] == 3 and summary['rounds'] == 3, f'{played} {summary}')
-    check('chain: 中断的 K02 改名为 void, workspace 逐轮继承',
-          len(list(root.glob('K02.void-*'))) == 1 and (root / 'K03/snapshot/memory/note1').is_file()
-          and (root / 'K03/snapshot/memory/note2').is_file() and not (root / 'K04').exists())
+    voided = attempts.open_group(root, 'chain')
+    upcoming = attempts.next_label(root, 'chain', 17)
+    summary = run_chain(root, meta, 17, prepare, play([False, False, True]))
+    check('chain: K1 已提交不重跑, K2 中断作废后重跑, K3 成功即停', played == [1, 2, 2, 3] and upcoming == 'K02'
+          and len(voided) == 1 and summary['first_success_k'] == 3 and summary['rounds'] == 3, f'{played} {summary}')
+    k02 = [m['status'] for _, m in attempts.scan(root) if m['label'] == 'K02']
+    k3 = attempts.done(root, 'K03', 'chain')
+    check('chain: 中断的 K02 标 void、目录保留, workspace 逐轮继承',
+          k02 == ['void', 'committed'] and (k3 / 'snapshot/memory/note1').is_file()
+          and (k3 / 'snapshot/memory/note2').is_file() and attempts.find(root, 'K04') is None, str(k02))
+    check('chain: curve 每行带尝试目录名; 成功后 next_label 为 None',
+          [r['attempt'] for r in read_json(root / 'curve.json')]
+          == [attempts.done(root, f'K{k:02d}', 'chain').name for k in (1, 2, 3)]
+          and attempts.next_label(root, 'chain', 17) is None)
+
+
+def ready_arm():
+    robot = FakeArm({a: v.copy() for a, v in READY.items()})
+    robot.opening = {a: 1.0 for a in ARMS}
+    return robot
+
+
+def test_ctrl_c_timeout():
+    """选 1: 本轮 0 分, 不退出, 接着跑下一轮。"""
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    robot, kb, holds = ready_arm(), FakeKeyboard('y', {'12': '1'}), []
+    robot.hold = lambda: holds.append(1)
+
+    def stuck(host):
+        pkt = packet(host.call('robodojo_start', {}))
+        host.call('robodojo_act', action(pkt, dl=(0, 0, .02)))
+        raise KeyboardInterrupt
+
+    FakeAgent.script(stuck, lambda host: host.call('robodojo_start', {}))
+    summary = run_k0(root, dict(task_id=TASK['task_id'], system='fake'), 2, lambda label: attempts.new(root, label, kind='k0'),
+                     lambda folder: play_round(folder, robot, kb))
+    r1, r2 = summary['repeats']
+    check('Ctrl+C 选 1: operator_timeout, 判失败 0 分, 不问成败', r1['termination_reason'] == 'operator_timeout'
+          and r1['score'] == 0 and not r1['native_success'] and r1['native_control_steps'] == 1
+          and len(kb.prompts) == 2 and '1 = Codex 执行时间过长' in kb.prompts[0], str(r1))
+    check('Ctrl+C 选 1: 臂先保持, K0 接着跑下一轮并计入平均', len(holds) == 1 and r2['native_success']
+          and summary['mean_score'] == .5 and attempts.next_label(root, 'k0', 2) is None, str(summary))
+    client = attempts.done(root, 'r1', 'k0')
+    check('Ctrl+C 选 1: 结果和推理预算都落盘, 无 pause.json', read_json(client / 'client/result.json')['reason'] == 'operator_timeout'
+          and (client / 'agent/reasoning-budget.json').is_file() and not (client / 'pause.json').exists())
+    check('Ctrl+C 选 1(K0): 不用接回线程', not any(line.startswith('resume') for line in FakeAgent.log), str(FakeAgent.log))
+
+
+def test_ctrl_c_pause_resume():
+    """选 2: 存状态后继续往外抛 Ctrl+C; 再次运行接回线程和 episode。"""
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    folder = attempts.new(root, 'r1', kind='k0')
+    robot, kb, seen = ready_arm(), FakeKeyboard('y', {'12': '2'}), {}
+
+    def first(host):
+        pkt = packet(host.call('robodojo_start', {}))
+        host.call('r1_notes', dict(text='remember this'))
+        seen['last'] = packet(host.call('robodojo_act', action(pkt, dl=(0, 0, .02))))
+        raise KeyboardInterrupt
+
+    FakeAgent.script(first)
+    check('Ctrl+C 选 2: KeyboardInterrupt 继续往外抛(由 session 复位退出)', interrupted(play_round, folder, robot, kb))
+    state = read_json(folder / 'pause.json')
+    check('Ctrl+C 选 2: 状态 paused, 不判分, 存下线程、位姿、夹爪、推理时间',
+          read_json(folder / 'meta.json')['status'] == 'paused' and not (folder / 'client/receipt.json').exists()
+          and state['thread_id'] == 'thread-1' and state['decisions'] == 1 and state['opening'] == robot.opening
+          and np.allclose(state['q']['left'], robot.q()['left']) and state['reasoning']['effective_reasoning_seconds'] > 0)
+    check('暂停的尝试: 不被自动标 void, 下一个标签仍是 r1', attempts.open_group(root, 'k0', keep=folder) == []
+          and attempts.next_label(root, 'k0', 3) == 'r1' and attempts.find(root, 'r1') == folder)
+
+    robot = FakeArm({a: np.array(v) for a, v in state['q'].items()})
+    robot.opening = state['opening']
+    kb = FakeKeyboard('y')
+
+    def second(host):
+        seen['early'] = host.call('robodojo_act', action(seen['last']))
+        seen['notes'] = host.call('r1_notes', dict(text=None))['contentItems'][0]['text']
+        pkt = packet(host.call('robodojo_start', {}))
+        seen['pkt'] = pkt
+        seen['stale'] = host.call('robodojo_act', action(seen['last']))
+        pkt = packet(host.call('robodojo_act', action(pkt, dl=(0, 0, .02))))
+        kb.goal.set()
+        seen['again'] = host.call('robodojo_start', {})
+        host.call('robodojo_act', action(pkt))
+
+    FakeAgent.script(second)
+    receipt = play_round(folder, robot, kb)
+    check('续跑: 接回原线程, 提示词换成续跑说明', FakeAgent.log == ['resume thread-1', RESUME_PROMPT, 'close'], str(FakeAgent.log))
+    check('续跑: 回到 running 后照常收尾', read_json(folder / 'meta.json')['status'] == 'running'
+          and attempts.pause_state(folder) is None and receipt['native_success'])
+    check('续跑: robodojo_start 之前动作被拒, 不复位、不算新 episode', not seen['early']['success']
+          and 'before robodojo_start' in seen['early']['contentItems'][0]['text']
+          and seen['pkt']['episode_id'] == state['episode_id'] and seen['pkt']['step_id'] == 1)
+    check('续跑: 新观测给出当前状态, 旧 request_id 作废', np.allclose(seen['pkt']['current_state'][:6], state['q']['left'])
+          and seen['pkt']['request_id'] != seen['last']['request_id'] and not seen['stale']['success'])
+    check('续跑: robodojo_start 只能调一次, 笔记接回, 动作数接着算', not seen['again']['success'] and seen['notes'] == 'remember this'
+          and receipt['native_control_steps'] == 2 and len(read_json(folder / 'client/history.json')) == 2)
+    budget = read_json(folder / 'agent/reasoning-budget.json')
+    check('续跑: 推理时间接着算', budget['effective_reasoning_seconds'] > state['reasoning']['effective_reasoning_seconds'], str(budget))
+
+
+def test_ctrl_c_mid_action():
+    """动作执行到一半时 Ctrl+C: 记下这个动作, 续跑回到实际停下的位姿, 编号不覆盖。"""
+    class Stopped(FakeArm):
+        def move(self, q_tgt, opening, duration, kb, label=''):
+            if label == 'action 001':
+                self._q = {a: (self._q[a] + np.asarray(q_tgt[a])) / 2 for a in ARMS}
+                raise KeyboardInterrupt
+            return super().move(q_tgt, opening, duration, kb, label)
+
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    folder = attempts.new(root, 'r1', kind='k0')
+    robot = Stopped({a: v.copy() for a, v in READY.items()})
+    robot.opening = {a: 1.0 for a in ARMS}
+
+    def turn(host):
+        pkt = packet(host.call('robodojo_start', {}))
+        pkt = packet(host.call('robodojo_act', action(pkt, dl=(0, 0, .02))))
+        host.call('robodojo_act', action(pkt, dl=(0, 0, .02)))
+
+    FakeAgent.script(turn)
+    check('动作中 Ctrl+C: 抛出且选 2', interrupted(play_round, folder, robot, FakeKeyboard('y', {'12': '2'})))
+    history = read_json(folder / 'client/history.json')
+    state = read_json(folder / 'pause.json')
+    check('动作中 Ctrl+C: 该动作以 aborted 进 history, 计入动作数', [h['status'] for h in history] == ['done', 'aborted']
+          and state['decisions'] == 2)
+    check('动作中 Ctrl+C: 存的是实际停下的位姿, 不是目标', np.allclose(state['q']['left'], robot.q()['left'])
+          and not np.allclose(state['q']['left'], history[1]['q_command']['left']))
+    robot = FakeArm({a: np.array(v) for a, v in state['q'].items()})
+    robot.opening = state['opening']
+    FakeAgent.script(lambda host: host.call('robodojo_start', {}))
+    play_round(folder, robot, FakeKeyboard('y'))
+    check('动作中 Ctrl+C: 续跑后新观测编号 2, previous_result 为 aborted', (folder / 'client/request_002.json').is_file()
+          and read_json(folder / 'client/request_002.json')['previous_result']['status'] == 'aborted'
+          and (folder / 'client/response_001.json').is_file())
+
+
+def test_session_resume():
+    """session 全流程(--fake 分支): 暂停 -> 回零退出 -> 再次运行选续跑 -> 恢复现场 -> 跑完。"""
+    args = SimpleNamespace(fake=True, start='ready')
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    seen = {}
+
+    def run(first, make, kb):
+        def body(prepare, robot, cams, _):
+            folder = prepare('r1')
+            time.sleep(.6)  # recording_fps = 2: 让这一段至少取到一组图
+            play_round(folder, robot, kb, cams)
+            seen['opening'] = dict(robot.opening)
+        with patch('physrsi_real.__main__.Keyboard', lambda: kb):
+            session(args, CFG, KIN, HOME, first, make, body)
+
+    def closed_left(host):
+        pkt = packet(host.call('robodojo_start', {}))
+        target = action(pkt, dl=(0, 0, .02))
+        target['target']['left']['gripper_closed'] = True
+        host.call('robodojo_act', target)
+        raise KeyboardInterrupt
+
+    kb = FakeKeyboard('y', {'12': '2', 'hx': 'h'})
+    with patch('physrsi_real.__main__.Keyboard', lambda: kb):
+        first, make = open_group(root, 'k0', 1, SYSTEM, args)
+    FakeAgent.script(closed_left)
+    check('session 暂停: Ctrl+C 传到外层', interrupted(run, first, make, kb))
+    folder = attempts.paused(root)
+    state = read_json(folder / 'pause.json')
+    frames = len((folder / 'recording/frames.jsonl').read_text().splitlines())
+    moves = [e['label'] for e in read_arm_log(folder / 'recording') if e['event'] == 'move_start']
+    check('session 暂停: 选 2 后走原来的复位(回零)', moves[-1] == '回零' and state['opening'] == {'left': 0.0, 'right': 1.0}, str(moves))
+
+    kb = FakeKeyboard('y', {'12': '1'})
+
+    def done(host):
+        seen['pkt'] = pkt = packet(host.call('robodojo_start', {}))
+        kb.goal.set()
+        host.call('robodojo_act', action(pkt))
+
+    with patch('physrsi_real.__main__.Keyboard', lambda: kb):
+        first, make = open_group(root, 'k0', 1, SYSTEM, args)
+    check('再次运行选 1: 沿用暂停的目录', '上次因其它原因终止(已执行 1 个动作)' in kb.prompts[0] and first == 'r1' and make('r1') == folder)
+    FakeAgent.script(done)
+    run(first, make, kb)
+    log = read_arm_log(folder / 'recording')
+    moves = [e['label'] for e in log if e['event'] == 'move_start']
+    i = moves.index('张开夹爪并回到终止时的位姿')
+    check('续跑: 先张开夹爪回到位姿, 再按原状闭合, 然后才交给 Codex', moves[i + 1] == '恢复夹爪'
+          and all(log[j]['opening'] == {'left': 1.0, 'right': 1.0} for j, e in enumerate(log) if e.get('label') == moves[i])
+          and next(e for e in log if e.get('label') == '恢复夹爪')['opening'] == state['opening'], str(moves))
+    check('续跑: Codex 第一次观测就是暂停时的位姿和夹爪', all(
+        np.allclose(seen['pkt']['current_state'][n * 7:n * 7 + 6], state['q'][a]) for n, a in enumerate(ARMS))
+        and seen['opening']['left'] == 0.0 and seen['opening']['right'] == 1.0)
+    check('续跑提示: 让操作员对照最后的观测恢复场景、把吐司放回夹爪', any('对照 Codex 最后看到的画面' in p for p in kb.prompts)
+          and any('把吐司放回' in p for p in kb.prompts), str(kb.prompts))
+    rows = [json.loads(line)['n'] for line in (folder / 'recording/frames.jsonl').read_text().splitlines()]
+    check('续跑: 运行日志接着写, 帧号不重复', len(rows) > frames > 0 and rows == list(range(len(rows))), f'{frames} -> {len(rows)}')
+    check('续跑: 日志里有 pause 和 episode_resume', {'pause', 'episode_resume'} <= {e['event'] for e in log})
+
+
+def test_void_paused():
+    args = SimpleNamespace(fake=True, start='ready')
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    paused = attempts.new(root, 'r1', kind='k0')
+    attempts.pause(paused, dict(decisions=3))
+    with patch('physrsi_real.__main__.Keyboard', lambda: FakeKeyboard('y', {'12': '2'})):
+        first, make = open_group(root, 'k0', 3, SYSTEM, args)
+    meta = read_json(paused / 'meta.json')
+    fresh = make('r1')
+    check('再次运行选 2: 暂停的尝试标 void, 另开目录重跑', meta['status'] == 'void' and first == 'r1' and fresh != paused
+          and attempts.pause_state(fresh) is None and 'not to resume' in meta['void_reason'], str(meta))
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    paused = attempts.new(root, 'r1', kind='k0')
+    attempts.pause(paused, dict(decisions=3))
+    stale = attempts.new(root, 'r2', kind='k0')
+    with patch('physrsi_real.__main__.Keyboard', lambda: FakeKeyboard('y', {'12': '1'})):
+        first, make = open_group(root, 'k0', 3, SYSTEM, args)
+    check('选续跑时其余未完成的尝试照常标 void', read_json(stale / 'meta.json')['status'] == 'void'
+          and read_json(paused / 'meta.json')['status'] == 'paused')
+
+
+def test_resume_failure():
+    """线程接不回来(比如 rollout 没了): 尝试仍是 paused, 下次还能选。"""
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    folder = attempts.new(root, 'r1', kind='k0')
+    attempts.pause(folder, dict(thread_id='lost', episode_id=None, decisions=0, reasoning=dict(
+        effective_reasoning_seconds=0.0, excluded_seconds=0.0)))
+
+    class Lost(FakeAgent):
+        def resume_thread(self, thread_id):
+            raise RuntimeError('thread/resume failed')
+
+    try:
+        with patch('physrsi_real.__main__.RealAgent', Lost):
+            run_round(SYSTEM, TASK, KIN, ready_arm(), FakeCameras(CFG), FakeKeyboard('y'), real_contract(TASK, CFG), folder)
+        raised = False
+    except RuntimeError:
+        raised = True
+    check('接回线程失败: 报错, 尝试仍是 paused', raised and attempts.paused(root) == folder)
+
+
+def test_ctrl_c_after_close():
+    """物理动作关闭后 Codex 还在修订: 不问原因, 走原来的中止流程, 下次标 void。"""
+    root = Path(tempfile.mkdtemp()) / 'K0'
+    folder = attempts.new(root, 'r1', kind='k0')
+    kb = FakeKeyboard('y', {'12': '2'})
+
+    def turn(host):
+        host.close('actor_completed')
+        raise KeyboardInterrupt
+
+    FakeAgent.script(turn)
+    check('收尾后 Ctrl+C: 不问原因, 也不暂停', interrupted(play_round, folder, ready_arm(), kb)
+          and not any('终止原因' in p for p in kb.prompts) and read_json(folder / 'meta.json')['status'] == 'running')
+
+
+def test_chain_ctrl_c():
+    root = Path(tempfile.mkdtemp()) / 'c1'
+    meta = dict(task_id=TASK['task_id'], system='fake', seeded=False, start='ready', judge='human')
+    resume = []
+
+    def prepare(label):
+        return resume.pop() if resume else attempts.new(root, label, kind='chain')
+
+    def play(kb):
+        def run(folder, k, previous):
+            return play_round(folder, ready_arm(), kb, condition='Harness', k=k, chain=root, previous=previous)
+        return run
+
+    def summary(k):
+        return lambda host: host.call('m1_files', dict(operation='write', path=f'memory/improvements/K{k}.json',
+                                                       text=json.dumps(dict(k=k, summary='tried'))))
+
+    def stuck(host):
+        packet(host.call('robodojo_start', {}))
+        raise KeyboardInterrupt
+
+    def noted(host):
+        host.call('m1_files', dict(operation='write', path='memory/k2.txt', text='before pause'))
+        host.call('robodojo_start', {})
+        raise KeyboardInterrupt
+
+    FakeAgent.script(stuck, summary(1), noted)
+    kb, reasons = FakeKeyboard('y'), iter('12')  # K1 选 1, K2 选 2
+    kb.ask = lambda prompt, choices: next(reasons) if choices == '12' else 'y'
+    check('chain: K2 选 2 时 Ctrl+C 往外抛', interrupted(run_chain, root, meta, 2, prepare, play(kb)))
+    k1 = attempts.done(root, 'K01', 'chain')
+    log = FakeAgent.log
+    check('chain 选 1: 判 0 分后换新进程接回线程修订, 然后提交', log[:2] == ['start', P.tool_specs('Harness')[0]]
+          and log[2:4] == ['close', 'resume thread-1'] and 'operator_timeout' in log[4]
+          and (k1 / 'snapshot/memory/improvements/K1.json').is_file(), str(log[:5])[:300])
+    check('chain 选 1: 记进 curve 和 revision.json', read_json(root / 'curve.json')[0]['reason'] == 'operator_timeout'
+          and read_json(root / 'curve.json')[0]['score'] == 0 and read_json(k1 / 'revision.json')['summary_errors'] == [])
+
+    k2 = attempts.paused(root)
+    check('chain 选 2: K02 暂停, workspace 保留', read_json(k2 / 'meta.json')['label'] == 'K02'
+          and (k2 / 'workspace/memory/k2.txt').read_text() == 'before pause'
+          and attempts.next_label(root, 'chain', 2) == 'K02')
+    resume.append(k2)
+    kb = FakeKeyboard('y')
+
+    def finish(host):
+        kb.goal.set()
+        pkt = packet(host.call('robodojo_start', {}))
+        host.call('robodojo_act', action(pkt))
+        summary(2)(host)
+
+    FakeAgent.script(finish)
+    done = run_chain(root, meta, 2, prepare, play(kb))
+    check('chain 续跑: 沿用 workspace(不重新从 K1 snapshot 复制), 成功后提交', done['first_success_k'] == 2
+          and read_json(k2 / 'meta.json')['status'] == 'committed'
+          and (k2 / 'snapshot/memory/k2.txt').read_text() == 'before pause'
+          and (k2 / 'snapshot/memory/improvements/K1.json').is_file(), str(done))
+    check('chain 续跑: m1_development 用的是同一个尝试', attempts.round_dir(root, 2) == k2)
 
 
 if __name__ == '__main__':
@@ -438,6 +849,15 @@ if __name__ == '__main__':
     test_estop_and_actor_completed()
     test_sandbox_program()
     test_harness_rounds()
+    test_run_k0()
     test_run_chain()
+    test_ctrl_c_timeout()
+    test_ctrl_c_pause_resume()
+    test_ctrl_c_mid_action()
+    test_session_resume()
+    test_void_paused()
+    test_resume_failure()
+    test_ctrl_c_after_close()
+    test_chain_ctrl_c()
     print(f'\n{sum(results)}/{len(results)} passed')
     sys.exit(0 if all(results) else 1)

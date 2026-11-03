@@ -293,3 +293,48 @@ URDF 事实:joint6 轴为 link5 系 +x,限位 ±120°;零位时该轴指向基�
 
 commit: 无
 
+
+## 2026-11-02 结果目录改为按尝试、按时间命名
+
+**问题**:用户要求结果目录统一用时间命名,一次实验的全部信息放在同一个目录里。旧结构中,`r<i>/`、`K<kk>/` 作废时会改名为 `.void-<ts>`,运行日志单独放在 `recordings/<ts>/`,每段日志跨多个 episode。
+
+**改动**
+- 新增 `physrsi_real/attempts.py`:每次 episode 尝试一个目录 `<YYYYmmdd_HHMMSS>_<r<i>|K<kk>>/`,含 `meta.json`(状态 running → graded → committed / void)、`client/`、`agent/`、`recording/`。作废只改 `meta.json` 里的状态,目录不改名。上游 `evidence.round_dir` 改为按标签查找,所以 `m1_development` 不会读到作废的尝试。
+- `recorder.py`:新增 `switch()`,每次尝试开始时把日志切到该尝试目录的 `recording/`,后台取图不中断,帧号从 0 重新计数。
+- `__main__.py`:新增 `run_k0()`;`run_chain()`、`session()` 改为新结构;续跑前先把未完成的尝试标为 void;都已完成时只重写汇总,不连接机械臂。`summary.json` 和 `curve.json` 的每行增加 `attempt` 字段(目录名)。
+- `scripts/migrate_k0_r3.py`:一次性迁移脚本,把 `gpt-6-astra/.../K0/r3` 和 `recordings/20261102_190228` 合并为 `K0/20261102_190228_r3/`,状态记为 void(19:53 被 Ctrl+C 中止,未判分)。默认只打印对照表,加 `--apply` 才执行。
+- 测试:`physrsi_real.test_offline` 54/54 通过。新增覆盖:按尝试分段录制、K0/chain 中断后标 void 再重跑、汇总行带目录名、作废尝试不进入 `m1_development`。
+- `docs/COMMANDS.md` 已同步更新。
+
+**注意**
+- 用户已执行迁移,并删除了 K0 下其余旧目录(r1、r2、`*.void-*`)以及 `gpt-6-astra-fake`、`gpt-6-sol` 下的旧结构结果。原本加过"组里有旧结构目录就拒绝运行"的检查,用户确认用不上,已去掉。
+- 真机未执行。
+
+commit: 无
+
+
+## 2026-11-02 Codex 操控中 Ctrl+C:选择终止原因,可从终止的动作续跑
+
+**问题**:用户要求 Codex 操控机械臂时按 Ctrl+C 先选原因。选"执行时间过长":视为操作结束,得分为零。选"其它原因":再次运行时可以选择从上次终止的动作继续。
+
+**先实测了 Codex 的行为**(codex 0.166.0,本地假 Responses 服务,不耗额度、不连机械臂)
+- 终端 Ctrl+C 会连带杀掉 `codex app-server`(退出码 -2),它和 Python 在同一个前台进程组。
+- 新进程 `thread/resume` 能接回线程:SIGINT、stdin 关闭、kill、`turn/interrupt` 四种中断方式都行。历史和动态工具从 `codex-home` 的 rollout 恢复,`instructions` 和工具列表与首轮相同,没回复的工具调用补成 `aborted`。`thread/resume` 会校验 provider。
+- r3 那条真实线程的副本(77 MB、180 个动作、含一次 compaction)1.4 s 恢复完,新 turn 正常完成。
+
+**改动**
+- `episode.py`:新增 `RealAgent.resume_thread`、`RESUME_PROMPT`、`RealEpisode.snapshot/resume`、`RealToolHost.resume`。新增终止原因 `operator_timeout`(判失败,不问成败)。动作执行到一半被打断时在 `history.json` 里记为 `aborted`。"是否开始过"改看 `episode_id`,续跑时 `started` 留 False,这样 Codex 调 `robodojo_start` 才拿到新观测,之前的动作被拒绝。
+- `__main__.py`:`run_round` 捕获 Codex 操控期间的 `KeyboardInterrupt`:原地保持后选原因。选 1 判 0 分并照常收尾;chain 用新进程接回线程做修订。选 2 写 `pause.json`,再把 Ctrl+C 往外抛给 `session` 复位。新增 `restore_pose`(夹爪先张开回到位姿,再闭合)、`no_interrupt`(`recover` 也改用它)。`open_group` 询问续跑或作废。`run_chain` 续跑时不重建 workspace。
+- `attempts.py`:新增状态 `paused` 和 `pause.json`,`open_group` 增加 `keep`。
+- `recorder.py`:续跑的尝试接着写同一个 `recording/`,帧号接着数。
+- 测试:`physrsi_real.test_offline` 89/89 通过(新增 35 项)。另在 scratchpad 跑了一次端到端演练:真 `RealAgent` + 真 `codex app-server` + 假模型 + 假臂,真 SIGINT 发给整个进程组,覆盖 K0 选 1、K0 选 2 后续跑、动作执行中打断、chain 选 1 后修订,11/11 通过。这个脚本没有进仓库。
+- `docs/COMMANDS.md` 已同步更新。
+
+**注意**
+- 合约的 `terminal` 字段没有加"操作员判定超时",因为改 Codex 能看到的文本等于改实验条件。`operator_stop` 已经提到操作员可以停止;chain 的修订反馈里 Codex 能看到 `operator_timeout`。
+- 续跑时 Codex 多收到一条 `RESUME_PROMPT`,这是新增的实验条件。`RESUME_PROMPT` 只说明事实,不含任务策略。
+- 回到终止位姿走关节直线,不检查与物体碰撞,靠操作员清空路径。
+- 模型正在进行的推理在 Ctrl+C 时丢失。接回后从上一个已完成的步骤继续。
+- 真机未执行,真实模型下的续跑也没有跑过(会消耗额度),只用假模型验证过。
+
+commit: 无

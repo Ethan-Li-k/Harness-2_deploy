@@ -76,22 +76,47 @@ python -m physrsi_real codex-check --system gpt-6-astra  # 只做 Codex 握手,�
 python -m physrsi_real k0 --system gpt-6-astra --fake    # 演练:假臂 + 灰图,会消耗模型额度
 python -m physrsi_real k0 --system gpt-6-astra           # 真机:3 个 episode,连接前两臂必须在零位
 python -m physrsi_real chain --system gpt-6-astra        # 真机 optimize:K1..K17,第一次成功即停,中断后同一命令续跑
+# k0 / chain 中断后重跑同一命令;若上次是 Ctrl+C 选"其它原因"终止的,开头会问要不要从终止的动作继续
 ```
 
 | 按键 | 作用 |
 |---|---|
 | 空格 | 急停:保持当前位置,本 episode 判失败 |
 | `g` | 操作员判定吐司已放入:本 episode 判成功并结束 |
-| `Ctrl+C` | 中止:臂保持当前位置,再选 `h` 慢速回零或 `x` 阻尼退出 |
+| `Ctrl+C` | Codex 操控期间:臂保持当前位置,再选终止原因(见下)。其它时候:中止,臂保持当前位置,再选 `h` 慢速回零或 `x` 阻尼退出 |
+
+Codex 操控期间按 `Ctrl+C`(2026-11-02 起),臂先原地保持,然后按数字键选原因,选择期间再按 `Ctrl+C` 无效:
+
+- `1` Codex 执行时间过长:本轮以 `operator_timeout` 结束,判失败、0 分,不再问成败。进程不退出:K0 接着跑下一个 episode;chain 照常修订、提交、进下一轮。
+- `2` 其它原因:不判分,尝试状态记为 `paused`,写 `pause.json`,然后走 `h` / `x` 复位并退出。
+
+上次选了 `2` 的话,重跑同一条命令时会先问:`1` 从终止的动作继续;`2` 作废(标 `void`),这一轮重新开始。选继续后的流程:
+
+1. 检查清单、连接(两臂必须在零位,和平时一样)。
+2. 对照提示里的 `client/observations/<n>/`(Codex 最后看到的画面)恢复场景,按 `y`。吐司如果在夹爪里,这一步先不放。
+3. 张开夹爪,慢速回到终止时的实测位姿。路径只校验高度和两臂间距,**不检查与物体碰撞**,清空路径后按 `y`。
+4. 如果终止时有夹爪闭合:放回吐司,手离开后按 `y` 闭合。
+5. Codex 接回原线程,收到一条续跑说明,调一次 `robodojo_start` 取新观测后继续。旧 `request_id` 作废。
+
+续跑写同一个尝试目录,动作数、`r1_notes`、已用推理时间(4200 s 上限)接着算,运行日志帧号接着数。
+
+- 动作执行到一半被打断时,这个动作在 `history.json` 里记为 `aborted`,也算一个动作;续跑回到的是实际停下的位姿,不是动作目标。
+- 暂停时如果 Codex 还没对最新观测做出动作,续跑的第一份观测会覆盖 `request_<n>.json` 和 `observations/<n>/`。旧的那份在 `recording/` 和 Codex 线程里还有。
+- 物理动作已关闭后(Codex 在修订或收尾)按 `Ctrl+C` 不问原因,仍走中止流程,这一轮下次标 `void` 重跑。
+- 接回线程靠尝试目录里的 `agent/codex-home/`,不要删。接不回来时会报错退出,尝试仍是 `paused`,重跑时选 `2` 作废即可。
+- `Ctrl+C` 会连带杀掉 `codex app-server`(它和 Python 在同一个前台进程组),所以模型正在进行的推理会丢失,接回的线程从上一个已完成的步骤继续。
 
 - 右腕相机倒装,`config.json` 里 `cam_right_wrist` 设了 `rotate_180`,取图后转 180° 转正。`cameras` 命令和评测拿到的都是转正后的图;`scripts/capture_cameras.py` 不读这项,仍输出原始朝向。
 - 每个 episode 开始前,要求复位场景并按 `y`,之后双臂张开夹爪,用 ≥6 s 慢速移到准备位 `ready_q`(每臂一组,J1 与零位相同:左 +90°、右 -90°)。
 - 每个动作的执行方式:先离线做有界 IK,然后校验关节余量带 5°、所有关键点与指尖不低于桌面 +1 cm、两臂间距 ≥10 cm、单步关节变化 ≤0.1 rad;校验不通过就拒绝,臂不动。每个动作执行约 1 s。
-- 输出在 `runs_real/<system>/toast_into_toaster/K0/r<i>/`(client/ 下是观测、动作、图像和 receipt;agent/ 下是 Codex 事件日志),`summary.json` 记录平均分。中断后重跑同一条命令,已判分的 episode 会跳过。
-- 运行日志:`k0` / `chain`(含 `--fake`)从相机打开到退出全程记录,写到结果目录(`K0/`、`K0-home/` 或 chain 目录)的 `recordings/<时间戳>/`,启动时终端会打印路径。崩溃或中断时已写入的内容不丢。
-  - `arm.jsonl`:每行一条,`t` 为 `time.time()`。`move_start`(标签、目标关节角、时长)、`sample`(运动中约 50 Hz 的实测关节角和夹爪)、`move_end`、`hold`、`damp`、`rejected`(被拒动作及原因)、`episode_start` / `episode_end`、`abort`。回零、准备位这些 episode 之外的运动也在内。`action 012` 对应 `client/response_012.json`。
-  - `cam_*/<n>.jpg` + `frames.jsonl`:三路图像,默认每秒 2 组(`config.json` 的 `recording_fps`),约 1 GB/小时。`frames.jsonl` 记每组的取图起止时间,与 `arm.jsonl` 同一时钟。一组三张依次取,不是同一瞬间。三路串行取一组约 0.3 s,上限约 2.7 组/秒,设得再高也不会更快。评测取图和录制共用相机,观测最多多等约 0.3 s。
-  - 日志不在 `K*/client/` 下,`m1_development` 读不到,不影响 agent 能看到的信息。
+- 输出目录结构(2026-11-02 起,见 `physrsi_real/attempts.py`):每次 episode 尝试一个目录 `<组>/<YYYYmmdd_HHMMSS>_<标签>/`,建好后不再改名。组为 `K0/`、`K0-home/` 或 chain 目录;标签为 `r<i>`(K0 第 i 个 episode)或 `K<kk>`(chain 第 k 轮)。
+  - 尝试目录下:`meta.json`(标签、system、起始姿态、是否假臂、状态及最近一次进入各状态的时间);`pause.json`(最近一次暂停时的 Codex 线程、关节角、夹爪、已用推理时间);`client/`(观测、动作、图像、receipt);`agent/`(Codex 事件日志和 `codex-home`);`recording/`(运行日志,见下)。
+  - 状态:`running` → `graded`(K0 到此完成)→ `committed`(chain 已提交);Ctrl+C 选"其它原因"时 `running` → `paused`,选继续后回到 `running`。重跑同一条命令时,除选了继续的尝试外,先把未完成的尝试标为 `void`(目录保留、不计分),再从下一个未完成的标签另开新目录。完成的尝试会跳过。
+  - 组下的 `summary.json` 记录平均分,每行的 `attempt` 是对应的目录名。
+- 运行日志:`k0` / `chain`(含 `--fake`)从相机打开到退出全程记录,按尝试分段写到各尝试目录的 `recording/` 下,启动时和每次切换时终端都会打印路径。每段从"复位场景"提示开始,到下一次尝试开始或会话结束为止;会话的第一次尝试还包含连接后的切位置保持。续跑的尝试接着上次写。崩溃或中断时已写入的内容不丢。
+  - `arm.jsonl`:每行一条,`t` 为 `time.time()`。`move_start`(标签、目标关节角、时长)、`sample`(运动中约 50 Hz 的实测关节角和夹爪)、`move_end`、`hold`、`damp`、`rejected`(被拒动作及原因)、`episode_start` / `episode_resume` / `episode_end`、`pause`、`abort`。回零、准备位这些 episode 之外的运动也在内。`action 012` 对应 `client/response_012.json`。
+  - `cam_*/<n>.jpg` + `frames.jsonl`:三路图像,帧号在每次尝试内从 0 起(续跑时接着数),默认每秒 2 组(`config.json` 的 `recording_fps`),约 1 GB/小时。`frames.jsonl` 记每组的取图起止时间,与 `arm.jsonl` 同一时钟。一组三张依次取,不是同一瞬间。三路串行取一组约 0.3 s,上限约 2.7 组/秒,设得再高也不会更快。评测取图和录制共用相机,观测最多多等约 0.3 s。
+  - 日志不在 `client/` 下,`m1_development` 读不到,不影响 agent 能看到的信息。agent 也看不到尝试目录名,它只能通过 `H<k>/` 虚拟路径访问。
 
 ### chain(optimize,K1..K17)
 
@@ -99,7 +124,7 @@ python -m physrsi_real chain --system gpt-6-astra        # 真机 optimize:K1..K
 - 修订期间(最长为 system 的 `revision_window_s`,一般是 1800 s)臂原地保持,操作员不要离开。夹爪里如果有吐司,等下一轮复位时再取出。
 - Harness 比 K0 多三个工具:`m1_files`(读写自己的 workspace)、`m1_program`(运行 workspace 里的 Python 程序,程序通过 stdio 调用 `robodojo_act`,每个动作同样经过安全校验和急停)、`m1_development`(读取本 chain 之前各轮的证据)。
 - **`m1_program` 只在 bwrap 沙箱里运行**(`physrsi_real/sandbox.py`):看不到 CAN 和网络,workspace 只读,看不到 `/home`,不继承宿主的环境变量,解释器为系统 `/usr/bin/python3`(3.8,带 numpy/PIL/cv2)。`chain` 启动时先做沙箱自检,不通过就退出,不会连接机械臂,也没有无沙箱的退路。上游的 `sandbox: auto` 在本机会退回无沙箱运行(bubblewrap 0.4.0 不支持 `--clearenv`,探测命令也没绑定 `/lib64`),所以不能用。
-- 输出在 `runs_real/<system>/toast_into_toaster/<chain>/K<kk>/`(`--start home` 时目录名为 `<chain>-home`)。每轮目录下有 `client/`、`agent/`、`workspace/`、`snapshot/`、`revision.json`;chain 目录下有 `curve.json`(每轮分数)和 `summary.json`(`first_success_k`)。已提交的轮次在续跑时跳过;判过分但没提交的轮次改名为 `.void-<时间>` 后重跑。
+- 输出在 `runs_real/<system>/toast_into_toaster/<chain>/<YYYYmmdd_HHMMSS>_K<kk>/`(`--start home` 时 chain 目录名为 `<chain>-home`)。目录结构同上;每轮尝试目录下另有 `workspace/`、`snapshot/`、`revision.json`。chain 目录下有 `curve.json`(每轮分数和 `attempt` 目录名)和 `summary.json`(`first_success_k`)。已提交的轮次在重跑时跳过;判过分但没提交的轮次标为 `void`,并另开目录重跑。Ctrl+C 选"其它原因"暂停的轮次选继续时沿用自己的 workspace。
 
 ## 开机流程
 
