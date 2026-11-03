@@ -11,7 +11,8 @@
                                                        m1_program 只在 bwrap 沙箱里跑(sandbox.py), 自检不过不连机械臂
 
 S 为 ref/repo/PhysRSI-Eval-code/configs/systems/ 下的名字(如 gpt-6-astra)或一个 system JSON 路径。
-运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定已完成(判成功),
+k0 / chain 支持 --task TASK, 默认 toast_into_toaster; 可选任务见子命令 --help。
+运行中: 空格 = 急停(本 episode 判失败), g = 操作员判定任务全部完成(判成功),
 Ctrl+C = 中止(臂原地保持, 再选 h 慢速回零 / x 阻尼退出; 复位期间再按 Ctrl+C 无效, 防止直接进阻尼下沉)。
 Codex 操控期间按 Ctrl+C 先选原因: 1 = 执行时间过长, 本轮判失败(0 分)并继续下一轮, 不退出;
 2 = 其它原因, 走上面的中止流程, 再次运行同一命令时可选择从终止的动作继续(见 run_round / restore_pose)。
@@ -43,20 +44,23 @@ from .kinematics import ARMS, DualKinematics
 from .recorder import Recorder
 
 HERE = ROOT / 'physrsi_real'
+TASK_NAMES = ('toast_into_toaster', 'stack_blocks_by_language', 'cover_blocks', 'insert_key', 'plug_in_charger')
 HOME_TOL = np.radians(8.0)  # 判定"在零位": 与 config.json 的 home_q_deg 比, 留给手动摆放的误差
 CHECKLIST = [
     '两臂基座 1.5 m 半径内无人员、无易碎物',
     '手放在电源开关 / 急停上',
     '两臂都停在零位(折叠收拢, 左臂 J1≈+90°、右臂 J1≈-90°, 见 config.json home_q_deg)',
     'can1 = 左臂, can3 = 右臂, 已对照实物',
-    '烤面包机未通电(防烫、防误触发)',
     'config.json 里 table_z_m / tip_offset_m 已按实物核对',
 ]
 
 
-def load():
+def load(task_name='toast_into_toaster'):
+    if task_name not in TASK_NAMES:
+        raise ValueError(f'未知任务: {task_name}; 可选: {", ".join(TASK_NAMES)}')
     cfg = json.loads((HERE / 'config.json').read_text())
-    task = json.loads((HERE / 'task.json').read_text())
+    path = HERE / 'task.json' if task_name == 'toast_into_toaster' else HERE / 'tasks' / f'{task_name}.json'
+    task = json.loads(path.read_text())
     return cfg, task
 
 
@@ -121,12 +125,12 @@ def restore_pose(robot, kin, cfg, kb, folder, pause):
     暂停时的位姿可能贴着关节余量带(动作只禁止往带内更深处走), 所以不查余量带。"""
     seen = sorted((folder / 'client' / 'observations').glob('*'))
     kb.ask(f'\n[{folder.name}] 续跑: 恢复场景' + (f'(对照 Codex 最后看到的画面 {seen[-1]})' if seen else '') +
-           '; 吐司如果在夹爪里, 等臂到位后再放回。好了按 y', 'y')
+           '; 物体如果在夹爪里, 等臂到位后再放回。好了按 y', 'y')
     goal = {arm: np.array(pause['q'][arm]) for arm in ARMS}
     if not slow_move(robot, kin, cfg, kb, goal, 1.0, '张开夹爪并回到终止时的位姿', joint_band=False):
         raise RuntimeError('未回到终止时的位姿, 中止')
     if not all(pause['opening'].values()):
-        kb.ask('\n终止时有夹爪闭合: 需要的话现在把吐司放回, 手离开后按 y 闭合夹爪', 'y')
+        kb.ask('\n终止时有夹爪闭合: 需要的话现在把物体放回, 手离开后按 y 闭合夹爪', 'y')
         if robot.move(goal, pause['opening'], GRIPPER_S, kb, label='恢复夹爪') == 'estop':
             raise RuntimeError('恢复夹爪时急停, 中止')
 
@@ -257,9 +261,11 @@ def session(args, cfg, kin, home, first, make, body):
     make(label) 新建一次尝试的目录(attempts.new)。本次会话第一次尝试(标签 first)的目录在相机打开时就建好,
     连接和切位置保持也记在它的 recording/ 里; 之后每次 prepare(label) 新建尝试目录, 运行日志切过去,
     再让操作员复位场景、慢速去起始姿态(--start), 返回该目录; 续跑的尝试改为恢复到暂停时的现场(restore_pose)。"""
+    _, task = load(getattr(args, 'task', 'toast_into_toaster'))
+    operator = task['operator']
     with Keyboard() as kb:
         if not args.fake:
-            for item in CHECKLIST:
+            for item in CHECKLIST + operator['checklist']:
                 if kb.ask(f'  [确认] {item} ? y 继续 / n 退出', 'yn') != 'y':
                     sys.exit('未确认, 退出。没有连接机械臂。')
         cams = FakeCameras(cfg) if args.fake else Cameras(cfg)
@@ -286,7 +292,8 @@ def session(args, cfg, kin, home, first, make, body):
                     if pause is not None:
                         restore_pose(robot, kin, cfg, kb, folder, pause)
                     else:
-                        kb.ask(f'\n[{folder.name}] 复位场景(吐司、烤面包机摆好; 夹爪里有吐司请先接住)后按 y', 'y')
+                        kb.ask(f'\n[{folder.name}] 复位场景({operator["scene"]}; 夹爪里有物体请先接住)后按 y', 'y')
+                        print(f'成功标准: {operator["success"]}。g = 确认全部完成。')
                         if args.start == 'home':  # 不去准备位, 留在零位只张开夹爪; Codex 自己用 EEF 动作展开
                             ok = slow_move(robot, kin, cfg, kb, home, 1.0, '张开夹爪并留在零位', joint_band=False)
                         else:
@@ -315,7 +322,7 @@ def session(args, cfg, kin, home, first, make, body):
 
 
 def setup(args):
-    cfg, task = load()
+    cfg, task = load(getattr(args, 'task', 'toast_into_toaster'))
     system = load_system(args.system)
     task['public_task']['robot_and_action_contract'].update(model=system['model'], effort=system['effort'])
     runs = ROOT / cfg['runs_dir'] / (system['name'] + ('-fake' if args.fake else '')) / task['task_id']
@@ -424,6 +431,7 @@ def main():
     for name in ('k0', 'chain'):
         p = sub.add_parser(name)
         p.add_argument('--system', required=True)
+        p.add_argument('--task', choices=TASK_NAMES, default='toast_into_toaster', help='任务名称，默认吐司放入烤面包机')
         if name == 'k0':
             p.add_argument('--repeats', type=int, default=3)
         else:

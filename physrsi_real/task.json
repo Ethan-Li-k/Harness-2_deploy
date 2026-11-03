@@ -1,30 +1,51 @@
 {
- "task_id": "toast_into_toaster",
- "robodojo_category": "real_robot",
- "scoring": {"kind": "binary", "judge": "human"},
- "native_horizon_steps": null,
- "native_instruction": "Put the toast into the toaster.",
- "public_instruction": "Put the toast into the toaster. The toast should end up inside a toaster slot, not resting on top of the toaster or beside it.",
- "public_task": {
   "task_id": "toast_into_toaster",
-  "task_spec_version": "real_arx_x5_v1",
-  "native_instruction": "Put the toast into the toaster. The toast should end up inside a toaster slot, not resting on top of the toaster or beside it.",
-  "robot_and_action_contract": {
-   "model": "<system model>",
-   "effort": "<system effort>",
-   "action_submission_limit": null,
-   "all_tools_limit": null,
-   "action_steps": [1, 5],
-   "physics_backend": "real hardware (ARX X5 2023, two arms)",
-   "rgb": {"cameras": 3, "width": 640, "height": 480, "depth": null}
+  "robodojo_category": "real_robot",
+  "scoring": {
+    "kind": "binary",
+    "judge": "human"
   },
-  "episode_budgets": {
-   "native_horizon_steps": null,
-   "action_submissions": null,
-   "tool_calls": null,
-   "steps_per_action": [1, 5],
-   "effective_model_time_limit_s": 4200,
-   "limit_source": "No action or step limit on the real robot; the episode ends at human-judged success, emergency stop, the reasoning limit, or when the agent ends its turn"
+  "native_horizon_steps": null,
+  "native_instruction": "Put the toast into the toaster.",
+  "public_instruction": "Put the toast into the toaster. The toast should end up inside a toaster slot, not resting on top of the toaster or beside it.",
+  "public_task": {
+    "task_id": "toast_into_toaster",
+    "task_spec_version": "real_arx_x5_v1",
+    "native_instruction": "Put the toast into the toaster. The toast should end up inside a toaster slot, not resting on top of the toaster or beside it.",
+    "robot_and_action_contract": {
+      "model": "<system model>",
+      "effort": "<system effort>",
+      "action_submission_limit": null,
+      "all_tools_limit": null,
+      "action_steps": [
+        1,
+        5
+      ],
+      "physics_backend": "real hardware (ARX X5 2023, two arms)",
+      "rgb": {
+        "cameras": 3,
+        "width": 640,
+        "height": 480,
+        "depth": null
+      }
+    },
+    "episode_budgets": {
+      "native_horizon_steps": null,
+      "action_submissions": null,
+      "tool_calls": null,
+      "steps_per_action": [
+        1,
+        5
+      ],
+      "effective_model_time_limit_s": 4200,
+      "limit_source": "No action or step limit on the real robot; the episode ends at human-judged success, emergency stop, the reasoning limit, or when the agent ends its turn"
+    }
+  },
+  "operator": {
+    "scene": "吐司、烤面包机摆好",
+    "success": "吐司已放入烤面包机槽内，而非放在顶部或旁边",
+    "checklist": [
+      "烤面包机未通电(防烫、防误触发)"
+    ]
   }
- }
 }

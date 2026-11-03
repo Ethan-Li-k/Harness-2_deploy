@@ -197,7 +197,8 @@ class RealEpisode:
                 elif reason in ('operator_stop', 'operator_timeout'):
                     success = False
                 else:
-                    success = self.kb.ask(f'\n[{reason}] 判分: 吐司是否已放入烤面包机? y=成功 n=失败', 'yn') == 'y'
+                    criterion = self.task['operator']['success']
+                    success = self.kb.ask(f'\n[{reason}] 判分: 是否满足全部成功标准：{criterion}? y=成功 n=失败', 'yn') == 'y'
                 self.outcome = dict(reason=reason, valid=True, native_success=success,
                                     native_score=1.0 if success else 0.0, native_control_steps=len(self.history),
                                     judge='human')

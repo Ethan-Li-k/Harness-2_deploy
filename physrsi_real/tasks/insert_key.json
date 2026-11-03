@@ -1,0 +1,63 @@
+{
+  "task_id": "insert_key",
+  "robodojo_category": "real_robot",
+  "scoring": {
+    "kind": "binary",
+    "judge": "human"
+  },
+  "native_horizon_steps": null,
+  "native_instruction": "Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it.",
+  "public_instruction": "Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it. The key should be properly seated in the keyhole and turned to complete the operation, not left tilted at the opening.",
+  "public_task": {
+    "task_id": "insert_key",
+    "task_spec_version": "real_arx_x5_v1",
+    "native_instruction": "Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it. The key should be properly seated in the keyhole and turned to complete the operation, not left tilted at the opening.",
+    "robot_and_action_contract": {
+      "model": "<system model>",
+      "effort": "<system effort>",
+      "action_submission_limit": null,
+      "all_tools_limit": null,
+      "action_steps": [
+        1,
+        5
+      ],
+      "physics_backend": "real hardware (ARX X5 2023, two arms)",
+      "rgb": {
+        "cameras": 3,
+        "width": 640,
+        "height": 480,
+        "depth": null
+      }
+    },
+    "episode_budgets": {
+      "native_horizon_steps": null,
+      "action_submissions": null,
+      "tool_calls": null,
+      "steps_per_action": [
+        1,
+        5
+      ],
+      "effective_model_time_limit_s": 4200,
+      "limit_source": "No action or step limit on the real robot; the episode ends at human-judged success, emergency stop, the reasoning limit, or when the agent ends its turn"
+    },
+    "completion_note": "For instructions requiring an arm reset, return both arms to the episode starting pose before declaring completion. The automatic return home after grading does not count."
+  },
+  "operator": {
+    "scene": "钥匙和固定好的锁具摆好",
+    "success": "钥匙已拿起、交给另一只手、完全插入锁孔并转动",
+    "checklist": [
+      "锁具固定牢靠，钥匙适合夹爪，插入和转动路径已核对"
+    ]
+  },
+  "source_task": {
+    "task_id": "insert_key",
+    "scoring": {
+      "kind": "graded",
+      "tiers_pct": [
+        15,
+        100
+      ]
+    },
+    "note": "Adapted to real hardware with human binary grading; not the simulator grader or native step budget."
+  }
+}

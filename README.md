@@ -49,6 +49,7 @@ python scripts/test_arx_teleop_offline.py                 # 点动安全逻辑�
 python scripts/arx_readonly_check.py --port can1          # 只读检查, 连接前臂必须在零位
 python scripts/arx_keyboard_teleop.py --port can1         # 键盘点动
 python -m physrsi_real                                    # PhysRSI 真机评测, 参数见 docs/COMMANDS.md
+python -m physrsi_real chain --system gpt-6-astra --task stack_blocks_by_language  # 选择任务
 ```
 
 - 同一时间每个 CAN 口和每台相机只能被**一个进程**占用。
@@ -70,7 +71,7 @@ python -m physrsi_real                                    # PhysRSI 真机评测
 | 路径 | 内容 |
 |---|---|
 | `scripts/` | CAN 配置、只读检查、键盘点动及其离线测试、相机取图 |
-| `physrsi_real/` | PhysRSI-Eval 真机版(配置在 `config.json`) |
+| `physrsi_real/` | PhysRSI-Eval 真机版(配置在 `config.json`；默认吐司任务在 `task.json`，其它任务在 `tasks/`) |
 | `docs/` | `plan/` 给 agent 的计划, `review/` 给 agent 的说明, `summary/` 给用户的总结 |
 | `ref/repo/` | 第三方仓库(不入库): `ARX5_beta` SDK、`PhysRSI-Eval-code` |
 | `data/` `runs_real/` `Log/` | 运行产物(不入库) |

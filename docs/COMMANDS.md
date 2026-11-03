@@ -64,9 +64,30 @@ python scripts/capture_cameras.py            # 连接检查 + 取图(RealSense +
 
 最后会打印"连接检查":按 `EXPECTED` 里登记的 3 个序列号逐一核对是否在线、是否 USB3、能否取图,全部通过才以 0 退出。换相机后要同步更新脚本里的 `EXPECTED`。
 
-## PhysRSI-Eval 真机评测(吐司放入烤面包机, evaluate / K0, optimize / chain)
+## PhysRSI-Eval 真机评测(多任务, evaluate / K0, optimize / chain)
 
 由 Codex(默认 gpt-6-astra / xhigh)通过 PhysRSI 协议的 4 个工具控制双臂,只用三路 640x480 RGB,无步数上限,由人工判定成功或失败。配置文件为 `physrsi_real/config.json`,任务定义为 `physrsi_real/task.json`。
+
+`k0` 和 `chain` 均支持 `--task`，省略时保持吐司任务。新增任务定义在 `physrsi_real/tasks/`：
+
+| `--task` | 任务及现场准备 |
+|---|---|
+| `toast_into_toaster` | 吐司放进烤面包机槽内；烤面包机不通电 |
+| `stack_blocks_by_language` | 蓝、黄、橙积木自下而上堆叠，然后机械臂复位 |
+| `cover_blocks` | 从左到右盖住积木，再按红、绿、蓝揭开；杯子保持倒扣、积木不移位，然后机械臂复位 |
+| `insert_key` | 钥匙拿起、双手交接、完全插入并转动；锁具需固定 |
+| `plug_in_charger` | 插头完全插入插排，然后机械臂复位；插排需固定且断开所有电源 |
+
+```bash
+python -m physrsi_real chain --system gpt-6-astra --task stack_blocks_by_language
+python -m physrsi_real k0 --system gpt-6-astra --task cover_blocks --repeats 1
+# 假臂 + 灰图演练（消耗模型额度）
+python -m physrsi_real chain --system gpt-6-astra --task insert_key --fake --horizon 1
+```
+
+新增四项保留上游任务指令，采用真机人工二元判分，不使用仿真阶段分数或步数限制。要求复位的任务须在判分前回到本轮起始姿态；判分后的自动回零不计入完成条件。软件接入不代表这些任务已通过真机验证。
+
+结果按 `runs_real/<system>/<task_id>/` 隔离；同一任务、system、chain 和起始方式的命令会续跑，开始新链请更换 `--chain`。每轮复位提示和连接前检查清单会随任务切换。
 
 ```bash
 conda activate arx5
@@ -82,7 +103,7 @@ python -m physrsi_real chain --system gpt-6-astra        # 真机 optimize:K1..K
 | 按键 | 作用 |
 |---|---|
 | 空格 | 急停:保持当前位置,本 episode 判失败 |
-| `g` | 操作员判定吐司已放入:本 episode 判成功并结束 |
+| `g` | 操作员判定当前任务全部成功标准已满足:本 episode 判成功并结束 |
 | `Ctrl+C` | Codex 操控期间:臂保持当前位置,再选终止原因(见下)。其它时候:中止,臂保持当前位置,再选 `h` 慢速回零或 `x` 阻尼退出 |
 
 Codex 操控期间按 `Ctrl+C`(2026-11-02 起),臂先原地保持,然后按数字键选原因,选择期间再按 `Ctrl+C` 无效:

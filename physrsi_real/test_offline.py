@@ -22,7 +22,7 @@ from physrsi_eval.loop import commit, prepare_workspace
 from physrsi_eval.util import read_json, write_json
 
 from . import attempts, sandbox
-from .__main__ import HOME_TOL, home_q, joint_limits_deg, load, open_group, run_chain, run_k0, run_round, session
+from .__main__ import TASK_NAMES, setup, HOME_TOL, home_q, joint_limits_deg, load, open_group, run_chain, run_k0, run_round, session
 from .episode import RESUME_PROMPT, RealEpisode, RealToolHost, real_contract
 from .hardware import Cameras, DualArm, FakeArm, FakeCameras
 from .kinematics import ARMS, DualKinematics, mat_to_quat, quat_to_mat
@@ -713,8 +713,8 @@ def test_session_resume():
     check('续跑: Codex 第一次观测就是暂停时的位姿和夹爪', all(
         np.allclose(seen['pkt']['current_state'][n * 7:n * 7 + 6], state['q'][a]) for n, a in enumerate(ARMS))
         and seen['opening']['left'] == 0.0 and seen['opening']['right'] == 1.0)
-    check('续跑提示: 让操作员对照最后的观测恢复场景、把吐司放回夹爪', any('对照 Codex 最后看到的画面' in p for p in kb.prompts)
-          and any('把吐司放回' in p for p in kb.prompts), str(kb.prompts))
+    check('续跑提示: 让操作员对照最后的观测恢复场景、把物体放回夹爪', any('对照 Codex 最后看到的画面' in p for p in kb.prompts)
+          and any('把物体放回' in p for p in kb.prompts), str(kb.prompts))
     rows = [json.loads(line)['n'] for line in (folder / 'recording/frames.jsonl').read_text().splitlines()]
     check('续跑: 运行日志接着写, 帧号不重复', len(rows) > frames > 0 and rows == list(range(len(rows))), f'{frames} -> {len(rows)}')
     check('续跑: 日志里有 pause 和 episode_resume', {'pause', 'episode_resume'} <= {e['event'] for e in log})
@@ -836,7 +836,40 @@ def test_chain_ctrl_c():
     check('chain 续跑: m1_development 用的是同一个尝试', attempts.round_dir(root, 2) == k2)
 
 
+def test_task_selection():
+    check('默认任务兼容吐司', load()[1]['task_id'] == 'toast_into_toaster')
+    try:
+        load('../task')
+    except ValueError:
+        check('未知任务拒绝加载', True)
+    else:
+        check('未知任务拒绝加载', False)
+    paths = set()
+    for name in TASK_NAMES:
+        args = SimpleNamespace(task=name, system='gpt-6-astra', fake=True)
+        cfg, task, _, runs, _, contract, _ = setup(args)
+        paths.add(runs)
+        check(f'{name}: 真机配置和独立结果目录', task['task_id'] == name
+              and runs.name == name and task['scoring'] == {'kind': 'binary', 'judge': 'human'}
+              and task['native_horizon_steps'] is None
+              and contract['task_definition']['task_id'] == name
+              and task['public_task']['robot_and_action_contract']['physics_backend'].startswith('real hardware'))
+        kb = FakeKeyboard('y')
+        folder = Path(tempfile.mkdtemp())
+        episode = RealEpisode(task, KIN, FakeArm(READY), FakeCameras(cfg), kb, folder)
+        observation = json.loads(episode.start()[0]['text'])
+        outcome = episode.finish('actor_completed')
+        check(f'{name}: 观测和人工判分使用所选任务',
+              observation['task'] == name and observation['instruction'] == task['public_instruction']
+              and outcome['native_success'] and task['operator']['success'] in kb.prompts[-1])
+        if name != 'toast_into_toaster':
+            source = read_json(Path('ref/repo/PhysRSI-Eval-code/tasks') / name / 'task.json')
+            check(f'{name}: 保留上游成功要求', task['public_instruction'] == source['public_instruction'])
+    check('五个任务的结果路径互相隔离', len(paths) == 5)
+
+
 if __name__ == '__main__':
+    test_task_selection()
     test_rotations()
     test_fk_matches_sdk()
     test_paths()
