@@ -147,23 +147,20 @@ class DualKinematics:
         self.lo, self.hi = lim[:, 0] + margin, lim[:, 1] - margin
         self.z_min = s['table_z_m'] + s['table_clearance_m']
         self.min_arm_distance = s['min_arm_distance_m']
-        self.max_dq = s['max_joint_delta_per_action_rad']
 
     def eef(self, arm, q):
         t = self.root[arm] @ self.fk[arm].matrix(q)
         return t[:3, 3], mat_to_quat(t[:3, :3]), np.degrees(mat_to_rpy(t[:3, :3]))
 
     def plan(self, q_now, target, steps):
-        """measured q 出发做 steps 次有界 DLS, 再把整步关节变化截到 max_dq。返回 {arm: q_target}。"""
+        """measured q 出发做 steps 次有界 DLS, 每次迭代每关节 <= 0.05 rad。返回 {arm: q_target}。"""
         out = {}
         for arm in ARMS:
             goal = transform(target[arm]['position'], target[arm]['quaternion_wxyz'])
             q = np.asarray(q_now[arm], float)
             for _ in range(steps):
                 q = self.fk[arm].bounded_step(q, self.lo, self.hi, self.root[arm], goal)
-            dq = q - q_now[arm]
-            peak = np.abs(dq).max()
-            out[arm] = q_now[arm] + dq * min(1., self.max_dq / max(peak, 1e-12))
+            out[arm] = q
         return out
 
     def _violations(self, q):
@@ -175,14 +172,9 @@ class DualKinematics:
         close = np.maximum(0, self.min_arm_distance - gap).ravel()
         return joints, low, close
 
-    def check(self, q_now, q_tgt, max_dq=None, joint_band=True):
+    def check(self, q_now, q_tgt, joint_band=True):
         """返回拒绝原因, 合规返回 None。规则: 不允许任何一项违规量比当前更大(已在带内的可以往外走)。
         joint_band=False 只用于回零: 零位本身就贴着 J2/J3 下限, 是已知安全的静止姿态。"""
-        max_dq = self.max_dq if max_dq is None else max_dq
-        for arm in ARMS:
-            peak = np.abs(np.asarray(q_tgt[arm]) - q_now[arm]).max()
-            if peak > max_dq + 1e-9:
-                return f'{arm} joint change {peak:.3f} rad exceeds {max_dq:.3f} rad'
         names = ('a joint would move deeper into its limit band',
                  f'an arm point or fingertip would go below z={self.z_min:.3f} m',
                  f'the two arms would come closer than {self.min_arm_distance:.2f} m')
@@ -196,7 +188,7 @@ class DualKinematics:
         prev = q_now
         for s in np.linspace(0, 1, samples + 1)[1:]:
             q = {a: q_now[a] + s * (np.asarray(q_tgt[a]) - q_now[a]) for a in ARMS}
-            reason = self.check(prev, q, max_dq=np.inf, joint_band=joint_band)
+            reason = self.check(prev, q, joint_band=joint_band)
             if reason:
                 return f'{reason} (at {s:.0%} of the path)'
             prev = q

@@ -129,7 +129,7 @@ Codex 操控期间按 `Ctrl+C`(2026-11-02 起),臂先原地保持,然后按数�
 
 - 右腕相机倒装,`config.json` 里 `cam_right_wrist` 设了 `rotate_180`,取图后转 180° 转正。`cameras` 命令和评测拿到的都是转正后的图;`scripts/capture_cameras.py` 不读这项,仍输出原始朝向。
 - 每个 episode 开始前,要求复位场景并按 `y`,之后双臂张开夹爪,用 ≥6 s 慢速移到准备位 `ready_q`(每臂一组,J1 与零位相同:左 +90°、右 -90°)。
-- 每个动作的执行方式:先离线做有界 IK,然后校验关节余量带 5°、所有关键点与指尖不低于桌面 +1 cm、两臂间距 ≥10 cm、单步关节变化 ≤0.1 rad;校验不通过就拒绝,臂不动。每个动作执行约 1 s。
+- 每个动作的执行方式:先离线做 1～5 次有界 IK（每次迭代每关节变化 ≤0.05 rad，与参考仓库一致，无额外整次动作关节增量上限），然后校验关节余量带 5°、所有关键点与指尖不低于桌面 +1 cm、两臂间距 ≥10 cm;校验不通过就拒绝,臂不动。末端目标仍限制在当前观测位置 5 cm / 0.35 rad 内。执行时长按速度限制计算，至少 1 s。
 - 输出目录结构(2026-11-02 起,见 `physrsi_real/attempts.py`):每次 episode 尝试一个目录 `<组>/<YYYYmmdd_HHMMSS>_<标签>/`,建好后不再改名。组为 `K0/`、`K0-home/` 或 chain 目录;标签为 `r<i>`(K0 第 i 个 episode)或 `K<kk>`(chain 第 k 轮)。
   - 尝试目录下:`meta.json`(标签、system、起始姿态、是否假臂、状态及最近一次进入各状态的时间);`pause.json`(最近一次暂停时的 Codex 线程、关节角、夹爪、已用推理时间);`client/`(观测、动作、图像、receipt);`agent/`(Codex 事件日志和 `codex-home`);`recording/`(运行日志,见下)。
   - 状态:`running` → `graded`(K0 到此完成)→ `committed`(chain 已提交);Ctrl+C 选"其它原因"时 `running` → `paused`,选继续后回到 `running`。重跑同一条命令时,除选了继续的尝试外,先把未完成的尝试标为 `void`(目录保留、不计分),再从下一个未完成的标签另开新目录。完成的尝试会跳过。
@@ -141,6 +141,7 @@ Codex 操控期间按 `Ctrl+C`(2026-11-02 起),臂先原地保持,然后按数�
 
 ### chain(optimize,K1..K17)
 
+- 兼容本地参考仓库 `7d71057` 的 workspace 环境绑定和文件读取审计：新轮次清空旧场景绑定，暂停续跑保留本轮场景与 `reset.json` 的 episode ID；读取记录在 `client/workspace-reads.jsonl`，初始文件清单在尝试目录的 `workspace-loaded.json`。环境明确标为 `real`，不复用仿真标定。程序内首次 start 的场景绑定在程序退出后由宿主写入，避免修改运行中的只读 workspace。
 - 一条 chain 共用一个持久 workspace(`skills/ tools/ policy/ memory/`)。每轮流程:复位场景 → 一次真机尝试 → 判分 → Codex 在同一线程里修订 workspace 并写 `memory/improvements/K<k>.json` → 提交为 `snapshot/`,作为下一轮的起点。第一次判成功就停,最多跑 `--horizon` 轮(默认 17)。
 - 修订期间(最长为 system 的 `revision_window_s`,一般是 1800 s)臂原地保持,操作员不要离开。夹爪里如果有吐司,等下一轮复位时再取出。
 - Harness 比 K0 多三个工具:`m1_files`(读写自己的 workspace)、`m1_program`(运行 workspace 里的 Python 程序,程序通过 stdio 调用 `robodojo_act`,每个动作同样经过安全校验和急停)、`m1_development`(读取本 chain 之前各轮的证据)。

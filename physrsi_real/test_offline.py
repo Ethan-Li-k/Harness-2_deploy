@@ -321,6 +321,67 @@ def test_session_recording():
     check('中止也进日志', 'abort' in [e['event'] for e in read_arm_log(r3)])
 
 
+def test_upstream_workspace_binding():
+    root = Path(tempfile.mkdtemp())
+    first = root / 'K01'
+    prepare_workspace(first / 'workspace')
+    scene_path = first / 'workspace/memory/environment/scene.json'
+    write_json(scene_path, dict(episode_id='stale', objects={'old': 'previous round'}))
+    host, _, _ = new_host(folder=first, k=1, chain=root)
+    check('新版上游: start 成功且 reset 元数据一致',
+          host.call('robodojo_start', {})['success']
+          and host.episode.reset == read_json(first / 'client/reset.json'))
+    scene = read_json(scene_path)
+    episode_id = host.episode.episode_id
+    check('新轮次清空旧场景，绑定真实 episode_id', scene['episode_id'] == episode_id and scene['objects'] == {})
+    deployment = read_json(scene_path.parent / 'deployment.json')
+    check('环境标注为 real 而非 sim', deployment['backend'] == 'real'
+          and deployment['calibration_id'] == 'physrsi_real/config.json')
+    path = 'memory/example.txt'
+    host.call('m1_files', dict(operation='write', path=path, text='example'))
+    reply = host.call('m1_files', dict(operation='read', path=path, text=None))
+    audit = json.loads((first / 'client/workspace-reads.jsonl').read_text().splitlines()[-1])
+    check('workspace 文件读取审计带本轮 ID 和哈希', reply['success']
+          and audit['episode_id'] == episode_id and audit['path'] == path and bool(audit['sha256']))
+    scene['objects'] = {'current': 'keep on resume'}
+    write_json(scene_path, scene)
+    check('重复 start 被拒绝且不会清空场景', not host.call('robodojo_start', {})['success']
+          and read_json(scene_path) == scene)
+    state = host.episode.snapshot()
+    resumed, _, _ = new_host(folder=first, k=1, chain=root)
+    resumed.resume(state)
+    check('暂停续跑保留原 reset 和本轮场景', resumed.call('robodojo_start', {})['success']
+          and resumed.episode.reset == host.episode.reset and read_json(scene_path)['objects'] == scene['objects'])
+    bad = dict(state, episode_id='wrong')
+    try:
+        resumed.resume(bad)
+    except ValueError:
+        check('拒绝不匹配的暂停 episode_id', True)
+    else:
+        check('拒绝不匹配的暂停 episode_id', False)
+
+
+def test_no_action_joint_cap():
+    robot, kb = FakeArm({a: v.copy() for a, v in READY.items()}), FakeKeyboard()
+    episode = RealEpisode(TASK, KIN, robot, FakeCameras(CFG), kb, Path(tempfile.mkdtemp()))
+    pkt = json.loads(episode.start()[0]['text'])
+    args = action(pkt, dl=(0, 0, .05), dr=(0, 0, .05))
+    expected = {}
+    from .kinematics import transform
+    for arm in ARMS:
+        q = READY[arm].copy()
+        goal = transform(args['target'][arm]['position'], args['target'][arm]['quaternion_wxyz'])
+        for _ in range(5):
+            prev = q.copy()
+            q = KIN.fk[arm].bounded_step(q, KIN.lo, KIN.hi, KIN.root[arm], goal)
+            check(f'{arm}: 每次 IK 迭代仍不超过 0.05 rad', np.abs(q - prev).max() <= .05 + 1e-9)
+        expected[arm] = q
+    episode.act(args)
+    check('动作允许超过 0.1 rad，且不再缩放累计 IK 结果',
+          max(np.abs(robot.q()[a] - READY[a]).max() for a in ARMS) > .1
+          and all(np.allclose(robot.q()[a], expected[a]) for a in ARMS))
+
+
 def test_episode():
     host, robot, kb = new_host()
     contract = json.loads(host.call('robodojo_contract', {})['contentItems'][0]['text'])
@@ -335,7 +396,7 @@ def test_episode():
     dx = new['current_eef']['right']['position'][0] - pkt['current_eef']['right']['position'][0]
     check('合法动作执行, 末端朝目标移动', reply['success'] and dz > .005 and dx > .005, f'左 dz {dz * 100:.1f} cm, 右 dx {dx * 100:.1f} cm')
     dq = max(np.abs(np.asarray(new['current_state'][i * 7:i * 7 + 6]) - pkt['current_state'][i * 7:i * 7 + 6]).max() for i in (0, 1))
-    check('单步关节变化 <= 0.1 rad', dq <= .1 + 1e-9, f'{dq:.3f} rad')
+    check('5 次有界 IK 累计关节变化 <= 0.25 rad', dq <= .25 + 1e-9, f'{dq:.3f} rad')
     check('每步时长 >= 1 s', min(robot.log) >= 1.0, f'{robot.log}')
 
     for name, args in [('旧 request_id', action(new, rid=pkt['request_id'])),
@@ -869,6 +930,8 @@ def test_task_selection():
 
 
 if __name__ == '__main__':
+    test_upstream_workspace_binding()
+    test_no_action_joint_cap()
     test_task_selection()
     test_rotations()
     test_fk_matches_sdk()

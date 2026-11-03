@@ -76,6 +76,7 @@ class RealEpisode:
         self.client = client_dir
         self.client.mkdir(parents=True, exist_ok=True)
         self.history, self.request, self.outcome, self.started, self.episode_id = [], None, None, False, None
+        self.reset = {}  # 上游 ToolHost 用于场景绑定及 workspace 读取审计
 
     @property
     def closed(self):
@@ -87,7 +88,8 @@ class RealEpisode:
         self.started = True
         if self.episode_id is None:
             self.episode_id = uuid.uuid4().hex
-            write_json(self.client / 'reset.json', dict(episode_id=self.episode_id, q=_lists(self.robot.q())))
+            self.reset = dict(episode_id=self.episode_id, q=_lists(self.robot.q()))
+            write_json(self.client / 'reset.json', self.reset)
             self.robot.rec.event('episode_start', episode_id=self.episode_id, client=str(self.client))
         else:
             self.robot.rec.event('episode_resume', episode_id=self.episode_id, client=str(self.client))
@@ -103,6 +105,9 @@ class RealEpisode:
         旧 request_id 随之作废。暂停时若还没执行观测 <n> 对应的动作, 新观测会覆盖 request_<n>.json 和 observations/<n>/,
         旧的那份在 recording/ 和 Codex 线程里还有。"""
         self.episode_id = state['episode_id']
+        self.reset = read_json(self.client / 'reset.json')
+        if not self.reset or self.reset.get('episode_id') != self.episode_id:
+            raise ValueError('暂停记录与 reset.json 的 episode_id 不一致，不能续跑')
         self.history = read_json(self.client / 'history.json', [])
 
     def _current_eef(self, q):
@@ -213,12 +218,45 @@ def _lists(q):
 
 
 class RealToolHost(ToolHost):
-    """只改两处: contract 换成真机描述; 收尾原因沿用 episode 的(区分 operator_stop)。
+    """适配真机 contract、环境绑定和收尾原因(区分 operator_stop)。
     Harness(chain K1..)的 m1_files / m1_program / m1_development 全用上游实现; m1_program 的沙箱见 sandbox.py。"""
 
     def __init__(self, task, episode, contract, condition='Context', k=0, workspace=None, chain=None):
         super().__init__(condition, task, episode, k, workspace=workspace, chain=chain)
         self.real_contract = contract
+        if self.workspace is not None:
+            from physrsi_eval.workspace import initialize_environment, file_hashes
+            scene = self.workspace / 'memory/environment/scene.json'
+            # 新轮次丢弃前一轮场景绑定；暂停续跑保留本轮绑定。
+            if not (episode.client / 'reset.json').exists() or not scene.exists():
+                initialize_environment(self.workspace, dict(backend='real', real=dict(profile=dict(
+                    robot=self.real_contract['robot'], frame=self.real_contract['frame'],
+                    calibration_id='physrsi_real/config.json'))), self.task)
+            loaded = episode.client.parent / 'workspace-loaded.json'
+            if not loaded.exists():
+                write_json(loaded, dict(condition=condition, k=k, backend='real',
+                                        status='available_not_yet_read', files=file_hashes(self.workspace)))
+
+    def start(self, args):
+        if not self.program_active:
+            return super().start(args)
+        if args != {}:
+            raise ActionRejected('tool takes no actor reset/task/path override')
+        # 程序运行期间 workspace 必须不变；宿主场景绑定推迟到程序结束。
+        content = self.episode.start()
+        packet = json.loads(content[0]['text'])
+        packet['execution_budget'] = dict(phase='PHYSICAL_EPISODE')
+        packet['prior_harness_outcomes'] = self.evidence.prior_outcomes(self.k)
+        content[0] = text(packet)
+        return content
+
+    def program(self, args):
+        try:
+            return super().program(args)
+        finally:
+            if self.episode.reset:
+                from physrsi_eval.workspace import bind_reset
+                bind_reset(self.workspace, self.episode.reset)
 
     def resume(self, state):
         self.episode.resume(state)
@@ -278,9 +316,10 @@ def real_contract(task, cfg):
                 opening='0 closed, 1 open; commanded opening is not a measured gap or grasp confirmation',
                 action_steps=[1, 5],
                 action_semantics='from the measured joints, `steps` bounded IK iterations toward the fixed EEF target '
-                                 '(task error capped at 2 cm / 0.1 rad and each joint at 0.05 rad per iteration); the '
-                                 'joint change of one action is then capped at %.2f rad and executed in about 1 s. '
-                                 'The target may not be reached in one action.' % s['max_joint_delta_per_action_rad'],
+                                 '(task error capped at 2 cm / 0.1 rad and each joint at 0.05 rad per iteration), '
+                                 'then executed with a duration determined by speed limits (at least 1 s). '
+                                 'There is no additional whole-action joint increment cap. '
+                                 'The target may not be reached in one action.',
                 max_translation_m=MAX_TRANSLATION_M, max_rotation_rad=MAX_ROTATION_RAD,
                 safety_envelope=dict(
                     rule='an action is rejected with nothing executed if it would move further into any of these',
