@@ -65,7 +65,14 @@ start_service() {  # name command...
   shift
   local log="$ROBODOJO_LOG_DIR/$name.log"
   printf '\n===== %s start %s (%s)\n' "$name" "$(date '+%F %T')" "$MODE" >>"$log"
-  setsid "$@" >>"$log" 2>&1 </dev/null &
+  # A non-interactive shell starts background jobs with SIGINT/SIGQUIT ignored, and
+  # Python then installs no KeyboardInterrupt handler, so stop_stack.sh's INT would be
+  # a no-op and only the TERM fallback (no cleanup) would stop it. Restore the default
+  # dispositions before exec; the pid stays the setsid session leader.
+  setsid python -c 'import os, signal, sys
+for s in (signal.SIGINT, signal.SIGQUIT):
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@" >>"$log" 2>&1 </dev/null &
   echo "$!" >"$ROBODOJO_RUN_DIR/$name.pid"
 }
 
@@ -75,7 +82,7 @@ fi
 start_service webxr python examples/input_sources/vr_webxr/node.py \
   --host 127.0.0.1 --port 43876 \
   --endpoint tcp://127.0.0.1:8765 --ack-endpoint tcp://127.0.0.1:8766 \
-  --token "$(cat "$ROBODOJO_RUN_DIR/vr_token")"
+  --token="$(cat "$ROBODOJO_RUN_DIR/vr_token")"  # '=': token_urlsafe may start with '-'
 start_service eva eva --config "$CONFIG"
 
 # Wait for the user-facing ports (EVA imports JAX, so allow a while).

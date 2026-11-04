@@ -80,3 +80,20 @@ def test_node_defaults_are_robodojo() -> None:
     assert not args.start_at_zero
     assert args.realsense_profile == "auto"
     assert args.realsense_native_resolution == "848x480"
+
+
+def test_start_stack_restores_sigint_so_stop_stack_can_interrupt_services() -> None:
+    """Background jobs of a non-interactive shell ignore SIGINT; without the reset,
+    stop_stack.sh's INT is a no-op and services only die on the TERM fallback."""
+    text = FAKE.read_text()
+    body = text[text.index("start_service() {") :]
+    body = body[: body.index("\n}\n")]
+    assert "signal.SIG_DFL" in body and "signal.SIGINT" in body
+    assert "os.execvp(sys.argv[1], sys.argv[1:])" in body  # exec keeps pid == session id
+    assert 'setsid python -c' in body
+
+
+def test_webxr_token_is_passed_with_equals_since_it_may_start_with_a_dash() -> None:
+    text = FAKE.read_text()
+    assert '--token="$(cat "$ROBODOJO_RUN_DIR/vr_token")"' in text
+    assert '--token "' not in text

@@ -20,5 +20,5 @@ exec python examples/input_sources/vr_webxr/node.py \
   --port 43876 \
   --endpoint tcp://127.0.0.1:8765 \
   --ack-endpoint tcp://127.0.0.1:8766 \
-  --token "$VR_TOKEN" \
+  --token="$VR_TOKEN" \
   "$@"
