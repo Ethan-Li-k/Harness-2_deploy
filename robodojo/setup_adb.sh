@@ -12,6 +12,10 @@ mkdir -p "$DEST"
 ZIP="$DEST/platform-tools_r${VER}-linux.zip"
 curl -fL --retry 2 -o "$ZIP" "$URL"
 sha256sum "$ZIP"
+# r35.0.2 checked on this PC 2026-11-04: needs only GLIBC_2.16, adb 1.0.41 runs on 20.04.
+if [[ "$VER" == "35.0.2" ]]; then
+  echo "acfdcccb123a8718c46c46c059b2f621140194e5ec1ac9d81715be3d6ab6cd0a  $ZIP" | sha256sum -c -
+fi
 unzip -q "$ZIP" -d "$DEST"
 "$DEST/platform-tools/adb" version
 printf 'adb installed at %s/platform-tools/adb (robodojo/env.sh puts it on PATH)\n' "$DEST"
