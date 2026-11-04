@@ -56,6 +56,7 @@ from core.app.state import (
 from core.config import ConfigDict, StrategyYamlArgs, StrategyYamlSpec
 from core.registry import STRATEGY_REGISTRY
 from policy_client.base import PolicyRequestError
+from robots.safety import smooth_reset_trajectory
 
 logger = logging.getLogger(__name__)
 
@@ -499,6 +500,12 @@ def handle_motion_command(
             and resolved_command != command
             and handle_motion_command(resolved_command, config, runtime, session)
         )
+    if verb == "collect_arm" and getattr(runtime, "collection_reset_active", False):
+        runtime.collection_teleop_armed = False
+        if arg not in {"", "0", "false", "off"}:
+            session.last_error = "ARM ON rejected during HOME; enable ARM after reset completes"
+            logger.warning(session.last_error)
+        return False
     if verb == "rollout_intervention_enabled":
         enabled = arg not in {"", "0", "false", "off"}
         if runtime.rollout_intervention_active:
@@ -609,17 +616,17 @@ def consume_motion_interrupt(
         session.pending_real_chunk = None
 
 
-def reset_target_qpos(runtime: RuntimeState) -> np.ndarray:
+def reset_target_qpos(runtime: RuntimeState, *, live=None, home_only=False) -> np.ndarray:
     """Joint target the arm resets to: the EVAL INIT start pose when set, else home.
 
     The INIT start pose carries only arm joints; its gripper dims are overwritten with
     the live gripper so a reset never loads/moves the gripper (the operator drives that
     with the INIT panel's OPEN/CLOSE buttons).
     """
-    if runtime.init_qpos is None:
-        return runtime.robot.initial_qpos
-    target = np.asarray(runtime.init_qpos, dtype=np.float32).copy()
-    live = runtime.transport.get_latest_qpos()
+    pose = runtime.robot.initial_qpos if home_only or runtime.init_qpos is None else runtime.init_qpos
+    target = np.asarray(pose, dtype=np.float32).copy()
+    if live is None:
+        live = runtime.transport.get_latest_qpos()
     if live is not None:
         for idx in runtime.robot.gripper_indices:
             if idx < len(target) and idx < len(live):
@@ -632,11 +639,12 @@ def reset_with_setup(
     runtime: RuntimeState,
     session: SessionState,
     output_target: OutputTarget,
+    *, home_only: bool = False,
 ) -> bool:
     """Move the robot to its home pose by streaming a reset trajectory to one target.
 
     Waits up to 3 s for joint feedback (a real target with no feedback fails; a sim
-    target skips the trajectory), then publishes a 100-step linear move to home. For a
+    target skips the trajectory), then publishes a velocity-bounded, eased move to home. For a
     REAL target it polls for motion interrupts between steps.
 
     Returns:
@@ -669,8 +677,13 @@ def reset_with_setup(
         current_qpos = runtime.transport.get_latest_qpos()
     if current_qpos is None:
         raise SystemExit(0)
-    target_qpos = reset_target_qpos(runtime)
-    reset_trajectory = build_linear_trajectory(current_qpos, target_qpos, steps=100)
+    target_qpos = reset_target_qpos(runtime, live=current_qpos, home_only=home_only)
+    safety = ((config.get("collection") or {}).get("teleop") or {}).get("safety") or {}
+    reset_trajectory = smooth_reset_trajectory(runtime.robot, current_qpos, target_qpos,
+                                               config.inference_cfg.publish_rate, safety)
+    correction = float(np.max(np.abs(reset_trajectory[0] - current_qpos)))
+    if correction > 1e-6:
+        logger.warning("HOME feedback projection: %.6f rad (raw feedback preserved)", correction)
     set_setup_stage(runtime, "publishing reset trajectory")
     logger.info("Publishing %d reset steps to %s", len(reset_trajectory), output_target.value)
     for action in reset_trajectory:
@@ -682,6 +695,10 @@ def reset_with_setup(
         else:
             publish_action(runtime, action, target=output_target.value)
         rate.sleep()
+    # Also consume/reject ARM requests received during the final sleep.
+    if output_target is OutputTarget.REAL and poll_motion_commands(config, runtime, session):
+        consume_motion_interrupt(session, SessionStatus.UNSET)
+        return False
     return True
 
 
@@ -862,7 +879,8 @@ def run_setup(
     return True
 
 
-def run_reset(config: ConfigDict, runtime: RuntimeState, session: SessionState) -> None:
+def run_reset(config: ConfigDict, runtime: RuntimeState, session: SessionState,
+              *, collection_home: bool = False) -> None:
     """Reset the arm to home without contacting the policy server.
 
     Closes any open episode, clears session/strategy state, and streams a reset
@@ -879,13 +897,17 @@ def run_reset(config: ConfigDict, runtime: RuntimeState, session: SessionState) 
             "Running reset for mode %s without contacting the policy server",
             session.mode.value,
         )
-        if session.mode is SessionMode.SIM and not is_offline_transport(runtime):
+        if not collection_home and session.mode is SessionMode.SIM and not is_offline_transport(runtime):
             logger.info("SIM mode: skipping reset trajectory (no real robot)")
-        elif not reset_with_setup(config, runtime, session, OutputTarget.REAL):
+        elif not reset_with_setup(config, runtime, session, OutputTarget.REAL, home_only=collection_home):
             logger.warning("Reset interrupted before reaching target joint position")
             return
         reset_ik_solver(config, runtime)
         logger.info("Reset complete; run setup when you want to prefetch a new action chunk")
+    except Exception as error:
+        session.last_error = f"HOME failed: {error}"
+        runtime.collection_teleop_armed = False
+        logger.exception("HOME failed; no further reset commands will be published")
     finally:
         set_setup_stage(runtime, "")
 

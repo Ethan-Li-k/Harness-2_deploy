@@ -238,6 +238,8 @@ class RuntimeState:
     episode_logger: EpisodeLogger | None = None
     collection_teleop_armed: bool = False
     collection_teleop_active: bool = False
+    collection_reset_active: bool = False
+    collection_reset_finished_at: float = 0.0
     teleop_client: Any | None = None
     teleop_execution: Any | None = None
     last_collection_timestamp: float | None = None

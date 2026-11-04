@@ -1,0 +1,33 @@
+Claude Code 软件代码复审 — ARX X5 / PICO 遥操作（只读，第 4 轮：水平零位 R1/R2/R3 修复）
+审查者：Claude Code（priorv2 会话 76232fb3；执行侧 claude -p 驱动于 08:52Z 因 OAuth 过期失败（review/claude-r4-direct-response.json），
+用户要求后由本会话按 review/re-review-request.txt 第 4 轮范围审查，并沿用前 3 轮约定写入本文件）
+时间：2026-11-04T08:55Z（本机 00:55 PST）
+审查源码 digest（deployment/code_manifest.py 只读复核，1377 文件）：4e35ce4ebcbfd0c6ffda109680a3fa30fdcbdc8b259fe2d6373c5b9339495781
+相对第 3 轮 e5ec0219 的变更文件（按 candidate-source.json 与 history/horizontal-home-r3/candidate-source.json 逐项比对）：
+bounded_x5_vr.py、deployment/README.txt、pico-guide/index.html、EVA-CLIENT/tests/teleop_client/test_x5_horizontal_home.py；其余源码逐字节未变。
+第 3 轮报告备份：review/claude-review.txt.bak.20261104-r3。未读 secrets/.ssh/认证配置/logs/webxr.log、review/relocated-*、review/onsite-*；未执行程序。
+这是软件代码审查，不是真机验收。
+
+================ 第 3 轮问题复核 ================
+R1 已修复。bounded_x5_vr.py：两臂 workspace x[0.065,0.1977]、y[-0.1005,0.0995]、z[0.1365,0.2565]。
+   与第 3 轮列出的底座/肩部 keep-out 柱（x∈[−0.05,0.06]、|y|≤0.05、z≤0.13）在 x（0.065>0.06）与 z（0.1365>0.13）两个维度都分离，交集为空；
+   URDF 底座顶 z=0.0605、肩关节 (0.02,0,0.1005) 均在盒外。HOME link6 (0.0977,−0.0005,0.1565) 在盒内（测试 test_new_home_is_inside_both_configured_workspaces 断言
+   min_x>.06、min_z>.13、HOME 在盒内）。README:31–33 如实写明只排除末端目标、不是整臂避碰、部分盒内目标因关节限位不可达。
+R2 已修复（选方案 b，保留精确水平零位）。feedback_tolerance_rad 0.002→0.004（仅本项目配置），命令 1e-6 严格限位与“投影量 ≤ 单步预算”不变。
+   预算核对：复位步长 = min(0.01, 0.15/30) = 0.005 rad ≥ 0.004，故 30 Hz 下凡被容差接受的投影都在预算内；publish_rate > 37.5 Hz 时预算 <0.004，
+   较大投影会被拒绝而非越界——README:36–38 已写明。参数化测试覆盖 HOME 与 teleop 两条路径：−0.003 接受且首点与反馈差 ≤0.005、原始反馈不改、ARM 保持 OFF；
+   −0.008 拒绝、不发布、不崩溃、报 Feedback limit。
+R3 已修复。README:49–51 写明上游 SDK 节点启动 slow_home 以固定 5 s 移到折叠零位、不受 EVA 0.15 rad/s 约束、不得原样用于真机；2 s go_home 不得接 UI。
+
+================ 本轮新发现 ================
+无阻塞问题。
+低 S1（现场项，非代码缺陷）：0.004 rad 是无真机数据下的选择。首次上电在 HOME 静止时请记录 joint2/joint3 原始读数；若稳定低于 −0.004 rad，
+   HOME/ARM 会按设计安全拒绝，届时需改配置（属源码 digest）并重新送审，不要现场临时改值绕过。
+低 S2：盒的 z 下限距 HOME 仅 2 cm（0.1565→0.1365），向下操作空间很小，属有意的首调保守设置；如需更大下行空间，应先在现场确认安装高度/桌面后再放宽并送审。
+
+================ Verdict ================
+Verdict: APPROVE（源码 digest 4e35ce4ebcbfd0c6ffda109680a3fa30fdcbdc8b259fe2d6373c5b9339495781）
+范围：COLLECT 遥操作链路与部署/安装包；软件代码审查，非真机验收。
+保留条件：N1——EVAL/RL 流程复位失败后仍置 ready/清 needs_pre_start_reset 的问题未修，修复并重新送审前禁止在真机上使用 EVAL/RL 流程。
+任何源码变更使本批准失效。本报告不创建 approval.json；登记批准由执行侧按本报告与匹配 digest 进行。
+真机前仍需现场完成：CAN 映射、关节方向/零位核对、急停、相机、安装方向与桌面高度、首次低速 HOME 观察（含 S1 读数记录）。

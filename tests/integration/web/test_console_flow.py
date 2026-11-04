@@ -52,6 +52,8 @@ def test_config_route_exposes_teleop_client_for_frontend_bootstrap(console):
     assert teleop == {
         "control_source": "client",
         "client_type": "vr_webxr",
+        "safety": {},
+        "workspaces": {},
     }
 
 

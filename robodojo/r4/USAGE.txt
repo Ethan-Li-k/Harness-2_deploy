@@ -1,0 +1,48 @@
+ARX X5 + PICO 现场安装与使用（第四轮 APPROVE，水平折叠 HOME）
+源码指纹：4e35ce4ebcbfd0c6ffda109680a3fa30fdcbdc8b259fe2d6373c5b9339495781
+
+1. 下载与安装（在现场控制电脑终端执行）
+要求：Linux x86_64，glibc >=2.35（Ubuntu 22.04兼容），tmux、ssh/scp、tar、python3；可访问 10.5.10.191 并已具备 SSH 认证。现场4090地址无需提前知道。
+  scp root@10.5.10.191:/mnt/lizekai/arx-x5-teleop-20261103/deployment/pull_4090.sh .
+  bash pull_4090.sh "$HOME/arx-x5-teleop-r4"
+安装目录必须不存在；已有旧版请用新目录，不覆盖。若使用SSH别名：scp同样用该别名，执行 bash pull_4090.sh "$HOME/arx-x5-teleop-r4" 你的SSH别名。
+安装器下载正式包，校验完整性，重定位两套Python环境，运行软件测试与SDK导入，再单独下载授权密钥至 secrets/h1005090（600，目录700）。不改 ~/.ssh、不自动启动真机。
+首次拉取必须已有SSH认证；不能用还没有下载的密钥完成自己的首次下载。
+
+2. 先启动模拟服务（仍在现场电脑）
+  cd "$HOME/arx-x5-teleop-r4"
+  bash start_fake_stack.sh
+打开浏览器 http://127.0.0.1:8080/ 。它启动 Fake X5、WebXR 和 EVA，全部在本机；h1005090只作存储。
+如果端口/同名tmux会话被占用，先核实占用的是哪个项目；不要同时启动旧、新两套服务。旧版服务可在其目录执行 stop_fake_stack.sh 停止，再启动新版。
+本机页面文件 pico-guide/index.html 有完整PICO步骤；该页审核时的“等待复审”文字是冻结历史状态，以 RELEASE-NOTES.txt 和本文件为准。
+
+3. 连接 PICO（首轮使用已验证的USB方式）
+头显开启开发者模式和USB调试；使用数据线接控制电脑，在头显内允许调试。
+  export PATH="$PWD/tools:$PATH"
+  adb devices -l
+设备状态应是 device。当前连接链路不需要 PICO Streaming 或 Unity。
+在 logs/webxr.log 找本次服务启动打印的 token；日志按次追加，取最后一次启动的值，不复制历史值。该日志含token，不发给审阅者或公开分享。
+  read -r -s -p '粘贴当前 VR_TOKEN 后回车: ' VR_TOKEN
+  printf '\n'
+  export VR_TOKEN
+  bash connect_pico.sh
+  adb reverse --list
+多个Android设备时：bash connect_pico.sh 你的PICO序列号。
+头显浏览器进入 EVA 网页后点击 ENTER MR，允许权限并保持佩戴。
+
+4. 模拟遥操作与复位
+电脑 EVA → COLLECT → 选择 FAKE_X5_INPUT_CHECK 任务。
+开启全局 ARM；长按对应侧 Grip 约1秒切换该手授权（不是持续握住才动）；缓慢移动手柄，扳机控制夹爪。B短按切换全局ARM。
+需要复位：先关闭ARM，再点 复位 RESET / HOME，或左手X短按。双臂回六关节零位（黑色长杆水平、银杆折叠在上方），夹爪保持起始开合量，结束仍ARM OFF。复位中ARM ON会被拒绝，结束后需重新开启。
+复位峰值 .15rad/s；反馈 .004rad容差；30Hz下-.003可恢复、-.008拒绝。工作空间只允许末端目标范围，不提供整臂避碰，部分盒内目标也可能受关节限位拒绝。
+
+5. 停止
+先关闭ARM并退出头显MR，然后：
+  bash stop_fake_stack.sh
+  adb reverse --remove tcp:43876
+  unset VR_TOKEN
+
+6. 真机部署边界
+此包通过软件代码审查与模拟验证，尚未真机验收。不要直接运行上游真机启动脚本：其SDK节点启动会用固定5秒移到零位，不受EVA的.15rad/s限制。
+现场需完成CAN映射、关节方向/零位、急停、相机、安装方向/桌面高度和低速HOME观察。首次在HOME静止时记录 joint2/joint3 原始读数；稳定低于-.004应评估并复审，不临时改值绕过。
+批准范围仅COLLECT。EVAL/RL保留N1：复位失败后仍进入ready的问题修复并重新审核前，禁止真机使用。

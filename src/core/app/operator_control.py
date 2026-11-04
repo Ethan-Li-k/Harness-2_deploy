@@ -220,6 +220,11 @@ def handle_teleop_operator_event(
     message = ""
     if client is None or execution is None:
         message = "Teleop client is unavailable"
+    elif getattr(runtime, "collection_reset_active", False) or (
+        getattr(runtime, "collection_reset_finished_at", 0.0) > 0
+        and event.received_at <= runtime.collection_reset_finished_at
+    ):
+        message = "Control received before HOME completed; repeat it after reset"
     elif runtime.rl_active and event.intent in {
         "arm_toggle",
         "home",

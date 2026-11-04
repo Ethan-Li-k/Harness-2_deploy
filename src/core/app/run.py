@@ -961,6 +961,9 @@ def _handle_web_command(
     if verb == "collect_arm":
         enabled = arg.strip().lower() in {"1", "true", "on"}
         if enabled:
+            if runtime.collection_reset_active:
+                session.last_error = "ARM ON rejected during HOME; enable ARM after reset completes"
+                return
             if runtime.collection_teleop_armed and runtime.collection_teleop_active:
                 return
             prewarm_teleop_ik(config, runtime)
@@ -1050,14 +1053,23 @@ def _handle_web_command(
     if verb == "collect_home":
         teleop_execution = getattr(runtime, "teleop_execution", None)
         if (
-            runtime.collection_teleop_armed
+            runtime.collection_reset_active
+            or runtime.collection_teleop_armed
             or runtime.collection_teleop_active
             or bool(getattr(teleop_execution, "active", False))
         ):
             session.last_error = "Collection HOME requires ARM OFF"
             logger.warning("Collection HOME rejected while teleop is armed or active")
             return
-        run_reset(config, runtime, session)
+        # Explicit COLLECT HOME addresses the collection transport, preserves the
+        # selected mode, and never inherits a task-specific EVAL INIT pose.
+        runtime.collection_reset_active = True
+        try:
+            run_reset(config, runtime, session, collection_home=True)
+        finally:
+            runtime.collection_reset_finished_at = time.monotonic()
+            runtime.collection_reset_active = False
+            runtime.collection_teleop_armed = False
         return
 
     # --- data collection (teleoperation) verbs ---

@@ -40,7 +40,8 @@ DEFAULT_GRIPPER_CLOSE_POS = ARX_X5_2025_GRIPPER_CLOSE_POS
 ARX_X5_GRIPPER_COMMAND_DELTA = 0.02
 ARX_X5_RETRY_INTERVAL_SEC = 5.0
 ARX_X5_HOME_DURATION_S = 5.0
-ARX_X5_INITIAL_ARM_QPOS = np.asarray((0.0, 1.58, 0.49, 1.15, 0.0, 0.0), dtype=np.float64)
+# Match the console HOME to the SDK documented horizontal, folded joint zero.
+ARX_X5_INITIAL_ARM_QPOS = np.asarray((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), dtype=np.float64)
 ARX_X5_SAFETY_WARNING_INTERVAL_SEC = 2.0
 
 # ARX X5 SDK-V2 physical limits, converted from the documented degree ranges.

@@ -7,6 +7,7 @@ Shared PyRoki backend (both arms share the same chain).
 from __future__ import annotations
 
 from pathlib import Path
+import xml.etree.ElementTree as ET
 from typing import Any
 
 import numpy as np
@@ -37,8 +38,9 @@ class ArxX5(Robot):
     URDF = Path(__file__).resolve().parent / "assets" / "X5A" / "urdf" / "X5A.urdf"
     ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
     JOINT_NAMES = (*ARM_JOINTS, "gripper")
-    # Neutral collection pose used by the console scene for both symmetric arms.
-    ARM_QPOS = (0.0, 1.58, 0.49, 1.15, 0.0, 0.0, 1.0)
+    # SDK documented joint zero: black shoulder-to-elbow link horizontal,
+    # silver link folded above it. HOME preserves live grippers separately.
+    ARM_QPOS = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     # X5A finger joints have opposite axes (0 1 0 / 0 -1 0), so both take +f.
     GRIPPER_SEGMENTS = [
         {"copy": [0, 6]},
@@ -46,6 +48,15 @@ class ArxX5(Robot):
     ]
 
     def __init__(self) -> None:
+        # Limits are keyed by actuator group and URDF joint name, never raw offsets.
+        urdf = ET.parse(self.URDF).getroot()
+        bounds = {}
+        for name in self.ARM_JOINTS:
+            limit = urdf.find(f"joint[@name='{name}']/limit")
+            if limit is None:
+                raise ValueError(f"Missing X5 URDF limit: {name}")
+            bounds[name] = (float(limit.attrib["lower"]), float(limit.attrib["upper"]))
+        self.joint_position_limits = {side: dict(bounds) for side in ("left_arm", "right_arm")}
         super().__init__(
             name="arx_x5",
             actuator_groups=(

@@ -659,7 +659,8 @@ def test_collection_exit_saves_and_stops_teleop_without_robot_reset(
     assert session.status is SessionStatus.UNSET
 
 
-def test_collect_home_runs_reset_only_when_disarmed(monkeypatch) -> None:
+@pytest.mark.parametrize("initial_mode", [SessionMode.SIM, SessionMode.SELECT])
+def test_collect_home_runs_reset_only_when_disarmed(monkeypatch, initial_mode) -> None:
     runtime = _runtime(_Client([]))
     runtime.collection_teleop_armed = False
     runtime.collection_teleop_active = False
@@ -667,7 +668,12 @@ def test_collect_home_runs_reset_only_when_disarmed(monkeypatch) -> None:
     session = _session()
     calls: list[str] = []
 
-    monkeypatch.setattr(app_run, "run_reset", lambda *_args: calls.append("run_reset"))
+    session.mode = initial_mode
+    def reset(_config, _runtime, current_session, *, collection_home=False):
+        assert collection_home is True
+        assert current_session.mode is initial_mode
+        calls.append("run_reset")
+    monkeypatch.setattr(app_run, "run_reset", reset)
 
     app_run.handle_command("web:collect_home", _config(), runtime, session)
 

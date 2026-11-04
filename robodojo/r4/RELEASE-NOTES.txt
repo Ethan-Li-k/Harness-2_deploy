@@ -1,0 +1,24 @@
+ARX X5 / PICO 正式软件交付记录（2026-11-04）
+
+批准源码：4e35ce4ebcbfd0c6ffda109680a3fa30fdcbdc8b259fe2d6373c5b9339495781
+Claude Code 第四轮结论 APPROVE，仅覆盖 COLLECT 采集遥操作链路与部署/安装包。
+正式依据：review/claude-review.txt 与 review/approval.json。
+这是软件审查，不是真机验收。pico-guide/index.html 保留审核时版本，其“等待复审/远端旧姿态”的历史状态文字由本交付记录更新，新包已经包含水平复位和 R1/R2 修复；技术说明保持原批准源码。
+
+N1 保留限制：EVAL/RL 复位失败后可能误置 ready 或继续排队；这些流程在真机使用前必须修复并重新审核。本次交付仅用于已批准的 COLLECT 路径。
+真机 CAN 映射、关节方向/零位、急停、相机、安装方向、工作空间和低速复位仍待现场验证。
+
+本版 HOME 为黑色长杆水平的折叠零位；工作空间 x[.065,.1977],y[-.1005,.0995],z[.1365,.2565]m，反馈容差 .004rad。向下仅约2cm；不是整臂自碰撞检测。
+已完成：水平姿态相关328项回归通过（2项上游既有失败单独记录）；最新R1/R2针对性23项测试通过。首次现场记录 joint2/joint3 零位原始读数；稳定低于-.004rad须重新评估配置和复审。
+现场安装步骤见 deployment/USAGE.txt；最终远端拉取验收回执保存在远端 review/r4-pull-receipt.json。
+
+h1005090 仅为存储/中转，不运行遥操作服务。
+现场 Linux x86_64 / glibc >=2.35，需 tmux、ssh/scp、tar 和基本 Ubuntu 系统库。
+现场地址不需要提前配置；在现场电脑终端执行：
+  scp root@10.5.10.191:/mnt/lizekai/arx-x5-teleop-20261103/deployment/pull_4090.sh .
+  bash pull_4090.sh "$HOME/arx-x5-teleop"
+目标目录必须不存在；首次下载需已经具备 h1005090 的 SSH 认证和网络访问。
+安装器校验包、重定位两个 Python 环境、运行软件测试和 SDK 导入，不自动启用真机。
+完成后执行新目录的 start_fake_stack.sh 启动模拟；PICO 连接按 pico-guide/index.html。
+
+用户授权的已有密钥单独保存于远端项目 secrets/h1005090，目录700、文件600，不在归档里。pull 脚本单独下载到新目录 secrets/h1005090，不覆盖 ~/.ssh。

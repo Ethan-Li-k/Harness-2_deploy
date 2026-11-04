@@ -13,6 +13,8 @@ import numpy as np
 from core.app.collection_capture import stop_collection_capture
 from core.app.state import OutputTarget, RuntimeState, SessionMode, SessionState, SessionStatus
 from core.config import ConfigDict
+from robots.safety import (validate_joint_positions, bounded_feedback,
+    DEFAULT_TELEOP_MAX_QPOS_STEP, DEFAULT_FEEDBACK_TOLERANCE_RAD)
 from teleop_client import build_client
 from teleop_client.base import (
     CanonicalEefCommand,
@@ -53,7 +55,9 @@ class TeleopExecutionState:
     ik_prewarmed: bool = False
     last_safe_qpos: np.ndarray | None = None
     last_fault: str = ""
-    max_qpos_step: float = 0.08
+    max_qpos_step: float = DEFAULT_TELEOP_MAX_QPOS_STEP
+    feedback_tolerance_rad: float = DEFAULT_FEEDBACK_TOLERANCE_RAD
+    feedback_correction_rad: float = 0.0
     max_position_error_m: float = 0.08
     max_orientation_error_rad: float = 0.35
     gripper_min: float = 0.0
@@ -98,10 +102,17 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
     safety = teleop_cfg.get("safety") or {}
     state = TeleopExecutionState(
         control_source=source,
-        max_qpos_step=float(safety.get("max_qpos_step", 0.08)),
+        max_qpos_step=float(safety.get("max_qpos_step", DEFAULT_TELEOP_MAX_QPOS_STEP)),
+        feedback_tolerance_rad=float(safety.get("feedback_tolerance_rad", DEFAULT_FEEDBACK_TOLERANCE_RAD)),
         max_position_error_m=float(safety.get("max_position_error_m", 0.08)),
         max_orientation_error_rad=float(safety.get("max_orientation_error_rad", 0.35)),
     )
+    for name in ("max_qpos_step", "max_position_error_m", "max_orientation_error_rad"):
+        value = getattr(state, name)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"teleop safety {name} must be finite and positive")
+    if not np.isfinite(state.feedback_tolerance_rad) or not 0 <= state.feedback_tolerance_rad <= 0.02:
+        raise ValueError("feedback_tolerance_rad must be within [0, 0.02]")
     runtime.teleop_execution = state
     runtime.teleop_client = None
     if source == TELEOP_CONTROL_SOURCE_TRANSPORT:
@@ -445,6 +456,8 @@ def _limit_qpos(
     value = np.asarray(action, dtype=np.float64).reshape(-1).copy()
     if value.shape != previous.shape or not np.all(np.isfinite(value)):
         raise TeleopExecutionError("teleop command has invalid qpos shape or values")
+    validate_joint_positions(runtime.robot, previous)
+    validate_joint_positions(runtime.robot, value)
     grippers = set(runtime.robot.gripper_indices)
     for index in range(value.size):
         if index in grippers:
@@ -555,17 +568,21 @@ def _step_active_teleop(
     *,
     still_active: Callable[[], bool] | None = None,
 ) -> PublishedTeleopAction | None:
-    current_qpos = _current_qpos(runtime)
+    raw_qpos = _current_qpos(runtime)
+    current_qpos = bounded_feedback(runtime.robot, raw_qpos, state.feedback_tolerance_rad)
+    state.feedback_correction_rad = float(np.max(np.abs(current_qpos - raw_qpos)))
+    if state.feedback_correction_rad > state.max_qpos_step + 1e-6:
+        raise TeleopExecutionError("Feedback correction exceeds teleop per-tick motion budget")
     try:
         measured_eef = np.asarray(
-            forward_canonical_eef(config, runtime, current_qpos), dtype=np.float32
+            forward_canonical_eef(config, runtime, raw_qpos), dtype=np.float32
         ).reshape(-1)[: 8 * len(runtime.robot.arm_groups)]
     except Exception as error:
         raise TeleopExecutionError(f"teleop FK failed: {error}") from error
     try:
         result = client.poll(
             TeleopContext(
-                measured_qpos=current_qpos.copy(),
+                measured_qpos=raw_qpos.copy(),
                 measured_eef=measured_eef,
                 now=current_time,
             )
@@ -606,6 +623,7 @@ def _step_active_teleop(
             raise TeleopExecutionError(f"teleop input validation failed: {error}") from error
         if not result_is_current:
             raise TeleopExecutionError("teleop input changed before publish")
+    validate_joint_positions(runtime.robot, action)
     try:
         runtime.transport.publish_action(action, target=OutputTarget.REAL.value)
     except Exception as error:
@@ -784,6 +802,7 @@ def teleop_status(runtime: RuntimeState) -> dict[str, object] | None:
         "neutral": False if source is None else source.neutral,
         "motion_started": state.motion_started,
         "published_actions": state.published_actions,
+        "feedback_correction_rad": state.feedback_correction_rad,
         "last_fault": state.last_fault,
         "source_error": "" if source is None else source.source_error,
     }

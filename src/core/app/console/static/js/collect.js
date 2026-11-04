@@ -960,7 +960,7 @@ function renderCollect() {
     const armSwitch = $("collect-arm-enable");
     if (armSwitch) {
       armSwitch.checked = S.collectArmEnabled;
-      armSwitch.disabled = !enabled || (!hasPrompt && !S.collectArmEnabled);
+      armSwitch.disabled = !!S.STATUS.collection_reset_active || !enabled || (!hasPrompt && !S.collectArmEnabled);
       const gate = armSwitch.closest(".collect-arm-gate");
       if (gate) {
         gate.classList.toggle("on", S.collectArmEnabled);
@@ -980,6 +980,13 @@ function renderCollect() {
     const home = $("b-collect-home");
     if (home) {
       home.disabled = S.collectHomeBusy || S.collectArmEnabled || collecting || !!S.STATUS.setup_stage;
+    }
+    const safetyLabel = $("collect-safety-summary");
+    const teleopCfg = S.CFG?.collection?.teleop;
+    if (safetyLabel && teleopCfg) {
+      const boxes = Object.entries(teleopCfg.workspaces || {}).map(([name, box]) =>
+        `${name}: [${box.min.join(", ")}] → [${box.max.join(", ")}] m`);
+      safetyLabel.textContent = `关节单步上限 ${teleopCfg.safety?.max_qpos_step ?? "未配置"} rad；各臂 base_link 坐标：${boxes.join("；") || "未配置空间限位"}。复位峰值速度 ${teleopCfg.safety?.reset_max_velocity_rad_s ?? 0.15} rad/s，缓起缓停；反馈容差 ${teleopCfg.safety?.feedback_tolerance_rad ?? 0.002} rad。空间盒仅限制遥操目标，复位不避障。`;
     }
     const selectedEpisode = selectedCollectEpisodeItem();
     const selectedEpisodeSaved = savedEpisodeId(selectedEpisode) != null;

@@ -931,6 +931,9 @@ def _serialize_config(ctx: ConsoleContext) -> dict:
             "teleop": {
                 "control_source": str(teleop_config.get("control_source", "transport")),
                 "client_type": str(teleop_client_config.get("type", "")),
+                "safety": dict(teleop_config.get("safety") or {}),
+                "workspaces": {name: dict(binding["workspace"]) for name, binding in
+                    (teleop_client_config.get("arms") or {}).items() if binding.get("workspace")},
             },
             "controls": {
                 "mode": control_mode,
@@ -1094,6 +1097,7 @@ def _serialize_status(ctx: ConsoleContext) -> dict:
             "total_frames": replay_total_frames,
         },
         "collection_teleop_armed": r.collection_teleop_armed,
+        "collection_reset_active": r.collection_reset_active,
         "collection_teleop_active": r.collection_teleop_active,
         "teleop": teleop_status(r),
         "rollout_intervention_active": r.rollout_intervention_active,
@@ -2656,6 +2660,9 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
 
     def _post_collect_arm(self, body: dict) -> None:
         enabled = bool(body.get("enabled", False))
+        if enabled and self.ctx.runtime.collection_reset_active:
+            self._send_json(409, {"ok": False, "error": "ARM ON rejected during HOME"})
+            return
         if enabled:
             self.ctx.active_tab = "collect"
         self._enqueue_ok(f"web:collect_arm:{'on' if enabled else 'off'}")

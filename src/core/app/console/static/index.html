@@ -245,7 +245,9 @@
               <div class="collect-control-groups" id="collect-control-groups"></div>
               <button class="btn primary full collect-command" id="b-collect-toggle"><span class="collect-command-label"><span class="rec-dot"></span><span class="rec-label">START RECORD</span></span><span class="control-hint" id="collect-hint-record-toggle"></span></button>
               <button class="btn danger full collect-command" id="b-collect-cancel"><span class="collect-command-label">CANCEL</span><span class="control-hint" id="collect-hint-record-cancel"></span></button>
-              <button class="btn full collect-command" id="b-collect-home"><span class="collect-command-label">HOME</span><span class="control-hint" id="collect-hint-home"></span></button>
+              <button class="btn full collect-command" id="b-collect-home" title="先关闭 ARM，再回到初始姿态；夹爪保持当前位置"><span class="collect-command-label">复位 RESET / HOME</span><span class="control-hint" id="collect-hint-home"></span></button>
+              <p id="collect-reset-help" style="grid-column: 1 / -1; margin: 4px 0; font-size: 12px">先关闭 ARM，再点击复位；保持夹爪，完成后需重新开启 ARM。复位操作当前采集连接，不受 DEBUG 的 SIM 选择影响。</p>
+              <p id="collect-safety-summary" style="grid-column: 1 / -1; margin: 4px 0; font-size: 12px; overflow-wrap: anywhere"></p>
             </div>
             <div class="errline" id="collect-err"></div>
           </div>
