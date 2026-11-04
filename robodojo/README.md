@@ -77,6 +77,6 @@ bash robodojo/start_stack.sh fake   # Fake X5 + WebXR + EVA,全部在 127.0.0.1
 - 方向映射的实际手感;
 - 0.01 rad/拍下的跟随效果;
 - Orbbec / D405 在 eva-x5 环境里能否出图;
-- SDK V2.1.3 与 pin 4.1.0 + numpy 1.26 组合下的运行。r4 的 N1 限制仍然有效:EVAL/RL 流程不得在真机上使用。
+- SDK V2.1.3 在 eva-x5(pin 4.1.0 + numpy 2.4.6,与实验室 arx5 同为 numpy 2)里的实际运行。openpi-client 声明 numpy<2,但传输层用到的编解码与 numpy 版本无关,已验证 eva-x5 与 eva-teleop(numpy 1.26)互相解码一致。r4 的 N1 限制仍然有效:EVAL/RL 流程不得在真机上使用。
 
 上游的 `examples/hardware/arx_x5/run_hardware.sh` 和 `reset_hardware.sh` 已改为直接拒绝运行。

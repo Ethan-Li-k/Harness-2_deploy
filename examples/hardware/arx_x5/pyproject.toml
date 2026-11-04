@@ -5,7 +5,7 @@ description = "Isolated runtime for the EVA ARX X5 hardware node."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "addict>=2.4.0",
-    "av>=17.1.0",
+    "av>=12.3.0",  # Robodojo: pyorbbecsdk2 2.1.2 pins av==12.3.0
     "h5py==3.13.0",
     "imageio==2.37.3",
     "imageio-ffmpeg==0.6.0",
@@ -13,7 +13,7 @@ dependencies = [
     "jaxlib==0.6.2",
     "msgpack==1.1.2",
     "msgpack-numpy==0.4.8",
-    "numpy==1.26.4",
+    "numpy>=2.1,<2.5",  # Robodojo: pyorbbecsdk2 (py3.12) needs >=2.1, scipy 1.15.3 <2.5
     "opencv-python==4.10.0.84",
     "openpi-client==0.1.2",
     "pillow==12.2.0",

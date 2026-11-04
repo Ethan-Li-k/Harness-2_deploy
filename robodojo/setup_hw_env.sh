@@ -17,10 +17,21 @@ PY="$HW_ENV_PREFIX/bin/python"
 "$PY" -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
 # Exact r4 hardware env (same jaxls/pyroki URL issue as the main env, hence --no-deps) ...
 "$PY" -m pip install --no-deps -i "$INDEX" -r "$ROBODOJO_DIR/requirements-hw.lock"
-# ... plus the Robodojo-validated SDK and camera stack, resolved normally.
-"$PY" -m pip install -i "$INDEX" "numpy==1.26.4" "pin==4.1.0" "pyorbbecsdk2==2.1.2" "opencv-python==4.10.0.84"
+# ... plus the Robodojo-validated SDK and camera stack, resolved normally. numpy is 2.x
+# as in the lab arx5 env: pyorbbecsdk2 2.1.2 requires numpy>=2.1 on Python 3.12.
+"$PY" -m pip install -i "$INDEX" "numpy==2.4.6" "pin==4.1.0" "pyorbbecsdk2==2.1.2" "opencv-python==4.10.0.84"
 "$PY" -m pip install --no-deps "$ARX_REPO_DIR/examples/hardware/arx_x5"
-"$PY" -m pip check
+# The only accepted conflict: openpi-client 0.1.2 declares numpy<2, but the
+# msgpack_numpy module the transport uses is numpy-2 safe (tobytes/dtype.str/frombuffer;
+# wire format checked against the numpy-1.26 eva-teleop env). Anything else fails.
+check="$("$PY" -m pip check 2>&1 || true)"
+others="$(grep -v -e '^No broken requirements found' \
+  -e '^openpi-client 0\.1\.2 has requirement numpy<2\.0\.0,>=1\.22\.4, but you have numpy 2\.4\.6\.$' <<<"$check" || true)"
+if [[ -n "$others" ]]; then
+  printf 'pip check failed:\n%s\n' "$others" >&2
+  exit 1
+fi
+printf 'pip check: %s\n' "$(head -1 <<<"$check")"
 
 # Import-only checks (no SingleArm instance, no CAN access).
 PYTHONPATH="$ARX_SDK_DIR:$ARX_REPO_DIR:$ARX_REPO_DIR/src" "$PY" -c '
