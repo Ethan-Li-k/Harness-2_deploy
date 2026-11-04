@@ -59,6 +59,7 @@ const Scene3D = (() => {
   }
 
   function resize() {
+    if (!renderer) return;   // WebGL init failed; show3DError already explains
     const r = canvas.parentElement.getBoundingClientRect();
     renderer.setSize(r.width, r.height, false);
     camera.aspect = r.width / Math.max(r.height, 1);
@@ -372,6 +373,12 @@ const Scene3D = (() => {
       init();
       await load();
     } catch (error) {
+      if (!renderer) {
+        // No WebGL context (e.g. GPU driver broken, desktop on llvmpipe): Chrome no longer
+        // falls back to software WebGL on its own.
+        const msg = error && error.message ? error.message : String(error || "WebGL failed");
+        error = new Error(`${msg} — WebGL unavailable: open in Firefox, or start Chrome with --enable-unsafe-swiftshader`);
+      }
       show3DError(error);
     }
   }
