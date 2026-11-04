@@ -13,7 +13,7 @@ import numpy as np
 from core.app.collection_capture import stop_collection_capture
 from core.app.state import OutputTarget, RuntimeState, SessionMode, SessionState, SessionStatus
 from core.config import ConfigDict
-from robots.safety import (validate_joint_positions, bounded_feedback,
+from robots.safety import (validate_joint_positions, bounded_feedback, project_teleop_command,
     DEFAULT_TELEOP_MAX_QPOS_STEP, DEFAULT_FEEDBACK_TOLERANCE_RAD)
 from teleop_client import build_client
 from teleop_client.base import (
@@ -58,6 +58,8 @@ class TeleopExecutionState:
     max_qpos_step: float = DEFAULT_TELEOP_MAX_QPOS_STEP
     feedback_tolerance_rad: float = DEFAULT_FEEDBACK_TOLERANCE_RAD
     feedback_correction_rad: float = 0.0
+    ik_limit_tolerance_rad: float = 0.0
+    command_limit_margin_rad: float = 0.0
     max_position_error_m: float = 0.08
     max_orientation_error_rad: float = 0.35
     gripper_min: float = 0.0
@@ -104,6 +106,8 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
         control_source=source,
         max_qpos_step=float(safety.get("max_qpos_step", DEFAULT_TELEOP_MAX_QPOS_STEP)),
         feedback_tolerance_rad=float(safety.get("feedback_tolerance_rad", DEFAULT_FEEDBACK_TOLERANCE_RAD)),
+        ik_limit_tolerance_rad=float(safety.get("ik_limit_tolerance_rad", 0.0)),
+        command_limit_margin_rad=float(safety.get("command_limit_margin_rad", 0.0)),
         max_position_error_m=float(safety.get("max_position_error_m", 0.08)),
         max_orientation_error_rad=float(safety.get("max_orientation_error_rad", 0.35)),
     )
@@ -113,6 +117,10 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
             raise ValueError(f"teleop safety {name} must be finite and positive")
     if not np.isfinite(state.feedback_tolerance_rad) or not 0 <= state.feedback_tolerance_rad <= 0.02:
         raise ValueError("feedback_tolerance_rad must be within [0, 0.02]")
+    if not np.isfinite(state.ik_limit_tolerance_rad) or not 0 <= state.ik_limit_tolerance_rad <= 0.02:
+        raise ValueError("ik_limit_tolerance_rad must be within [0, 0.02]")
+    if not np.isfinite(state.command_limit_margin_rad) or not 0 <= state.command_limit_margin_rad <= 0.5:
+        raise ValueError("command_limit_margin_rad must be within [0, 0.5]")
     runtime.teleop_execution = state
     runtime.teleop_client = None
     if source == TELEOP_CONTROL_SOURCE_TRANSPORT:
@@ -532,6 +540,15 @@ def _solve_eef_command(
         return _apply_grippers(runtime, state, previous, target)
     try:
         solved = solve_canonical_eef(config, runtime, target, seed_qpos=current_qpos)
+        # Held arms keep their last command, so their IK roundoff can never veto the
+        # moving arm; then clip into the command range (soft-limit overshoot, margin).
+        solved = _freeze_inactive_arm_joints(runtime, solved, previous, active)
+        solved = project_teleop_command(
+            runtime.robot,
+            solved,
+            solver_tolerance=state.ik_limit_tolerance_rad,
+            margin=state.command_limit_margin_rad,
+        ).astype(np.float32)
         tracked = forward_canonical_eef(config, runtime, solved).reshape(-1)[:expected]
     except Exception as error:
         raise TeleopExecutionError(f"teleop IK failed: {error}") from error

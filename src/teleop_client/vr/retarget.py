@@ -47,6 +47,12 @@ class WorkspaceBounds:
         value = np.asarray(position, dtype=np.float64)
         return bool(np.all(value >= self.minimum) and np.all(value <= self.maximum))
 
+    def clip(self, position: np.ndarray) -> np.ndarray:
+        return np.clip(np.asarray(position, dtype=np.float64), self.minimum, self.maximum)
+
+
+WORKSPACE_MODES = ("reject", "clamp")
+
 
 @dataclasses.dataclass(frozen=True)
 class GripperMapping:
@@ -128,6 +134,7 @@ class ArmRetargeter:
         position_scale: float,
         gripper: GripperMapping,
         workspace: WorkspaceBounds | None = None,
+        workspace_mode: str = "reject",
         eef_filter_alpha: float = 1.0,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
@@ -144,7 +151,10 @@ class ArmRetargeter:
         self._base_from_xr = rotation
         self._position_scale = float(position_scale)
         self._gripper = gripper
+        if workspace_mode not in WORKSPACE_MODES:
+            raise ValueError(f"workspace_mode must be one of {WORKSPACE_MODES}, got {workspace_mode!r}")
         self._workspace = workspace
+        self._workspace_mode = workspace_mode
         self._eef_filter = EefLowPassFilter(eef_filter_alpha)
         self._home_eef: np.ndarray | None = None
         self._last_target: np.ndarray | None = None
@@ -243,7 +253,16 @@ class ArmRetargeter:
             self._base_from_xr @ self._accumulated_position
         )
         if self._workspace is not None and not self._workspace.contains(target_position):
-            raise ValueError(f"VR target outside workspace: {target_position.tolist()}")
+            if self._workspace_mode != "clamp":
+                raise ValueError(f"VR target outside workspace: {target_position.tolist()}")
+            if not self._workspace.contains(self._home_eef[:3]):
+                raise ValueError(f"VR anchor outside workspace: {self._home_eef[:3].tolist()}")
+            # Stop on the box face and drop the hand motion beyond it, so reversing
+            # moves the arm back at once instead of first retracing the excess.
+            target_position = self._workspace.clip(target_position)
+            self._accumulated_position = self._base_from_xr.T @ (
+                (target_position - self._home_eef[:3]) / self._position_scale
+            )
         delta_rotation_base = self._base_from_xr @ self._accumulated_rotation @ self._base_from_xr.T
         home_wxyz = self._home_eef[3:7]
         home_rotation = Rotation.from_quat(

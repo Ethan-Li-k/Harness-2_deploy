@@ -284,6 +284,7 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
             position_scale=float(cast(float, value.get("position_scale", 1.0))),
             eef_filter_alpha=float(cast(float, value.get("eef_filter_alpha", 1.0))),
             workspace=_workspace(value.get("workspace")),
+            workspace_mode=str(value.get("workspace_mode", "reject")),
             gripper=GripperMapping(
                 mode=str(gripper_raw.get("mode", "binary")),
                 threshold=float(cast(float, gripper_raw.get("threshold", 0.5))),

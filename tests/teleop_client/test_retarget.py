@@ -242,3 +242,45 @@ def test_grip_reengagement_accumulates_orientation_delta() -> None:
     )
     assert abs(float(continued.target_eef[3])) == pytest.approx(0.0, abs=1e-5)
     assert abs(float(continued.target_eef[6])) == pytest.approx(1.0, abs=1e-5)
+
+
+def _clamp_retarget(rotation=None):
+    return ArmRetargeter(
+        base_from_xr_rotation=np.eye(3) if rotation is None else rotation,
+        position_scale=0.5,
+        gripper=GripperMapping(mode="binary", threshold=0.5),
+        workspace=WorkspaceBounds(
+            minimum=np.asarray([0.0, 0.0, 0.0]), maximum=np.asarray([0.45, 1.0, 1.0])
+        ),
+        workspace_mode="clamp",
+    )
+
+
+def test_clamp_mode_stops_on_box_face_and_reverses_at_once() -> None:
+    rotation = Rotation.from_euler("z", 90, degrees=True).as_matrix()
+    retarget = _clamp_retarget(rotation)
+    retarget.update(_controller(), _measured())
+    # Hand +y in XR -> base -x; 0.5 scale: 1.0 m of hand would put x at -0.1.
+    pushed = retarget.update(_controller((0.0, 1.0, 0.0)), _measured())
+    np.testing.assert_allclose(pushed.target_eef[:3], [0.0, 0.1, 0.3], atol=1e-6)
+    # The 0.9 m of hand motion beyond the face is dropped: 0.1 m back moves 0.05 m.
+    back = retarget.update(_controller((0.0, 0.9, 0.0)), _measured())
+    np.testing.assert_allclose(back.target_eef[:3], [0.05, 0.1, 0.3], atol=1e-6)
+
+
+def test_clamp_mode_still_rejects_an_anchor_outside_the_box() -> None:
+    retarget = _clamp_retarget()
+    outside = _measured()
+    outside[0] = 0.6
+    with pytest.raises(ValueError, match="anchor outside workspace"):
+        retarget.update(_controller(), outside)
+
+
+def test_unknown_workspace_mode_is_refused() -> None:
+    with pytest.raises(ValueError, match="workspace_mode"):
+        ArmRetargeter(
+            base_from_xr_rotation=np.eye(3),
+            position_scale=0.5,
+            gripper=GripperMapping(mode="binary", threshold=0.5),
+            workspace_mode="wrap",
+        )

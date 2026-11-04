@@ -10,6 +10,7 @@ import numpy as np
 
 from teleop_client.base import TeleopClient
 from teleop_client.vr.client import VrTeleopClient
+from teleop_client.vr.retarget import WORKSPACE_MODES
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,6 +103,13 @@ def _workspace(value: object, field: str) -> dict[str, object] | None:
     return {"min": minimum, "max": maximum}
 
 
+def _workspace_mode(value: object, field: str) -> str:
+    mode = str(value)
+    if mode not in WORKSPACE_MODES:
+        raise ValueError(f"{field} must be one of {list(WORKSPACE_MODES)}, got {mode!r}")
+    return mode
+
+
 def _parse_client_config(
     config: Mapping[str, object],
     *,
@@ -130,6 +138,7 @@ def _parse_client_config(
         config.get("gripper") or {},
         "collection.teleop.client.gripper",
     )
+    shared_workspace_mode = config.get("workspace_mode", "reject")
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -161,6 +170,9 @@ def _parse_client_config(
                 "group_name": group_name,
                 "controller": hand,
                 "workspace": _workspace(raw.get("workspace"), f"{field}.workspace"),
+                "workspace_mode": _workspace_mode(
+                    raw.get("workspace_mode", shared_workspace_mode), f"{field}.workspace_mode"
+                ),
                 "base_from_xr_rotation": _rotation(
                     raw.get("base_from_xr_rotation", shared_rotation),
                     f"{field}.base_from_xr_rotation",

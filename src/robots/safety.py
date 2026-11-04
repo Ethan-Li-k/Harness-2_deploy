@@ -41,6 +41,38 @@ def validate_joint_positions(robot, qpos) -> None:
             raise ValueError(f"Joint limit: {name} outside [{lower}, {upper}] rad")
 
 
+def project_teleop_command(robot, qpos, *, solver_tolerance=0.0, margin=0.0):
+    """Clip an IK solution into the teleop command range.
+
+    The IK treats joint limits as a soft (augmented-Lagrangian) constraint, so a
+    solution at a limit can overshoot it by ~1e-4 rad. Overshoot past the URDF limits
+    of at most ``solver_tolerance`` is projected back; more is a solver anomaly and is
+    rejected. The command range is the URDF range shrunk by ``margin`` on each side,
+    widened only as far as needed to contain HOME (``robot.initial_qpos``: a folded
+    rest pose may sit inside the margin), and every solution is clipped into it.
+    """
+    tolerance = float(solver_tolerance)
+    margin = float(margin)
+    if not np.isfinite(tolerance) or not 0 <= tolerance <= 0.02:
+        raise ValueError("IK limit tolerance must be finite and within [0, 0.02] rad")
+    if not np.isfinite(margin) or not 0 <= margin <= 0.5:
+        raise ValueError("command limit margin must be finite and within [0, 0.5] rad")
+    value = _vector(robot, qpos)
+    home = _vector(robot, robot.initial_qpos) if margin > 0 else None
+    for index, name, lower, upper in _bounds(robot):
+        if not lower - tolerance - 1e-6 <= value[index] <= upper + tolerance + 1e-6:
+            raise ValueError(
+                f"IK limit: {name}={value[index]:.5f} outside [{lower}, {upper}] rad "
+                f"by more than {tolerance} rad"
+            )
+        low, high = lower, upper
+        if home is not None:
+            low = min(lower + margin, home[index])
+            high = max(upper - margin, home[index])
+        value[index] = np.clip(value[index], low, high)
+    return value
+
+
 def bounded_feedback(robot, qpos, tolerance=DEFAULT_FEEDBACK_TOLERANCE_RAD):
     """Validate raw feedback and project only small encoder excursions to bounds.
 

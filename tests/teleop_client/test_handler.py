@@ -974,3 +974,27 @@ def test_collect_start_failure_cancels_episode_and_deactivates_teleop(
     if fail_stage != "clear_backlog":
         assert logger_obj.cancelled == 1
     assert "Collection start failed" in session.last_error
+
+
+def test_handler_held_arm_ik_roundoff_does_not_veto_the_moving_arm(monkeypatch) -> None:
+    """Real Robodojo failure: right J3 IK roundoff (-2e-4 rad) dropped every left-arm tick."""
+    target = np.asarray(
+        [0.4, 0.1, 0.3, 1, 0, 0, 0, 0.8, 0.5, -0.1, 0.2, 1, 0, 0, 0, 0.2],
+        dtype=np.float32,
+    )
+    client = _Client([TeleopResult.from_command(CanonicalEefCommand(target, (True, False)))])
+    runtime = _runtime(client)
+    runtime.robot.joint_position_limits = {
+        group.name: {name: (0.0, 1.0) for name in group.joint_names}
+        for group in runtime.robot.actuator_groups
+    }
+    runtime.transport.qpos = np.asarray([0.01, 0.3, 0.0, 0.7], dtype=np.float32)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: target.copy())
+    monkeypatch.setattr(
+        teleop,
+        "solve_canonical_eef",
+        lambda *_args, **_kwargs: np.asarray([0.05, 0.8, -2e-4, 0.2], dtype=np.float32),
+    )
+
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.05, 0.8, 0.0, 0.2])
