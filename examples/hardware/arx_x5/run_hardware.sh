@@ -4,6 +4,12 @@
 # to node.py; hardware state and local ZMQ ports are the only runtime side effects.
 set -euo pipefail
 
+# Robodojo: this upstream launcher targets an X5 2025 site (SDK type 2, gripper -3.4..0.1,
+# sudo CAN reset, right-arm J2 probe move, 100 Hz) and is kept for reference only.
+# reset_hardware.sh execs this file, so it is refused too.
+printf '[arx_x5-run] ERROR: upstream launcher disabled on Robodojo; use: bash robodojo/run_hardware.sh\n' >&2
+exit 2
+
 cd "$(dirname "$0")/../../.."
 ARX_X5_VENV_DIR="$PWD/examples/hardware/arx_x5/.venv"
 ARX_X5_PYTHON_BIN="${ARX_X5_VENV_DIR}/bin/python"

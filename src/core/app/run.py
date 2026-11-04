@@ -1382,7 +1382,12 @@ def run(
         select_mode(SessionMode.REAL, config, session, runtime)
         maybe_start_inference_cli(config, runtime, session)
     else:
-        start_console_server(config, runtime, session, port=web_port, output_dir=output_dir)
+        # Robodojo: bind the console to console.host (default loopback). It drives ARM and
+        # RESET on the real X5 arms, so it must not be reachable from the LAN by default.
+        console_host = str((config.get("console") or {}).get("host", "127.0.0.1"))
+        start_console_server(
+            config, runtime, session, port=web_port, host=console_host, output_dir=output_dir
+        )
         logger.info("Console web server started on port %d", web_port)
         # Optional ZMQ control channel — must start AFTER the console server so it can
         # share runtime.console_ctx. No-op unless control_channel.enabled.

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from core.registry import ROBOT_REGISTRY
+from robots.zoo.arx_x5 import station
 from robots.base import (
     ActuatorGroup,
     CameraSpec,
@@ -38,9 +39,10 @@ class ArxX5(Robot):
     URDF = Path(__file__).resolve().parent / "assets" / "X5A" / "urdf" / "X5A.urdf"
     ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
     JOINT_NAMES = (*ARM_JOINTS, "gripper")
-    # SDK documented joint zero: black shoulder-to-elbow link horizontal,
-    # silver link folded above it. HOME preserves live grippers separately.
-    ARM_QPOS = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    # Robodojo software zero (station.HOME_Q_DEG): folded pose with J1 = +/-90 deg so
+    # both arms face the workstation front. HOME preserves live grippers separately.
+    LEFT_ARM_QPOS = (*station.home_qpos("left_arm").tolist(), 1.0)
+    RIGHT_ARM_QPOS = (*station.home_qpos("right_arm").tolist(), 1.0)
     # X5A finger joints have opposite axes (0 1 0 / 0 -1 0), so both take +f.
     GRIPPER_SEGMENTS = [
         {"copy": [0, 6]},
@@ -63,7 +65,7 @@ class ArxX5(Robot):
                 ActuatorGroup("left_arm", 7, self.JOINT_NAMES, gripper_index=6),
                 ActuatorGroup("right_arm", 7, self.JOINT_NAMES, gripper_index=6),
             ),
-            initial_qpos=np.asarray(self.ARM_QPOS + self.ARM_QPOS, dtype=np.float32),
+            initial_qpos=np.asarray(self.LEFT_ARM_QPOS + self.RIGHT_ARM_QPOS, dtype=np.float32),
             observation_schema=ObservationSchema(
                 cameras=(
                     CameraSpec("front", "cam_high"),
@@ -72,13 +74,16 @@ class ArxX5(Robot):
                 ),
                 state_composition=("left_arm", "right_arm"),
             ),
+            # Viewer world: x right, y forward, z up. Robodojo bases sit 0.3 m either
+            # side of the midpoint; the left base x-axis points at the right arm and
+            # vice versa (station.BASE_YAW_DEG), so J1 = +/-90 deg faces forward (+y).
             vis_config=RobotVisConfig(
                 parts=(
                     VisPart.from_segments(
                         "left_arm",
                         self.URDF,
-                        (-0.25, 0.0, 0.0),
-                        (0.7071068, 0.0, 0.0, 0.7071068),
+                        (-0.3, 0.0, 0.0),
+                        (1.0, 0.0, 0.0, 0.0),
                         0,
                         7,
                         self.GRIPPER_SEGMENTS,
@@ -86,8 +91,8 @@ class ArxX5(Robot):
                     VisPart.from_segments(
                         "right_arm",
                         self.URDF,
-                        (0.25, 0.0, 0.0),
-                        (0.7071068, 0.0, 0.0, 0.7071068),
+                        (0.3, 0.0, 0.0),
+                        (0.0, 0.0, 0.0, 1.0),
                         7,
                         7,
                         self.GRIPPER_SEGMENTS,

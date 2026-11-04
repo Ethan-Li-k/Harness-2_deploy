@@ -10,8 +10,8 @@ import pytest
 from examples.hardware.arx_x5 import sdk as arx_x5_sdk
 from examples.hardware.arx_x5.robot import (
     ARX_X5_ARM_JOINT_LIMITS,
-    ARX_X5_HOME_DURATION_S,
-    ARX_X5_INITIAL_ARM_QPOS,
+    ARX_X5_HOLD_DURATION_S,
+    ARX_X5_HOME_QPOS,
     ArxX5DualArm,
     limit_arm_command,
     split_dual_action,
@@ -49,7 +49,7 @@ class _FakeArm:
         return self.currents.tolist()
 
     def get_gripper_pos(self) -> float:
-        return 0.0 if int(self.config.get("type", 0)) == 2 else 5.0
+        return 0.0
 
     def set_gripper_pos(self, position: float, *, duration: float | None = None) -> bool:
         self.gripper_commands.append(float(position))
@@ -73,8 +73,8 @@ def _config(**overrides: object) -> SimpleNamespace:
     values = dict(
         can_ports={"left_arm": "can0", "right_arm": "can1"},
         arm_type=0,
-        gripper_open_pos=0.0,
-        gripper_close_pos=5.0,
+        gripper_open_pos=None,
+        gripper_close_pos=None,
         initial_gripper_scalar=None,
         start_at_zero=False,
         disabled_groups=(),
@@ -215,20 +215,23 @@ def test_arx_x5_does_not_send_gripper_target_while_motor_has_fault(monkeypatch) 
     assert all(arm.gripper_commands == [] for arm in arms)
 
 
-def test_arx_x5_slow_home_refuses_arm_with_offline_joint(monkeypatch) -> None:
+def _at_home(arm: _FakeArm, index: int) -> None:
+    arm.positions = ARX_X5_HOME_QPOS[("left_arm", "right_arm")[index]] + 0.01
+
+
+def test_arx_x5_verify_home_refuses_arm_with_offline_joint(monkeypatch) -> None:
     def configure_offline_right_arm(arm: _FakeArm, index: int) -> None:
+        _at_home(arm, index)
         if index == 1:
             arm.offline_joints = (1,)
 
     robot, arms = _build_robot(monkeypatch, arm_setup=configure_offline_right_arm)
 
     with pytest.raises(RuntimeError, match=r"right_arm: offline_joints=J2"):
-        robot.slow_home()
+        robot.verify_home()
 
-    # Connecting each SDK arm re-issues its current position once, but the
-    # synchronized home trajectory must not be sent after the health failure.
-    assert all(len(arm.joint_commands) == 1 for arm in arms)
-    assert all(arm.joint_command_durations == [0.0] for arm in arms)
+    # Startup connects without a hold; no position command reaches either arm.
+    assert all(arm.joint_commands == [] for arm in arms)
 
 
 def test_arx_x5_action_maps_normalized_gripper_to_physical_open_close_direction(
@@ -241,25 +244,25 @@ def test_arx_x5_action_maps_normalized_gripper_to_physical_open_close_direction(
 
     robot.apply_action(WireAction(t=0.0, action=action, target="real"))
 
-    np.testing.assert_allclose(arms[0].gripper_commands, [2.5])
-    np.testing.assert_allclose(arms[1].gripper_commands, [0.0])
+    np.testing.assert_allclose(arms[0].gripper_commands, [2.0])
+    np.testing.assert_allclose(arms[1].gripper_commands, [4.0])
 
 
-def test_arx_x5_2025_action_maps_normalized_gripper_to_physical_range(monkeypatch) -> None:
-    robot, arms = _build_robot(
-        monkeypatch,
-        arm_type=2,
-        gripper_open_pos=-3.4,
-        gripper_close_pos=0.1,
-    )
-    action = np.zeros(14, dtype=np.float32)
-    action[6] = 0.0
-    action[13] = 1.0
+@pytest.mark.parametrize("arm_type", [1, 2])
+def test_arx_x5_refuses_non_2023_arm_types(arm_type: int) -> None:
+    with pytest.raises(ValueError, match="X5 2023"):
+        ArxX5DualArm(_config(arm_type=arm_type))
 
-    robot.apply_action(WireAction(t=0.0, action=action, target="real"))
 
-    np.testing.assert_allclose(arms[0].gripper_commands, [0.1])
-    np.testing.assert_allclose(arms[1].gripper_commands, [-3.4])
+def test_arx_x5_refuses_start_at_zero() -> None:
+    with pytest.raises(ValueError, match="start_at_zero"):
+        ArxX5DualArm(_config(start_at_zero=True))
+
+
+def test_arx_x5_adapter_go_home_is_disabled(monkeypatch) -> None:
+    robot, _arms = _build_robot(monkeypatch)
+    with pytest.raises(RuntimeError, match="EVA RESET/HOME"):
+        robot.go_home()
 
 
 def test_arx_x5_retries_gripper_target_after_sdk_rejection(monkeypatch) -> None:
@@ -275,7 +278,7 @@ def test_arx_x5_retries_gripper_target_after_sdk_rejection(monkeypatch) -> None:
         arm.gripper_accepted = True
     robot.apply_action(WireAction(t=0.0, action=action, target="real"))
 
-    assert all(arm.gripper_commands == [0.0, 0.0] for arm in arms)
+    assert all(arm.gripper_commands == [4.0, 4.0] for arm in arms)
 
 
 def test_arx_x5_action_clips_arm_qpos_before_calling_native_sdk(monkeypatch) -> None:
@@ -297,26 +300,41 @@ def test_arx_x5_action_uses_one_control_tick_as_official_sdk_duration(monkeypatc
         assert arm.joint_command_durations[-1] == 1.0 / 100.0
 
 
-def test_arx_x5_slow_home_uses_official_synchronized_trajectory(monkeypatch) -> None:
-    def configure_home_position(arm: _FakeArm, _index: int) -> None:
-        arm.positions = np.asarray([0.01, -0.007, 0.003, 0.0, 0.0, 0.0])
+def test_arx_x5_verify_home_holds_live_joints_without_moving(monkeypatch) -> None:
+    robot, arms = _build_robot(monkeypatch, arm_setup=_at_home)
 
-    robot, arms = _build_robot(monkeypatch, arm_setup=configure_home_position)
-
-    assert robot.slow_home()
+    assert robot.verify_home()
 
     assert len(arms) == 2
     for arm in arms:
-        np.testing.assert_allclose(arm.joint_commands[-1], ARX_X5_INITIAL_ARM_QPOS, atol=1e-8)
-        assert arm.joint_command_durations[-1] == pytest.approx(ARX_X5_HOME_DURATION_S)
+        # Exactly one command: the live joints (not HOME, not zero), never duration 0.
+        assert len(arm.joint_commands) == 1
+        np.testing.assert_allclose(arm.joint_commands[0], arm.positions, atol=1e-12)
+        assert arm.joint_command_durations == [ARX_X5_HOLD_DURATION_S]
+    state = robot.read_state()
+    np.testing.assert_allclose(state["left_arm"][:6], arms[0].positions, atol=1e-6)
 
 
-def test_arx_x5_slow_home_can_start_at_all_zero_joint_position(monkeypatch) -> None:
-    robot, arms = _build_robot(monkeypatch, start_at_zero=True)
+@pytest.mark.parametrize("index,joint", [(0, 0), (1, 1), (1, 5)])
+def test_arx_x5_verify_home_refuses_arm_away_from_home(monkeypatch, index, joint) -> None:
+    def away(arm: _FakeArm, arm_index: int) -> None:
+        _at_home(arm, arm_index)
+        if arm_index == index:
+            arm.positions[joint] += np.deg2rad(4.0)
 
-    assert robot.slow_home()
+    robot, arms = _build_robot(monkeypatch, arm_setup=away)
 
-    assert len(arms) == 2
-    for arm in arms:
-        np.testing.assert_allclose(arm.joint_commands[-1], np.zeros(6), atol=1e-8)
-        assert arm.joint_command_durations[-1] == pytest.approx(ARX_X5_HOME_DURATION_S)
+    with pytest.raises(RuntimeError, match=rf"J{joint + 1} is \+4\.\d deg from HOME"):
+        robot.verify_home()
+    assert all(arm.joint_commands == [] for arm in arms)
+
+
+def test_arx_x5_verify_home_refuses_legacy_all_zero_pose(monkeypatch) -> None:
+    def zero(arm: _FakeArm, _index: int) -> None:
+        arm.positions = np.zeros(6)
+
+    robot, arms = _build_robot(monkeypatch, arm_setup=zero)
+
+    with pytest.raises(RuntimeError, match="J1 is"):
+        robot.verify_home()
+    assert all(arm.joint_commands == [] for arm in arms)

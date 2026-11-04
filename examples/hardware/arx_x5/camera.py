@@ -1,4 +1,8 @@
-"""Intel RealSense D405 color-camera cache for the ARX X5 hardware node."""
+"""Colour-camera cache for the ARX X5 hardware node (RealSense D405 + Orbbec).
+
+Robodojo cameras come from ``robots.zoo.arx_x5.station.CAMERAS``: an Orbbec Gemini
+335L for ``cam_high`` and two D405 wrist cameras. Images are published as BGR.
+"""
 
 from __future__ import annotations
 
@@ -13,15 +17,24 @@ import cv2
 import numpy as np
 import yaml
 
+from robots.zoo.arx_x5 import station
+
 logger = logging.getLogger(__name__)
 
 ARX_X5_CAMERA_KEYS: tuple[str, ...] = ("cam_high", "cam_left_wrist", "cam_right_wrist")
-ARX_X5_LIGHTING_PROFILES: tuple[str, ...] = ("day", "night")
+# "auto" keeps the camera's own auto exposure/white balance (no d405_profile.yaml).
+ARX_X5_LIGHTING_PROFILES: tuple[str, ...] = ("auto", "day", "night")
 DEFAULT_ARX_X5_D405_CAMERAS: dict[str, str] = {
-    "cam_high": "409122271504",
-    "cam_left_wrist": "352122272510",
-    "cam_right_wrist": "352122271326",
+    key: serial for key, (kind, serial, _) in station.CAMERAS.items() if kind == "realsense"
 }
+DEFAULT_ARX_X5_ORBBEC_CAMERAS: dict[str, str] = {
+    key: serial for key, (kind, serial, _) in station.CAMERAS.items() if kind == "orbbec"
+}
+ROTATE_180_CAMERAS: frozenset[str] = frozenset(
+    key for key, (_, _, rotate) in station.CAMERAS.items() if rotate
+)
+# The Robodojo D405s deliver no colour frames in 640x480; 848x480 works (2026-10-30).
+DEFAULT_D405_NATIVE_RESOLUTION: tuple[int, int] = (848, 480)
 DEFAULT_ARX_X5_D405_PROFILE_PATH = Path(__file__).with_name("d405_profile.yaml")
 
 
@@ -45,12 +58,28 @@ class RealSenseCameraSpec:
     timeout_ms: int = 1000
     retry_interval_s: float = 5.0
     color_profile: RealSenseColorProfile | None = None
+    # Capture mode when it differs from the published resolution (resized, full view).
+    native_resolution: tuple[int, int] | None = None
+    rotate_180: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class OrbbecCameraSpec:
+    image_key: str
+    serial: str
+    resolution: tuple[int, int] = (640, 480)
+    fps: int = 30
+    timeout_ms: int = 1000
+    retry_interval_s: float = 5.0
+    rotate_180: bool = False
 
 
 def load_realsense_color_profiles(
     path: Path = DEFAULT_ARX_X5_D405_PROFILE_PATH,
     profile: str = "night",
 ) -> dict[str, RealSenseColorProfile]:
+    if profile == "auto":
+        return {}
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"RealSense profile must be a mapping: {path}")
@@ -64,6 +93,7 @@ def load_realsense_color_profiles(
     # Accept the original camera-key-only file as a night profile so older
     # deployments can still be rolled back without rewriting their config.
     legacy_format = set(raw) == set(ARX_X5_CAMERA_KEYS)
+    file_profiles = tuple(name for name in ARX_X5_LIGHTING_PROFILES if name != "auto")
     if legacy_format:
         if profile != "night":
             raise ValueError(
@@ -71,8 +101,8 @@ def load_realsense_color_profiles(
             )
         selected = raw
     else:
-        unknown = set(raw) - set(ARX_X5_LIGHTING_PROFILES)
-        missing = set(ARX_X5_LIGHTING_PROFILES) - set(raw)
+        unknown = set(raw) - set(file_profiles)
+        missing = set(file_profiles) - set(raw)
         if unknown or missing:
             raise ValueError(
                 f"RealSense lighting profiles mismatch: missing={sorted(missing)} "
@@ -123,6 +153,7 @@ def parse_realsense_camera_specs(
     fps: int,
     timeout_ms: int,
     profile: str = "night",
+    native_resolution: tuple[int, int] | None = None,
 ) -> tuple[RealSenseCameraSpec, ...]:
     color_profiles = load_realsense_color_profiles(profile=profile)
     cameras: list[RealSenseCameraSpec] = []
@@ -149,7 +180,34 @@ def parse_realsense_camera_specs(
                 resolution=resolution,
                 fps=fps,
                 timeout_ms=timeout_ms,
-                color_profile=color_profiles[image_key],
+                color_profile=color_profiles.get(image_key),
+                native_resolution=native_resolution,
+                rotate_180=image_key in ROTATE_180_CAMERAS,
+            )
+        )
+    return tuple(cameras)
+
+
+def parse_orbbec_camera_specs(
+    specs: list[str],
+    *,
+    resolution: tuple[int, int],
+    fps: int,
+    timeout_ms: int,
+) -> tuple[OrbbecCameraSpec, ...]:
+    cameras: list[OrbbecCameraSpec] = []
+    for raw in specs:
+        image_key, _, serial = (part.strip() for part in raw.partition("="))
+        if image_key not in ARX_X5_CAMERA_KEYS or not serial:
+            raise ValueError(f"Expected Orbbec camera spec KEY=SERIAL with a known key, got {raw!r}")
+        cameras.append(
+            OrbbecCameraSpec(
+                image_key=image_key,
+                serial=serial,
+                resolution=resolution,
+                fps=fps,
+                timeout_ms=timeout_ms,
+                rotate_180=image_key in ROTATE_180_CAMERAS,
             )
         )
     return tuple(cameras)
@@ -161,6 +219,7 @@ def default_realsense_camera_specs(
     fps: int,
     timeout_ms: int,
     profile: str = "night",
+    native_resolution: tuple[int, int] | None = None,
 ) -> tuple[RealSenseCameraSpec, ...]:
     color_profiles = load_realsense_color_profiles(profile=profile)
     return tuple(
@@ -170,18 +229,46 @@ def default_realsense_camera_specs(
             resolution=resolution,
             fps=fps,
             timeout_ms=timeout_ms,
-            color_profile=color_profiles[image_key],
+            color_profile=color_profiles.get(image_key),
+            native_resolution=native_resolution,
+            rotate_180=image_key in ROTATE_180_CAMERAS,
         )
         for image_key, serial in DEFAULT_ARX_X5_D405_CAMERAS.items()
     )
 
 
+def default_robodojo_camera_specs(
+    *,
+    resolution: tuple[int, int],
+    fps: int,
+    timeout_ms: int,
+    profile: str = "auto",
+    native_resolution: tuple[int, int] | None = DEFAULT_D405_NATIVE_RESOLUTION,
+) -> tuple[RealSenseCameraSpec | OrbbecCameraSpec, ...]:
+    """Station cameras in ARX_X5_CAMERA_KEYS order: Orbbec cam_high + D405 wrists."""
+    realsense = default_realsense_camera_specs(
+        resolution=resolution,
+        fps=fps,
+        timeout_ms=timeout_ms,
+        profile=profile,
+        native_resolution=native_resolution,
+    )
+    orbbec = parse_orbbec_camera_specs(
+        [f"{key}={serial}" for key, serial in DEFAULT_ARX_X5_ORBBEC_CAMERAS.items()],
+        resolution=resolution,
+        fps=fps,
+        timeout_ms=timeout_ms,
+    )
+    by_key = {spec.image_key: spec for spec in (*realsense, *orbbec)}
+    return tuple(by_key[key] for key in ARX_X5_CAMERA_KEYS if key in by_key)
+
+
 def merge_realsense_camera_specs(
-    defaults: tuple[RealSenseCameraSpec, ...],
-    overrides: tuple[RealSenseCameraSpec, ...],
+    defaults: tuple[Any, ...],
+    overrides: tuple[Any, ...],
     *,
     disabled_cameras: tuple[str, ...] = (),
-) -> tuple[RealSenseCameraSpec, ...]:
+) -> tuple[Any, ...]:
     merged = {spec.image_key: spec for spec in defaults}
     merged.update({spec.image_key: spec for spec in overrides})
     disabled = set(disabled_cameras)
@@ -202,8 +289,21 @@ def list_realsense_devices() -> tuple[dict[str, str], ...]:
     )
 
 
-class _RealSenseCameraWorker:
-    def __init__(self, spec: RealSenseCameraSpec) -> None:
+def _finish_image(image: np.ndarray, resolution: tuple[int, int], rotate_180: bool) -> np.ndarray:
+    width, height = resolution
+    if image.shape[1] != width or image.shape[0] != height:
+        image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    if rotate_180:
+        image = cv2.rotate(image, cv2.ROTATE_180)
+    return np.ascontiguousarray(image)
+
+
+class _CameraWorker:
+    """One background capture thread with a latest-frame cache and retry loop."""
+
+    kind = "camera"
+
+    def __init__(self, spec: Any) -> None:
         self.spec = spec
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -211,10 +311,9 @@ class _RealSenseCameraWorker:
         self._frame_seq = 0
         self._state = "starting"
         self._last_frame_time: float | None = None
-        self._bgr_lut = self._build_bgr_lut(spec.color_profile)
         self._thread = threading.Thread(
             target=self._run,
-            name=f"realsense-{spec.image_key}",
+            name=f"{self.kind}-{spec.image_key}",
             daemon=True,
         )
         self._thread.start()
@@ -241,13 +340,11 @@ class _RealSenseCameraWorker:
         with self._lock:
             self._state = state
 
-    @staticmethod
-    def _build_bgr_lut(color_profile: RealSenseColorProfile | None) -> np.ndarray | None:
-        if color_profile is None:
-            return None
-        gains = np.asarray(color_profile.bgr_gains, dtype=np.float32)
-        values = np.arange(256, dtype=np.float32)[:, np.newaxis] * gains[np.newaxis, :]
-        return np.clip(values, 0, 255).astype(np.uint8).reshape(256, 1, 3)
+    def _store(self, image: np.ndarray) -> None:
+        with self._lock:
+            self._latest = image
+            self._frame_seq += 1
+            self._last_frame_time = time.monotonic()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -256,12 +353,32 @@ class _RealSenseCameraWorker:
             except Exception as exc:
                 self._set_state("retrying")
                 logger.warning(
-                    "RealSense camera %s stopped; retrying in %.1f s: %s",
+                    "%s camera %s stopped; retrying in %.1f s: %s",
+                    self.kind,
                     self.spec.image_key,
                     self.spec.retry_interval_s,
                     exc,
                 )
                 self._stop.wait(self.spec.retry_interval_s)
+
+    def _run_camera_loop(self) -> None:
+        raise NotImplementedError
+
+
+class _RealSenseCameraWorker(_CameraWorker):
+    kind = "RealSense"
+
+    def __init__(self, spec: RealSenseCameraSpec) -> None:
+        self._bgr_lut = self._build_bgr_lut(spec.color_profile)
+        super().__init__(spec)
+
+    @staticmethod
+    def _build_bgr_lut(color_profile: RealSenseColorProfile | None) -> np.ndarray | None:
+        if color_profile is None:
+            return None
+        gains = np.asarray(color_profile.bgr_gains, dtype=np.float32)
+        values = np.arange(256, dtype=np.float32)[:, np.newaxis] * gains[np.newaxis, :]
+        return np.clip(values, 0, 255).astype(np.uint8).reshape(256, 1, 3)
 
     def _resolve_serial(self, rs: Any) -> str:
         if self.spec.serial is not None:
@@ -280,12 +397,20 @@ class _RealSenseCameraWorker:
         pipeline = rs.pipeline()
         config = rs.config()
         config.enable_device(serial)
-        width, height = self.spec.resolution
+        width, height = self.spec.native_resolution or self.spec.resolution
         config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, self.spec.fps)
         pipeline_profile = pipeline.start(config)
         self._apply_color_profile(rs, pipeline_profile)
         self._set_state("online")
-        logger.info("Started RealSense camera %s serial=%s", self.spec.image_key, serial)
+        logger.info(
+            "Started RealSense camera %s serial=%s capture=%dx%d publish=%dx%d rotate_180=%s",
+            self.spec.image_key,
+            serial,
+            width,
+            height,
+            *self.spec.resolution,
+            self.spec.rotate_180,
+        )
         try:
             while not self._stop.is_set():
                 frames = pipeline.wait_for_frames(self.spec.timeout_ms)
@@ -295,10 +420,7 @@ class _RealSenseCameraWorker:
                 image = np.asanyarray(color_frame.get_data()).copy()
                 if self._bgr_lut is not None:
                     image = cv2.LUT(image, self._bgr_lut)
-                with self._lock:
-                    self._latest = image
-                    self._frame_seq += 1
-                    self._last_frame_time = time.monotonic()
+                self._store(_finish_image(image, self.spec.resolution, self.spec.rotate_180))
         finally:
             pipeline.stop()
 
@@ -345,10 +467,72 @@ class _RealSenseCameraWorker:
         )
 
 
+class _OrbbecCameraWorker(_CameraWorker):
+    """RGB-only Orbbec capture (pyorbbecsdk2), same approach as Robodojo physrsi_real."""
+
+    kind = "Orbbec"
+
+    def _run_camera_loop(self) -> None:
+        from pyorbbecsdk import Config, Context, OBFormat, OBLogLevel, OBSensorType, Pipeline
+
+        self._set_state("connecting")
+        context = Context()
+        context.set_logger_level(OBLogLevel.ERROR)
+        devices = context.query_devices()
+        device = next(
+            (
+                devices.get_device_by_index(index)
+                for index in range(devices.get_count())
+                if devices.get_device_by_index(index).get_device_info().get_serial_number()
+                == self.spec.serial
+            ),
+            None,
+        )
+        if device is None:
+            raise RuntimeError(f"Orbbec camera {self.spec.serial} not found")
+        pipeline, config = Pipeline(device), Config()
+        width, height = self.spec.resolution
+        profile = pipeline.get_stream_profile_list(
+            OBSensorType.COLOR_SENSOR
+        ).get_video_stream_profile(width, height, OBFormat.RGB, self.spec.fps)
+        config.enable_stream(profile)
+        pipeline.start(config)
+        self._set_state("online")
+        logger.info(
+            "Started Orbbec camera %s serial=%s %dx%d rotate_180=%s",
+            self.spec.image_key,
+            self.spec.serial,
+            width,
+            height,
+            self.spec.rotate_180,
+        )
+        try:
+            while not self._stop.is_set():
+                frames = pipeline.wait_for_frames(self.spec.timeout_ms)
+                color = frames.get_color_frame() if frames is not None else None
+                if color is None:
+                    continue
+                rgb = np.frombuffer(color.get_data(), np.uint8).reshape(
+                    color.get_height(), color.get_width(), 3
+                )
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                self._store(_finish_image(bgr, self.spec.resolution, self.spec.rotate_180))
+        finally:
+            pipeline.stop()
+
+
+def _make_worker(spec: Any) -> _CameraWorker:
+    if isinstance(spec, OrbbecCameraSpec):
+        return _OrbbecCameraWorker(spec)
+    return _RealSenseCameraWorker(spec)
+
+
 class RealSenseCameraCache:
-    def __init__(self, camera_specs: tuple[RealSenseCameraSpec, ...]) -> None:
-        self._workers = [_RealSenseCameraWorker(spec) for spec in camera_specs]
-        logger.info("Started %d RealSense camera worker(s)", len(self._workers))
+    """Latest-frame cache over RealSense and Orbbec workers (name kept for callers)."""
+
+    def __init__(self, camera_specs: tuple[Any, ...]) -> None:
+        self._workers = [_make_worker(spec) for spec in camera_specs]
+        logger.info("Started %d camera worker(s)", len(self._workers))
 
     def snapshot(self) -> dict[str, np.ndarray]:
         return self.snapshot_versioned()[1]
@@ -368,3 +552,6 @@ class RealSenseCameraCache:
     def close(self) -> None:
         for worker in self._workers:
             worker.stop()
+
+
+CameraCache = RealSenseCameraCache

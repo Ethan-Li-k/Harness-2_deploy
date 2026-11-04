@@ -9,8 +9,10 @@ from examples.hardware.arx_x5.camera import (
     DEFAULT_ARX_X5_D405_CAMERAS,
     DEFAULT_ARX_X5_D405_PROFILE_PATH,
     RealSenseCameraSpec,
+    OrbbecCameraSpec,
     _RealSenseCameraWorker,
     default_realsense_camera_specs,
+    default_robodojo_camera_specs,
     load_realsense_color_profiles,
     merge_realsense_camera_specs,
     parse_realsense_camera_specs,
@@ -25,12 +27,18 @@ def test_default_d405_mapping_uses_stable_serials() -> None:
         timeout_ms=1000,
     )
 
-    assert tuple(spec.image_key for spec in specs) == ARX_X5_CAMERA_KEYS
-    assert tuple(spec.serial for spec in specs) == tuple(DEFAULT_ARX_X5_D405_CAMERAS.values())
+    # Robodojo: D405s are the two wrist cameras; cam_high is the Orbbec 335L.
+    assert tuple(spec.image_key for spec in specs) == ("cam_left_wrist", "cam_right_wrist")
+    assert tuple(spec.serial for spec in specs) == ("218622274805", "230322277171")
+    assert tuple(DEFAULT_ARX_X5_D405_CAMERAS.values()) == ("218622274805", "230322277171")
     assert all(spec.color_profile is not None for spec in specs)
     assert all(spec.color_profile.enable_auto_exposure is False for spec in specs)
-    assert [spec.color_profile.exposure for spec in specs] == [12000, 14000, 14000]
+    assert [spec.color_profile.exposure for spec in specs] == [14000, 14000]
     assert all(spec.color_profile.gain == 16 for spec in specs)
+    auto = default_realsense_camera_specs(
+        resolution=(640, 480), fps=30, timeout_ms=1000, profile="auto"
+    )
+    assert all(spec.color_profile is None for spec in auto)
 
 
 def test_d405_profile_has_all_fixed_camera_keys() -> None:
@@ -106,11 +114,12 @@ def test_worker_applies_d405_profile_options() -> None:
 
 
 def test_serial_override_and_disabled_camera() -> None:
-    defaults = default_realsense_camera_specs(
+    defaults = default_robodojo_camera_specs(
         resolution=(640, 480),
         fps=30,
         timeout_ms=1000,
     )
+    assert isinstance(defaults[0], OrbbecCameraSpec)
     overrides = parse_realsense_camera_specs(
         ["cam_high=254723071149"],
         resolution=(1280, 720),

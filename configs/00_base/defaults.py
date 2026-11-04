@@ -147,6 +147,7 @@ operator_control = dict(
 # Console startup workspace. "auto" preserves the workflow-specific defaults:
 # EVAL for evaluation configs, otherwise DEBUG.
 console = dict(
+    host="127.0.0.1",  # web console bind address; "0.0.0.0" exposes it on the LAN
     initial_tab="auto",
 )
 

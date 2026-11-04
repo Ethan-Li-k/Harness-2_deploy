@@ -28,10 +28,11 @@ GROUP_DOF = 7
 ARM_DOF = 6
 DEFAULT_LEFT_CAN_PORT = "can1"
 DEFAULT_RIGHT_CAN_PORT = "can3"
-DEFAULT_ARM_TYPE = 2
-DEFAULT_GRIPPER_OPEN_POS = -3.4
-DEFAULT_GRIPPER_CLOSE_POS = 0.1
-ARX_X5_LIGHTING_PROFILES: tuple[str, ...] = ("day", "night")
+# Robodojo X5 2023 (see src/robots/zoo/arx_x5/station.py); robot.py refuses other types.
+DEFAULT_ARM_TYPE = 0
+DEFAULT_GRIPPER_OPEN_POS = 4.0
+DEFAULT_GRIPPER_CLOSE_POS = 0.0
+ARX_X5_LIGHTING_PROFILES: tuple[str, ...] = ("auto", "day", "night")
 DEFAULT_ALICIA_PORT = ""
 DEFAULT_LEFT_ALICIA_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C4C192742-if00"
 DEFAULT_RIGHT_ALICIA_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C4C192642-if00"
@@ -567,7 +568,9 @@ class ArxX5ZmqNode:
         self._last_status_action_count = self._received_actions
 
     def serve_forever(self) -> None:
-        if not self._robot.slow_home(should_stop=self._stop.is_set):
+        # Robodojo: no startup motion. Both arms must already rest at HOME; the robot
+        # adapter verifies that and only then holds the live joints.
+        if not self._robot.verify_home(should_stop=self._stop.is_set):
             return
         self._reseed_fk_solver_from_live_state()
         period = 1.0 / max(self._config.publish_rate_hz, 1e-6)
@@ -632,7 +635,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--arm-type",
         type=int,
         default=DEFAULT_ARM_TYPE,
-        help="ARX X5 SDK arm type code: 0 = X5 2023, 2 = X5 2025.",
+        help="ARX X5 SDK arm type code. Robodojo has X5 2023 only (0); others are refused.",
     )
     parser.add_argument(
         "--gripper-open-pos",
@@ -655,7 +658,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--start-at-zero",
         action="store_true",
-        help="Move both ARX X5 arms to the all-zero joint position during startup.",
+        help="Refused on Robodojo (all-zero joints swing J1 about 90 deg).",
     )
     parser.add_argument(
         "--disabled-arm",
@@ -687,20 +690,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="KEY=SERIAL_OR_INDEX",
-        help="D405 mapping, e.g. cam_high=409122271504 or cam_high=index:0; repeatable.",
+        help="D405 mapping, e.g. cam_left_wrist=218622274805 or index:0; repeatable.",
+    )
+    parser.add_argument(
+        "--orbbec-camera",
+        action="append",
+        default=[],
+        metavar="KEY=SERIAL",
+        help="Orbbec mapping, e.g. cam_high=CP28563000VV; repeatable.",
     )
     parser.add_argument(
         "--realsense-resolution",
         default="640x480",
-        help="Requested D405 color resolution, e.g. 640x480.",
+        help="Published color resolution for every camera, e.g. 640x480.",
+    )
+    parser.add_argument(
+        "--realsense-native-resolution",
+        default="848x480",
+        help="D405 capture mode, resized to --realsense-resolution. The Robodojo D405s "
+        "deliver no frames in 640x480 colour; 848x480 works.",
     )
     parser.add_argument("--realsense-fps", type=int, default=30)
     parser.add_argument("--realsense-timeout-ms", type=int, default=1000)
     parser.add_argument(
         "--realsense-profile",
         choices=ARX_X5_LIGHTING_PROFILES,
-        default="day",
-        help="D405 lighting profile; day avoids the longer night exposure.",
+        default="auto",
+        help="D405 colour profile: auto keeps camera auto exposure (Robodojo default); "
+        "day/night load the upstream d405_profile.yaml tuned for other cameras.",
     )
     parser.add_argument(
         "--status-log-interval",
@@ -722,19 +739,23 @@ def build_config(args: argparse.Namespace) -> ArxX5ZmqConfig:
     cli_disabled = parse_name_list(args.disabled_camera)
     disabled_cameras = tuple(dict.fromkeys(configured_disabled + cli_disabled))
     resolution = camera.parse_resolution(args.realsense_resolution)
-    default_cameras = camera.default_realsense_camera_specs(
+    native_resolution = camera.parse_resolution(args.realsense_native_resolution)
+    common = dict(
         resolution=resolution,
         fps=int(args.realsense_fps),
         timeout_ms=int(args.realsense_timeout_ms),
+    )
+    default_cameras = camera.default_robodojo_camera_specs(
+        **common,
+        native_resolution=native_resolution,
         profile=args.realsense_profile,
     )
     override_cameras = camera.parse_realsense_camera_specs(
         args.realsense_camera,
-        resolution=resolution,
-        fps=int(args.realsense_fps),
-        timeout_ms=int(args.realsense_timeout_ms),
+        **common,
+        native_resolution=native_resolution,
         profile=args.realsense_profile,
-    )
+    ) + camera.parse_orbbec_camera_specs(args.orbbec_camera, **common)
     cameras = camera.merge_realsense_camera_specs(
         default_cameras,
         override_cameras,

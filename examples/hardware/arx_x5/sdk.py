@@ -10,8 +10,16 @@ ARX_X5_2025_GRIPPER_MOTOR_ID = 8
 ARX_X5_MOTOR_CLEAR_ERROR_COMMAND = b"\xff\xff\xff\xff\xff\xff\xff\xfb"
 
 
-def clear_gripper_error(can_port: str, *, timeout_s: float = 1.0) -> dict[str, Any]:
-    """Clear and verify the X5-2025 gripper motor fault without enabling arm joints."""
+def clear_gripper_error(
+    can_port: str, *, timeout_s: float = 1.0, allow_x5_2025: bool = False
+) -> dict[str, Any]:
+    """Clear and verify the X5-2025 gripper motor fault without enabling arm joints.
+
+    Robodojo has X5 2023 grippers; this raw CAN frame targets the 2025 gripper motor
+    (id 8), so it refuses unless the caller explicitly opts in.
+    """
+    if not allow_x5_2025:
+        raise RuntimeError("clear_gripper_error is X5-2025 only and disabled on Robodojo")
     from bimanual.hardware.can_bus import CANBus
     from bimanual.hardware.motors import MotorB
 
@@ -101,14 +109,9 @@ class SingleArm:
     def set_gripper_pos(self, position: float, *, duration: float | None = None) -> bool:
         return bool(self._arm.set_gripper_pos(position, duration=duration))
 
-    def go_home(
-        self,
-        duration: float = 2.0,
-        *,
-        wait: bool = False,
-        gripper: bool = True,
-    ) -> float:
-        return float(self._arm.go_home(duration=duration, wait=wait, gripper=gripper))
+    def go_home(self, *args: Any, **kwargs: Any) -> float:
+        # The SDK go_home targets all-zero joints: on Robodojo that swings J1 ~90 deg.
+        raise RuntimeError("SDK go_home is disabled on Robodojo; use EVA RESET/HOME")
 
     def protect_mode(self) -> bool:
         return bool(self._arm.protect_mode())

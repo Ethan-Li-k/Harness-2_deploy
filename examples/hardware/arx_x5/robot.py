@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
+from robots.zoo.arx_x5 import station
+
 if TYPE_CHECKING:
     from transport.zmq import WireAction
 
@@ -24,24 +26,30 @@ ARM_DOF = 6
 GRIPPER_INDEX = 6
 TOTAL_DOF = len(GROUP_NAMES) * GROUP_DOF
 
-DEFAULT_LEFT_CAN_PORT = "can1"
-DEFAULT_RIGHT_CAN_PORT = "can3"
-DEFAULT_ARX_X5_TYPE = 2
+DEFAULT_LEFT_CAN_PORT = station.CAN_PORTS["left_arm"]
+DEFAULT_RIGHT_CAN_PORT = station.CAN_PORTS["right_arm"]
+# Robodojo has X5 2023 arms only (SDK type 0). Type 2 (X5 2025) loads the wrong URDF
+# and gripper range, so the adapter refuses anything else.
+DEFAULT_ARX_X5_TYPE = station.ARM_TYPE
 DEFAULT_ARM_TYPE = DEFAULT_ARX_X5_TYPE
+SUPPORTED_ARX_X5_TYPES: tuple[int, ...] = (station.ARM_TYPE,)
 
-# The normalized EVA/R5 convention is 0.0 = closed and 1.0 = open. Keep the
-# physical ARX X5 endpoints explicit because its SDK position increases toward closed.
-ARX_X5_2023_GRIPPER_OPEN_POS = 0.0
-ARX_X5_2023_GRIPPER_CLOSE_POS = 5.0
-ARX_X5_2025_GRIPPER_OPEN_POS = -3.4
-ARX_X5_2025_GRIPPER_CLOSE_POS = 0.1
-DEFAULT_GRIPPER_OPEN_POS = ARX_X5_2025_GRIPPER_OPEN_POS
-DEFAULT_GRIPPER_CLOSE_POS = ARX_X5_2025_GRIPPER_CLOSE_POS
+# The normalized EVA convention is 0.0 = closed and 1.0 = open. On the Robodojo X5
+# 2023 grippers the SDK position grows toward open (0 closed .. 5 max); 4.0 is the
+# "open" value physrsi_real validated on these arms.
+ARX_X5_2023_GRIPPER_OPEN_POS = station.GRIPPER_OPEN_POS
+ARX_X5_2023_GRIPPER_CLOSE_POS = station.GRIPPER_CLOSE_POS
+DEFAULT_GRIPPER_OPEN_POS = ARX_X5_2023_GRIPPER_OPEN_POS
+DEFAULT_GRIPPER_CLOSE_POS = ARX_X5_2023_GRIPPER_CLOSE_POS
 ARX_X5_GRIPPER_COMMAND_DELTA = 0.02
 ARX_X5_RETRY_INTERVAL_SEC = 5.0
-ARX_X5_HOME_DURATION_S = 5.0
-# Match the console HOME to the SDK documented horizontal, folded joint zero.
-ARX_X5_INITIAL_ARM_QPOS = np.asarray((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), dtype=np.float64)
+# Robodojo software zero per arm (J1 = +/-90 deg); see station.HOME_Q_DEG.
+ARX_X5_HOME_QPOS: dict[str, np.ndarray] = {
+    group_name: station.home_qpos(group_name) for group_name in GROUP_NAMES
+}
+ARX_X5_HOME_TOLERANCE_RAD = float(np.deg2rad(station.HOME_TOLERANCE_DEG))
+# First position command after connecting re-issues the live joints. Never duration=0.
+ARX_X5_HOLD_DURATION_S = 1.0
 ARX_X5_SAFETY_WARNING_INTERVAL_SEC = 2.0
 
 # ARX X5 SDK-V2 physical limits, converted from the documented degree ranges.
@@ -71,16 +79,19 @@ class ArxX5ArmConfig(Protocol):
 
 def initial_qpos(
     initial_gripper_scalar: float | None = None,
-    arm_qpos: np.ndarray | None = None,
+    arm_qpos: dict[str, np.ndarray] | None = None,
 ) -> np.ndarray:
-    arm_target = (
-        ARX_X5_INITIAL_ARM_QPOS if arm_qpos is None else np.asarray(arm_qpos, dtype=np.float64)
-    )
-    if arm_target.shape != (ARM_DOF,) or not np.all(np.isfinite(arm_target)):
-        raise ValueError(f"Expected finite ARX X5 arm qpos shaped ({ARM_DOF},), got {arm_target}")
+    """14D cache seed: per-arm six joints (default: Robodojo HOME) plus gripper scalars."""
+    targets = ARX_X5_HOME_QPOS if arm_qpos is None else arm_qpos
     qpos = np.zeros(TOTAL_DOF, dtype=np.float32)
-    qpos[:ARM_DOF] = arm_target.astype(np.float32)
-    qpos[GROUP_DOF : GROUP_DOF + ARM_DOF] = arm_target.astype(np.float32)
+    for index, group_name in enumerate(GROUP_NAMES):
+        arm_target = np.asarray(targets[group_name], dtype=np.float64)
+        if arm_target.shape != (ARM_DOF,) or not np.all(np.isfinite(arm_target)):
+            raise ValueError(
+                f"Expected finite ARX X5 arm qpos shaped ({ARM_DOF},), got {arm_target}"
+            )
+        offset = index * GROUP_DOF
+        qpos[offset : offset + ARM_DOF] = arm_target.astype(np.float32)
     if initial_gripper_scalar is not None:
         qpos[GRIPPER_INDEX::GROUP_DOF] = float(np.clip(initial_gripper_scalar, 0.0, 1.0))
     return qpos
@@ -166,12 +177,13 @@ class ArxX5DualArm:
         if configured_type is None:
             configured_type = getattr(config, "arx_x5_type", DEFAULT_ARX_X5_TYPE)
         self._arx_x5_type = int(configured_type)
-        if self._arx_x5_type == 2:
-            default_open_pos = ARX_X5_2025_GRIPPER_OPEN_POS
-            default_close_pos = ARX_X5_2025_GRIPPER_CLOSE_POS
-        else:
-            default_open_pos = ARX_X5_2023_GRIPPER_OPEN_POS
-            default_close_pos = ARX_X5_2023_GRIPPER_CLOSE_POS
+        if self._arx_x5_type not in SUPPORTED_ARX_X5_TYPES:
+            raise ValueError(
+                f"Robodojo has ARX X5 2023 arms (SDK type {station.ARM_TYPE}); "
+                f"refusing type {self._arx_x5_type}"
+            )
+        default_open_pos = ARX_X5_2023_GRIPPER_OPEN_POS
+        default_close_pos = ARX_X5_2023_GRIPPER_CLOSE_POS
         configured_open_pos = getattr(config, "gripper_open_pos", None)
         configured_close_pos = getattr(config, "gripper_close_pos", None)
         self._gripper_open_pos = float(
@@ -187,16 +199,23 @@ class ArxX5DualArm:
             if initial_gripper_scalar is None
             else float(np.clip(initial_gripper_scalar, 0.0, 1.0))
         )
-        self._start_at_zero = bool(getattr(config, "start_at_zero", False))
-        self._startup_arm_qpos = np.zeros(ARM_DOF, dtype=np.float64)
-        if not self._start_at_zero:
-            self._startup_arm_qpos[:] = ARX_X5_INITIAL_ARM_QPOS
-        self._qpos = initial_qpos(self._initial_gripper_scalar, self._startup_arm_qpos)
+        if bool(getattr(config, "start_at_zero", False)):
+            raise ValueError(
+                "start_at_zero is disabled on Robodojo: all-zero joints swing J1 about 90 deg "
+                "and point the arms at each other"
+            )
+        self._qpos = initial_qpos(self._initial_gripper_scalar)
         self._disabled_groups = set(getattr(config, "disabled_groups", ()))
         if self._disabled_groups:
             logger.info("Disabled ARX X5 arms: %s", sorted(self._disabled_groups))
 
-    def _connect(self, group_name: str) -> Any | None:
+    def _connect(self, group_name: str, *, hold: bool = True) -> Any | None:
+        """Connect one arm (SDK enables it in PROTECT/damping mode).
+
+        ``hold`` re-issues the live joints so later commands run in position control
+        without a jump. ``verify_home`` connects with ``hold=False`` and holds only
+        after both arms are confirmed at HOME.
+        """
         if group_name in self._disabled_groups:
             return None
         if group_name in self._arms:
@@ -224,11 +243,8 @@ class ArxX5DualArm:
             return None
 
         try:
-            positions = np.asarray(arm.get_joint_positions(), dtype=np.float64)
-            if positions.shape[0] >= ARM_DOF:
-                # The SDK starts in home mode. Re-issue the current arm joints so
-                # subsequent commands enter position control without a jump.
-                arm.set_joint_positions(positions[:ARM_DOF].tolist(), duration=0.0)
+            if hold:
+                self._hold_live_joints(arm)
             if self._initial_gripper_scalar is not None:
                 gripper_pos = self._scalar_to_gripper_pos(self._initial_gripper_scalar)
                 arm.set_gripper_pos(gripper_pos)
@@ -341,16 +357,35 @@ class ArxX5DualArm:
             "right_arm": qpos[GROUP_DOF:TOTAL_DOF].copy(),
         }
 
-    def slow_home(self, should_stop: Any | None = None) -> bool:
-        """Send a synchronized home trajectory through the SDK-V2 interpolator."""
-        starts: dict[str, np.ndarray] = {}
+    def _hold_live_joints(self, arm: Any) -> np.ndarray:
+        """Re-issue the live joints (position hold) with a non-zero interpolation time."""
+        positions = np.asarray(arm.get_joint_positions(), dtype=np.float64)[:ARM_DOF]
+        if positions.shape != (ARM_DOF,) or not np.all(np.isfinite(positions)):
+            raise RuntimeError(f"Invalid live ARX X5 qpos: {positions}")
+        if not arm.set_joint_positions(positions.tolist(), duration=ARX_X5_HOLD_DURATION_S):
+            raise RuntimeError("official SDK rejected the position-hold command")
+        return positions
+
+    def verify_home(self, should_stop: Any | None = None) -> bool:
+        """Startup gate: both enabled arms must already rest at the Robodojo HOME.
+
+        Replaces upstream ``slow_home`` (a fixed 5 s SDK move to all-zero joints, which
+        here would swing J1 about 90 deg). This never moves the arms toward a target:
+        it connects (SDK PROTECT/damping), checks health and the live joints against
+        ``ARX_X5_HOME_QPOS`` within ``ARX_X5_HOME_TOLERANCE_RAD``, and only then
+        re-issues the live joints as a position hold. Any failure raises before a hold
+        is sent; the caller closes the arms (they stay in damping, as after connect).
+        """
         arms: dict[str, Any] = {}
+        problems: list[str] = []
         for group_name in GROUP_NAMES:
             if group_name in self._disabled_groups:
                 continue
-            arm = self._connect(group_name)
+            if should_stop is not None and should_stop():
+                return False
+            arm = self._connect(group_name, hold=False)
             if arm is None:
-                raise RuntimeError(f"Cannot home offline ARX X5 arm: {group_name}")
+                raise RuntimeError(f"Cannot start with offline ARX X5 arm: {group_name}")
             fault = getattr(arm, "fault", None)
             offline_joints = tuple(getattr(arm, "offline_joints", ()))
             if fault is not None or offline_joints:
@@ -360,37 +395,39 @@ class ArxX5DualArm:
                 if fault is not None:
                     details.append(f"fault={fault}")
                 raise RuntimeError(
-                    f"Refusing to home unhealthy ARX X5 arm {group_name}: {', '.join(details)}"
+                    f"Refusing to start unhealthy ARX X5 arm {group_name}: {', '.join(details)}"
                 )
             positions = np.asarray(arm.get_joint_positions(), dtype=np.float64)[:ARM_DOF]
             if positions.shape != (ARM_DOF,) or not np.all(np.isfinite(positions)):
                 raise RuntimeError(f"Invalid live ARX X5 qpos for {group_name}: {positions}")
-            starts[group_name] = positions
+            error = positions - ARX_X5_HOME_QPOS[group_name]
+            worst = int(np.argmax(np.abs(error)))
+            logger.info(
+                "%s live joints (deg) %s; max HOME error %.2f deg at J%d",
+                group_name,
+                np.round(np.rad2deg(positions), 1).tolist(),
+                float(np.rad2deg(abs(error[worst]))),
+                worst + 1,
+            )
+            if abs(error[worst]) > ARX_X5_HOME_TOLERANCE_RAD:
+                problems.append(
+                    f"{group_name} J{worst + 1} is {np.rad2deg(error[worst]):+.1f} deg from HOME "
+                    f"(live {np.round(np.rad2deg(positions), 1).tolist()}, "
+                    f"HOME {list(station.HOME_Q_DEG[group_name])})"
+                )
             arms[group_name] = arm
+        if problems:
+            raise RuntimeError(
+                "Refusing to take control: arms must rest at the Robodojo HOME within "
+                f"{station.HOME_TOLERANCE_DEG:.0f} deg. " + "; ".join(problems)
+            )
 
-        duration_s = ARX_X5_HOME_DURATION_S
-        target_name = "zero" if self._start_at_zero else "home"
-        logger.info(
-            "Official ARX X5 %s trajectory starting: duration=%.2f s",
-            target_name,
-            duration_s,
-        )
-
-        for arm in arms.values():
-            arm.set_joint_positions(self._startup_arm_qpos.tolist(), duration=duration_s)
-
-        deadline = time.monotonic() + duration_s
-        while time.monotonic() < deadline:
-            if should_stop is not None and should_stop():
-                logger.info("Official ARX X5 %s trajectory interrupted", target_name)
-                return False
-            time.sleep(max(0.0, min(0.02, deadline - time.monotonic())))
-
-        with self._lock:
-            for group_name in starts:
-                offset = self._offset(group_name)
-                self._qpos[offset : offset + ARM_DOF] = self._startup_arm_qpos
-        logger.info("Official ARX X5 %s trajectory complete", target_name)
+        for group_name, arm in arms.items():
+            positions = self._hold_live_joints(arm)
+            offset = self._offset(group_name)
+            with self._lock:
+                self._qpos[offset : offset + ARM_DOF] = positions.astype(np.float32)
+        logger.info("ARX X5 arms verified at HOME and holding position: %s", sorted(arms))
         return True
 
     def apply_action(self, wire_action: WireAction) -> None:
@@ -488,27 +525,10 @@ class ArxX5DualArm:
         return True
 
     def go_home(self) -> dict[str, bool]:
-        """Send each connected ARX X5 arm back to its SDK home pose."""
-        results: dict[str, bool] = {}
-        for group_name in GROUP_NAMES:
-            if group_name in self._disabled_groups:
-                continue
-            arm = self._connect(group_name)
-            if arm is None:
-                results[group_name] = False
-                continue
-            try:
-                arm.set_joint_positions(ARX_X5_INITIAL_ARM_QPOS.tolist(), duration=2.0)
-            except Exception as exc:
-                self._mark_offline(group_name, exc)
-                results[group_name] = False
-                continue
-            offset = self._offset(group_name)
-            with self._lock:
-                self._qpos[offset : offset + ARM_DOF] = ARX_X5_INITIAL_ARM_QPOS
-            results[group_name] = True
-            logger.info("Sent %s to ARX X5 home pose", group_name)
-        return results
+        """Disabled: the upstream 2 s adapter move is far above the 0.15 rad/s HOME limit."""
+        raise RuntimeError(
+            "Adapter go_home is disabled on Robodojo; use EVA RESET/HOME (bounded 0.15 rad/s)"
+        )
 
     def hardware_status(self) -> dict[str, str]:
         now = time.monotonic()
@@ -586,11 +606,11 @@ __all__ = [
     "TOTAL_DOF",
     "ARX_X5_2023_GRIPPER_CLOSE_POS",
     "ARX_X5_2023_GRIPPER_OPEN_POS",
-    "ARX_X5_2025_GRIPPER_CLOSE_POS",
-    "ARX_X5_2025_GRIPPER_OPEN_POS",
     "ARX_X5_ARM_JOINT_LIMITS",
-    "ARX_X5_HOME_DURATION_S",
-    "ARX_X5_INITIAL_ARM_QPOS",
+    "ARX_X5_HOLD_DURATION_S",
+    "ARX_X5_HOME_QPOS",
+    "ARX_X5_HOME_TOLERANCE_RAD",
+    "SUPPORTED_ARX_X5_TYPES",
     "ArxX5ArmConfig",
     "ArxX5DualArm",
     "clip_group_action",

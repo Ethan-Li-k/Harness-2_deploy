@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Start the PICO teleop software services on 127.0.0.1 (Ubuntu 20.04 rewrite of r4
+# start_fake_stack.sh: no tmux; each service runs in its own session via setsid, with a
+# pid file in robodojo/run/ and an appended log in robodojo/logs/).
+#
+#   bash robodojo/start_stack.sh fake   Fake X5 node + WebXR node + EVA (fake_x5_vr.py)
+#   bash robodojo/start_stack.sh real   WebXR node + EVA (x5_vr.py) for a hardware node that a
+#                                       person already started with robodojo/run_hardware.sh
+#
+# This script never starts the hardware node, never loads the ARX SDK, never touches CAN.
+set -euo pipefail
+MODE="${1:-fake}"
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/env.sh"
+cd "$ARX_REPO_DIR"
+umask 077
+mkdir -p "$ROBODOJO_RUN_DIR" "$ROBODOJO_LOG_DIR"
+
+listening() { [[ -n "$(ss -H -ltn "sport = :$1")" ]]; }
+
+case "$MODE" in
+  fake)
+    SERVICES=(fake webxr eva)
+    CONFIG="$ROBODOJO_DIR/configs/fake_x5_vr.py"
+    FREE_PORTS=(5555 5556 8765 8766 43876 8080)
+    ;;
+  real)
+    SERVICES=(webxr eva)
+    CONFIG="$ROBODOJO_DIR/configs/x5_vr.py"
+    FREE_PORTS=(8765 8766 43876 8080)
+    for port in 5555 5556; do
+      listening "$port" || { echo "No hardware node on port $port: a person starts bash robodojo/run_hardware.sh first." >&2; exit 1; }
+    done
+    if [[ -f "$ROBODOJO_RUN_DIR/fake.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/fake.pid")" 2>/dev/null; then
+      echo "Fake node is running; stop it first: bash robodojo/stop_stack.sh" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Usage: $0 fake|real" >&2
+    exit 2
+    ;;
+esac
+
+[[ -x "$EVA_ENV_PREFIX/bin/eva" ]] || { echo "EVA env missing: bash robodojo/setup_env.sh" >&2; exit 1; }
+for name in fake webxr eva; do
+  pidf="$ROBODOJO_RUN_DIR/$name.pid"
+  if [[ -f "$pidf" ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then
+    echo "$name already running (pid $(cat "$pidf")); run robodojo/stop_stack.sh first." >&2
+    exit 1
+  fi
+done
+for port in "${FREE_PORTS[@]}"; do
+  if listening "$port"; then
+    echo "Port $port is occupied; nothing started. Check: ss -ltnp 'sport = :$port'" >&2
+    exit 1
+  fi
+done
+
+# Fresh WebXR token per start; read by connect_pico.sh. Mode 600 via umask.
+python -c 'import secrets; print(secrets.token_urlsafe(24))' >"$ROBODOJO_RUN_DIR/vr_token"
+echo "$MODE" >"$ROBODOJO_RUN_DIR/mode"
+
+start_service() {  # name command...
+  local name="$1"
+  shift
+  local log="$ROBODOJO_LOG_DIR/$name.log"
+  printf '\n===== %s start %s (%s)\n' "$name" "$(date '+%F %T')" "$MODE" >>"$log"
+  setsid "$@" >>"$log" 2>&1 </dev/null &
+  echo "$!" >"$ROBODOJO_RUN_DIR/$name.pid"
+}
+
+if [[ "$MODE" == fake ]]; then
+  start_service fake bash examples/hardware/arx_x5/run_fake.sh
+fi
+start_service webxr python examples/input_sources/vr_webxr/node.py \
+  --host 127.0.0.1 --port 43876 \
+  --endpoint tcp://127.0.0.1:8765 --ack-endpoint tcp://127.0.0.1:8766 \
+  --token "$(cat "$ROBODOJO_RUN_DIR/vr_token")"
+start_service eva eva --config "$CONFIG"
+
+# Wait for the user-facing ports (EVA imports JAX, so allow a while).
+deadline=$((SECONDS + ${START_TIMEOUT_S:-120}))
+for port in 43876 8080; do
+  until listening "$port"; do
+    for name in "${SERVICES[@]}"; do
+      if ! kill -0 "$(cat "$ROBODOJO_RUN_DIR/$name.pid")" 2>/dev/null; then
+        echo "$name exited during startup; see $ROBODOJO_LOG_DIR/$name.log" >&2
+        bash "$ROBODOJO_DIR/stop_stack.sh" >/dev/null 2>&1 || true
+        exit 1
+      fi
+    done
+    if (( SECONDS >= deadline )); then
+      echo "Timed out waiting for port $port; services left running, see $ROBODOJO_LOG_DIR/" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+done
+printf 'Stack started (%s). EVA: http://127.0.0.1:8080/  Logs: %s\n' "$MODE" "$ROBODOJO_LOG_DIR"
+[[ "$MODE" == fake ]] && echo "Fake mode: no real hardware is used."
+exit 0

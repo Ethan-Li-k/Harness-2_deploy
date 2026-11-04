@@ -18,7 +18,7 @@ def test_arx_x5_uses_ac_one_arm_visuals_without_whole_robot_mesh():
     parts = robot.vis_config.parts
 
     assert [part.name for part in parts] == ["left_arm", "right_arm"]
-    assert [part.base_position for part in parts] == [(-0.25, 0.0, 0.0), (0.25, 0.0, 0.0)]
+    assert [part.base_position for part in parts] == [(-0.3, 0.0, 0.0), (0.3, 0.0, 0.0)]
     assert parts[0].urdf_path == parts[1].urdf_path
 
     root = ET.parse(parts[0].urdf_path).getroot()
