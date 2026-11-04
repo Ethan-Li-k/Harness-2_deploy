@@ -34,6 +34,8 @@ collection = dict(
             # The IK keeps joint limits as a soft constraint: at HOME (J2/J3 on their 0
             # lower limit) it overshoots by ~1e-4 rad, and the strict command check used
             # to drop every such tick. Project overshoot up to 0.02 rad back instead.
+            # More (e.g. J5 past +-90 deg when the wrist is over-rotated) holds that arm
+            # only, and the next tick re-anchors it at its measured pose.
             ik_limit_tolerance_rad=0.02,
             # CLAUDE.md: commands keep >= 5 deg from the joint limits (except toward
             # HOME itself, whose J2/J3 rest within 1 deg of 0).
@@ -44,6 +46,13 @@ collection = dict(
             # Leaving the box stops the target on its face (reject froze teleop until
             # the hand retraced the whole excess).
             workspace_mode="clamp",
+            # Each grip engagement (and each re-anchor after an unreachable target)
+            # starts at the measured pose. A command may leave link6 up to
+            # max_position_error_m (0.03) outside the box and the real arm trails its
+            # command by a few mm, so an anchor may start 0.05 m out; the target then
+            # starts on the nearest box point. Farther out (e.g. after a policy moved the
+            # arm) the engagement is refused: RESET to HOME first.
+            workspace_anchor_tolerance_m=0.05,
             arms=dict(
                 left_arm=dict(
                     base_from_xr_rotation=[

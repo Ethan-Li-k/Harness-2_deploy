@@ -20,6 +20,10 @@ class TeleopContext:
     measured_qpos: np.ndarray
     measured_eef: np.ndarray
     now: float
+    # One flag per arm: the application held that arm last tick because its target
+    # was out of reach. A client re-anchors such an arm at its measured pose so the
+    # unreachable excess is dropped and reversing the input moves the arm at once.
+    rebase_arms: tuple[bool, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)

@@ -125,7 +125,15 @@ class EefLowPassFilter:
 
 
 class ArmRetargeter:
-    """Accumulate grip-gated absolute XR motion into an EEF target."""
+    """Turn grip-gated XR controller motion into an EEF target.
+
+    Every grip engagement anchors at the arm's measured pose: the target starts where
+    the arm is, then follows the controller's motion since the engagement (relative,
+    scaled, rotated into the arm base). Releasing the grip holds the last target. A
+    ``rebase`` re-anchors an engaged arm the same way; the application asks for it
+    when the target went out of reach, so the excess is dropped instead of having to
+    be retraced by the hand.
+    """
 
     def __init__(
         self,
@@ -135,6 +143,7 @@ class ArmRetargeter:
         gripper: GripperMapping,
         workspace: WorkspaceBounds | None = None,
         workspace_mode: str = "reject",
+        anchor_tolerance_m: float = 0.0,
         eef_filter_alpha: float = 1.0,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
@@ -153,8 +162,11 @@ class ArmRetargeter:
         self._gripper = gripper
         if workspace_mode not in WORKSPACE_MODES:
             raise ValueError(f"workspace_mode must be one of {WORKSPACE_MODES}, got {workspace_mode!r}")
+        if not np.isfinite(anchor_tolerance_m) or anchor_tolerance_m < 0.0:
+            raise ValueError("anchor_tolerance_m must be finite and non-negative")
         self._workspace = workspace
         self._workspace_mode = workspace_mode
+        self._anchor_tolerance_m = float(anchor_tolerance_m)
         self._eef_filter = EefLowPassFilter(eef_filter_alpha)
         self._home_eef: np.ndarray | None = None
         self._last_target: np.ndarray | None = None
@@ -212,7 +224,14 @@ class ArmRetargeter:
             )
         return self._gripper_target
 
-    def update(self, controller: VrControllerState, measured_eef: np.ndarray) -> ArmRetargetStatus:
+    def update(
+        self,
+        controller: VrControllerState,
+        measured_eef: np.ndarray,
+        *,
+        rebase: bool = False,
+    ) -> ArmRetargetStatus:
+        """Advance one tick; ``rebase`` re-anchors an engaged arm at ``measured_eef``."""
         measured = self._measured(measured_eef)
         gripper = self._gripper_command(controller, float(measured[7]))
         if not controller.grip_engaged:
@@ -226,22 +245,46 @@ class ArmRetargeter:
             return ArmRetargetStatus(filtered, latched=False, active=False)
         if not controller.valid or controller.pose is None:
             raise ValueError(f"VR {controller.hand} controller is not tracked")
-        return self._retarget(controller, measured, gripper)
+        return self._retarget(controller, measured, gripper, rebase=rebase)
+
+    def _anchor(self, measured: np.ndarray) -> np.ndarray:
+        """Return the anchor pose for a new engagement at ``measured``."""
+        anchor = measured.copy()
+        if self._workspace is None or self._workspace.contains(anchor[:3]):
+            return anchor
+        inside = self._workspace.clip(anchor[:3])
+        distance = float(np.linalg.norm(anchor[:3] - inside))
+        if self._workspace_mode != "clamp" or distance > self._anchor_tolerance_m:
+            raise ValueError(
+                f"VR anchor outside workspace by {distance:.3f} m: {anchor[:3].tolist()}"
+            )
+        # The arm may sit just outside the box (IK pose error is allowed up to the
+        # safety limit): start the target on the nearest box point instead.
+        anchor[:3] = inside
+        return anchor
 
     def _retarget(
-        self, controller: VrControllerState, measured: np.ndarray, gripper: float
+        self,
+        controller: VrControllerState,
+        measured: np.ndarray,
+        gripper: float,
+        *,
+        rebase: bool,
     ) -> ArmRetargetStatus:
         assert controller.pose is not None
         position_xr = np.asarray(controller.pose.position, dtype=np.float64)
         rotation_xr = Rotation.from_quat(controller.pose.orientation_xyzw).as_matrix()
-        latched = self._home_eef is None
+        latched = not self._grip_engaged or rebase or self._home_eef is None
         if latched:
-            self._home_eef = measured.copy()
-        assert self._home_eef is not None
-        if self._reference_position is None or self._reference_rotation is None:
+            # A failed anchor raises before any state changes: the next tick retries.
+            self._home_eef = self._anchor(measured)
             self._reference_position = position_xr.copy()
             self._reference_rotation = rotation_xr.copy()
+            self._accumulated_position = np.zeros(3, dtype=np.float64)
+            self._accumulated_rotation = np.eye(3, dtype=np.float64)
+            self._eef_filter.reset()
         else:
+            assert self._reference_position is not None and self._reference_rotation is not None
             incremental_position = position_xr - self._reference_position
             incremental_rotation = rotation_xr @ self._reference_rotation.T
             self._accumulated_position += incremental_position
@@ -255,8 +298,6 @@ class ArmRetargeter:
         if self._workspace is not None and not self._workspace.contains(target_position):
             if self._workspace_mode != "clamp":
                 raise ValueError(f"VR target outside workspace: {target_position.tolist()}")
-            if not self._workspace.contains(self._home_eef[:3]):
-                raise ValueError(f"VR anchor outside workspace: {self._home_eef[:3].tolist()}")
             # Stop on the box face and drop the hand motion beyond it, so reversing
             # moves the arm back at once instead of first retracing the excess.
             target_position = self._workspace.clip(target_position)

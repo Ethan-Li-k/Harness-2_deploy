@@ -285,6 +285,7 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
             eef_filter_alpha=float(cast(float, value.get("eef_filter_alpha", 1.0))),
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
+            anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),
             gripper=GripperMapping(
                 mode=str(gripper_raw.get("mode", "binary")),
                 threshold=float(cast(float, gripper_raw.get("threshold", 0.5))),
@@ -658,6 +659,11 @@ class VrTeleopClient:
             raise TeleopClientError(
                 f"VR measured EEF must be finite shape ({expected},), got {measured.shape}"
             )
+        rebase = tuple(bool(flag) for flag in context.rebase_arms)
+        if rebase and len(rebase) != len(self._bindings):
+            raise TeleopClientError(
+                f"VR rebase mask needs {len(self._bindings)} arms, got {len(rebase)}"
+            )
         targets: list[np.ndarray] = []
         active_arms: list[bool] = []
         with self._lock:
@@ -674,7 +680,9 @@ class VrTeleopClient:
                 arm_measured = measured[index * 8 : (index + 1) * 8]
                 try:
                     result = binding.retargeter.update(
-                        frame.controllers[binding.hand], arm_measured
+                        frame.controllers[binding.hand],
+                        arm_measured,
+                        rebase=bool(rebase and rebase[index]),
                     )
                 except ValueError as error:
                     self._rejection_reason = str(error)

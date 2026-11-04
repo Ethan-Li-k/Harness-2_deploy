@@ -28,6 +28,9 @@ from teleop_client.base import (
 
 logger = logging.getLogger(__name__)
 
+# Teleop faults can repeat at the control rate; log at most one per interval.
+_FAULT_LOG_INTERVAL_S = 1.0
+
 TELEOP_CONTROL_SOURCE_TRANSPORT = "transport"
 TELEOP_CONTROL_SOURCE_CLIENT = "client"
 
@@ -64,6 +67,10 @@ class TeleopExecutionState:
     max_orientation_error_rad: float = 0.35
     gripper_min: float = 0.0
     gripper_max: float = 1.0
+    # Arms held last tick because their target was out of reach; the next poll asks
+    # the client to re-anchor them (TeleopContext.rebase_arms).
+    rebase_arms: tuple[bool, ...] = ()
+    fault_logged_at: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -117,8 +124,8 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
             raise ValueError(f"teleop safety {name} must be finite and positive")
     if not np.isfinite(state.feedback_tolerance_rad) or not 0 <= state.feedback_tolerance_rad <= 0.02:
         raise ValueError("feedback_tolerance_rad must be within [0, 0.02]")
-    if not np.isfinite(state.ik_limit_tolerance_rad) or not 0 <= state.ik_limit_tolerance_rad <= 0.02:
-        raise ValueError("ik_limit_tolerance_rad must be within [0, 0.02]")
+    if not np.isfinite(state.ik_limit_tolerance_rad) or not 0 <= state.ik_limit_tolerance_rad <= np.pi:
+        raise ValueError("ik_limit_tolerance_rad must be within [0, pi]")
     if not np.isfinite(state.command_limit_margin_rad) or not 0 <= state.command_limit_margin_rad <= 0.5:
         raise ValueError("command_limit_margin_rad must be within [0, 0.5]")
     runtime.teleop_execution = state
@@ -308,6 +315,7 @@ def activate_teleop(config: ConfigDict, runtime: RuntimeState, session: SessionS
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.rebase_arms = ()
     state.last_fault = ""
     runtime.collection_teleop_active = True
     runtime.last_collection_timestamp = None
@@ -325,6 +333,7 @@ def reset_teleop(runtime: RuntimeState, *, require_neutral: bool = False) -> Non
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.rebase_arms = ()
     state.last_fault = ""
     client = getattr(runtime, "teleop_client", None)
     if client is not None:
@@ -346,6 +355,7 @@ def _cleanup_teleop(
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.rebase_arms = ()
     client = getattr(runtime, "teleop_client", None)
     errors: list[Exception] = []
 
@@ -519,61 +529,103 @@ def _freeze_inactive_arm_joints(
     return result
 
 
+def _arm_names(runtime: RuntimeState) -> tuple[str, ...]:
+    return tuple(group.name for group in runtime.robot.arm_groups)
+
+
+def _report_fault(state: TeleopExecutionState, message: str, now: float) -> None:
+    """Record a teleop fault for the status API and log it, rate-limited."""
+    state.last_fault = message
+    if not message:
+        return
+    if state.fault_logged_at is None or now - state.fault_logged_at >= _FAULT_LOG_INTERVAL_S:
+        logger.warning("Teleop: %s", message)
+        state.fault_logged_at = now
+
+
 def _solve_eef_command(
     config: ConfigDict,
     runtime: RuntimeState,
     state: TeleopExecutionState,
     command: CanonicalEefCommand,
     current_qpos: np.ndarray,
-) -> np.ndarray | None:
+) -> tuple[np.ndarray | None, str]:
+    """Return (qpos to publish or None, why some active arm is held).
+
+    Each arm is checked on its own: an arm whose IK solution is out of reach (joint
+    overshoot past the tolerance, or a projected pose too far from the target) keeps
+    its last command while the other arm still moves. Held arms are flagged in
+    ``state.rebase_arms`` so the client re-anchors them on the next tick.
+    """
     target = np.asarray(command.value, dtype=np.float32).reshape(-1)
-    expected = 8 * len(runtime.robot.arm_groups)
+    names = _arm_names(runtime)
+    expected = 8 * len(names)
     if target.shape != (expected,) or not np.all(np.isfinite(target)):
         raise TeleopExecutionError(
             f"teleop EEF command must be finite shape ({expected},), got {target.shape}"
         )
-    if command.active_arms and len(command.active_arms) != len(runtime.robot.arm_groups):
+    if command.active_arms and len(command.active_arms) != len(names):
         raise TeleopExecutionError("teleop active-arm mask has invalid length")
-    active = command.active_arms or tuple(True for _ in runtime.robot.arm_groups)
+    active = command.active_arms or tuple(True for _ in names)
     previous = current_qpos if state.last_safe_qpos is None else state.last_safe_qpos
     if not any(active):
-        return _apply_grippers(runtime, state, previous, target)
+        return _apply_grippers(runtime, state, previous, target), ""
     try:
         solved = solve_canonical_eef(config, runtime, target, seed_qpos=current_qpos)
-        # Held arms keep their last command, so their IK roundoff can never veto the
-        # moving arm; then clip into the command range (soft-limit overshoot, margin).
-        solved = _freeze_inactive_arm_joints(runtime, solved, previous, active)
-        solved = project_teleop_command(
-            runtime.robot,
-            solved,
-            solver_tolerance=state.ik_limit_tolerance_rad,
-            margin=state.command_limit_margin_rad,
-        ).astype(np.float32)
-        tracked = forward_canonical_eef(config, runtime, solved).reshape(-1)[:expected]
     except Exception as error:
         raise TeleopExecutionError(f"teleop IK failed: {error}") from error
-    if tracked.shape != target.shape or not np.all(np.isfinite(tracked)):
-        raise TeleopExecutionError("teleop FK validation returned invalid EEF")
-    for arm_index, arm_active in enumerate(active):
-        if not arm_active:
+    # Arms not engaged keep their last command, so their IK roundoff can never veto
+    # the moving arm. Each moving arm is then clipped into its command range
+    # (soft-limit overshoot, 5 deg margin) or held if it overshoots past tolerance.
+    solved = _freeze_inactive_arm_joints(runtime, solved, previous, active)
+    moving = list(active)
+    holds: list[str] = []
+    for arm_index, name in enumerate(names):
+        if not moving[arm_index]:
             continue
-        offset = arm_index * 8
-        position_error = float(
-            np.linalg.norm(target[offset : offset + 3] - tracked[offset : offset + 3])
-        )
-        orientation_error = _quaternion_error(
-            target[offset + 3 : offset + 7], tracked[offset + 3 : offset + 7]
-        )
-        if position_error > state.max_position_error_m:
-            state.condition = TeleopExecutionCondition.REJECTED
-            state.last_fault = f"arm {arm_index} IK position error {position_error:.4f} m"
-            return None
-        if orientation_error > state.max_orientation_error_rad:
-            state.condition = TeleopExecutionCondition.REJECTED
-            state.last_fault = f"arm {arm_index} IK orientation error {orientation_error:.4f} rad"
-            return None
+        try:
+            solved = project_teleop_command(
+                runtime.robot,
+                solved,
+                solver_tolerance=state.ik_limit_tolerance_rad,
+                margin=state.command_limit_margin_rad,
+                groups=(name,),
+            ).astype(np.float32)
+        except ValueError as error:
+            moving[arm_index] = False
+            holds.append(f"{name} held: {error}")
+    solved = _freeze_inactive_arm_joints(runtime, solved, previous, tuple(moving))
+    if any(moving):
+        try:
+            tracked = forward_canonical_eef(config, runtime, solved).reshape(-1)[:expected]
+        except Exception as error:
+            raise TeleopExecutionError(f"teleop FK validation failed: {error}") from error
+        if tracked.shape != target.shape or not np.all(np.isfinite(tracked)):
+            raise TeleopExecutionError("teleop FK validation returned invalid EEF")
+        for arm_index, name in enumerate(names):
+            if not moving[arm_index]:
+                continue
+            offset = arm_index * 8
+            position_error = float(
+                np.linalg.norm(target[offset : offset + 3] - tracked[offset : offset + 3])
+            )
+            orientation_error = _quaternion_error(
+                target[offset + 3 : offset + 7], tracked[offset + 3 : offset + 7]
+            )
+            if position_error > state.max_position_error_m:
+                moving[arm_index] = False
+                holds.append(f"{name} held: IK position error {position_error:.4f} m")
+            elif orientation_error > state.max_orientation_error_rad:
+                moving[arm_index] = False
+                holds.append(f"{name} held: IK orientation error {orientation_error:.4f} rad")
+    held = tuple(bool(a) and not m for a, m in zip(active, moving, strict=True))
+    state.rebase_arms = held if any(held) else ()
+    note = "; ".join(holds)
+    if not any(moving):
+        return None, note
+    solved = _freeze_inactive_arm_joints(runtime, solved, previous, tuple(moving))
     limited = _limit_qpos(runtime, state, solved, previous)
-    return _freeze_inactive_arm_joints(runtime, limited, previous, active)
+    return _freeze_inactive_arm_joints(runtime, limited, previous, tuple(moving)), note
 
 
 def _step_active_teleop(
@@ -597,11 +649,14 @@ def _step_active_teleop(
     except Exception as error:
         raise TeleopExecutionError(f"teleop FK failed: {error}") from error
     try:
+        rebase_arms = state.rebase_arms
+        state.rebase_arms = ()
         result = client.poll(
             TeleopContext(
                 measured_qpos=raw_qpos.copy(),
                 measured_eef=measured_eef,
                 now=current_time,
+                rebase_arms=rebase_arms,
             )
         )
     except TeleopClientError as error:
@@ -612,7 +667,7 @@ def _step_active_teleop(
         raise TeleopExecutionError(f"teleop client failed: {error}") from error
     if result.kind is TeleopResultKind.REJECTED:
         state.condition = TeleopExecutionCondition.REJECTED
-        state.last_fault = result.message
+        _report_fault(state, result.message, current_time)
         return None
     if result.kind is TeleopResultKind.IDLE:
         state.condition = TeleopExecutionCondition.IDLE
@@ -621,9 +676,12 @@ def _step_active_teleop(
     if result.kind is not TeleopResultKind.COMMAND or result.command is None:
         raise TeleopExecutionError(f"unsupported teleop result kind: {result.kind!r}")
     command = result.command
+    hold_note = ""
     if isinstance(command, CanonicalEefCommand):
-        action = _solve_eef_command(config, runtime, state, command, current_qpos)
+        action, hold_note = _solve_eef_command(config, runtime, state, command, current_qpos)
         if action is None:
+            state.condition = TeleopExecutionCondition.REJECTED
+            _report_fault(state, hold_note, current_time)
             return None
     elif isinstance(command, QposCommand):
         previous = current_qpos if state.last_safe_qpos is None else state.last_safe_qpos
@@ -649,7 +707,7 @@ def _step_active_teleop(
     state.condition = TeleopExecutionCondition.COMMANDING
     state.motion_started = True
     state.published_actions += 1
-    state.last_fault = ""
+    _report_fault(state, hold_note, current_time)
     return PublishedTeleopAction(qpos=action)
 
 
@@ -707,6 +765,7 @@ def activate_rollout_teleop(
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.rebase_arms = ()
     state.last_fault = ""
     session.last_error = ""
     return True
@@ -722,6 +781,7 @@ def deactivate_rollout_teleop(runtime: RuntimeState) -> None:
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.rebase_arms = ()
     state.last_fault = ""
 
 

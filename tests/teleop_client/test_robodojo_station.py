@@ -140,11 +140,25 @@ def test_workspaces_keep_fingertips_apart_and_above_the_table():
     assert gap_y - 2 * station.TIP_OFFSET_M >= 0.10  # physrsi_real min_arm_distance_m
 
 
+# Simulation only (user, 2026-11-04): the fake stack may relax how fast teleop moves and
+# how loosely it accepts IK; HOME reset, feedback tolerance and the joint margin stay real.
+SIM_RELAXED = {"max_qpos_step", "max_position_error_m", "max_orientation_error_rad",
+               "ik_limit_tolerance_rad"}
+
+
 def test_commissioning_step_limits():
     safety = load_config(REAL_CFG).collection.teleop.safety
     assert safety.max_qpos_step <= 0.01 + 1e-12
     assert safety.reset_max_velocity_rad_s <= 0.15 + 1e-12
-    assert load_config(FAKE_CFG).collection.teleop.safety == safety
+    assert safety.max_position_error_m <= 0.03 + 1e-12
+    assert safety.max_orientation_error_rad <= 0.20 + 1e-12
+    assert safety.ik_limit_tolerance_rad <= 0.02 + 1e-12
+    fake = load_config(FAKE_CFG).collection.teleop.safety
+    assert set(fake) == set(safety)
+    assert {k: v for k, v in fake.items() if k not in SIM_RELAXED} == {
+        k: v for k, v in safety.items() if k not in SIM_RELAXED
+    }
+    assert safety.command_limit_margin_rad == pytest.approx(5 * np.pi / 180, abs=1e-6)
 
 
 def test_reset_from_a_teleop_pose_to_home_is_bounded_and_holds_grippers():
@@ -224,3 +238,13 @@ def test_station_cameras_orbbec_high_and_d405_wrists():
 @pytest.mark.parametrize("cfg_path", [REAL_CFG, FAKE_CFG])
 def test_console_binds_loopback_only(cfg_path):
     assert load_config(cfg_path).console.host == "127.0.0.1"
+
+
+@pytest.mark.parametrize("path", [REAL_CFG, FAKE_CFG], ids=["real", "sim"])
+def test_an_arm_held_at_the_ik_error_limit_can_still_reanchor(path):
+    """A re-anchor at the measured pose must not be refused for an arm teleop left
+    within max_position_error_m (+ tracking lag) of the box; it would block both arms."""
+    teleop_cfg = load_config(path).collection.teleop
+    assert teleop_cfg.client.workspace_mode == "clamp"
+    slack = teleop_cfg.client.workspace_anchor_tolerance_m - teleop_cfg.safety.max_position_error_m
+    assert 0.01 <= slack <= 0.03

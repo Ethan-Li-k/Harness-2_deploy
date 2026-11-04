@@ -103,6 +103,13 @@ def _workspace(value: object, field: str) -> dict[str, object] | None:
     return {"min": minimum, "max": maximum}
 
 
+def _non_negative(value: object, field: str) -> float:
+    parsed = _finite(value, field)
+    if parsed < 0.0:
+        raise ValueError(f"{field} must be non-negative")
+    return parsed
+
+
 def _workspace_mode(value: object, field: str) -> str:
     mode = str(value)
     if mode not in WORKSPACE_MODES:
@@ -139,6 +146,8 @@ def _parse_client_config(
         "collection.teleop.client.gripper",
     )
     shared_workspace_mode = config.get("workspace_mode", "reject")
+    # clamp mode: how far outside the box an engagement may anchor (then starts on it).
+    shared_anchor_tolerance = config.get("workspace_anchor_tolerance_m", 0.0)
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -172,6 +181,10 @@ def _parse_client_config(
                 "workspace": _workspace(raw.get("workspace"), f"{field}.workspace"),
                 "workspace_mode": _workspace_mode(
                     raw.get("workspace_mode", shared_workspace_mode), f"{field}.workspace_mode"
+                ),
+                "workspace_anchor_tolerance_m": _non_negative(
+                    raw.get("workspace_anchor_tolerance_m", shared_anchor_tolerance),
+                    f"{field}.workspace_anchor_tolerance_m",
                 ),
                 "base_from_xr_rotation": _rotation(
                     raw.get("base_from_xr_rotation", shared_rotation),

@@ -998,3 +998,111 @@ def test_handler_held_arm_ik_roundoff_does_not_veto_the_moving_arm(monkeypatch) 
 
     assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
     np.testing.assert_allclose(runtime.transport.published[0][1], [0.05, 0.8, 0.0, 0.2])
+
+
+class _RecordingClient(_Client):
+    def __init__(self, results) -> None:
+        super().__init__(results)
+        self.contexts = []
+
+    def poll(self, context):
+        self.contexts.append(context)
+        return super().poll(context)
+
+
+def test_handler_holds_only_the_unreachable_arm_and_asks_the_client_to_rebase_it(
+    monkeypatch,
+) -> None:
+    """Real Robodojo failure: one arm's IK error dropped both arms' ticks until reset."""
+    target = np.asarray(
+        [0.4, 0.1, 0.3, 1, 0, 0, 0, 0.8, 0.5, -0.1, 0.2, 1, 0, 0, 0, 0.2],
+        dtype=np.float32,
+    )
+    unreachable = target.copy()
+    unreachable[8] += 0.1  # right arm 10 cm off (limit 5 cm)
+    command = TeleopResult.from_command(CanonicalEefCommand(target, (True, True)))
+    client = _RecordingClient([command, command])
+    runtime = _runtime(client)
+    runtime.transport.qpos = np.asarray([0.01, 0.3, -0.04, 0.7], dtype=np.float32)
+    forward_values = iter((target, unreachable, target, target))
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: next(forward_values))
+    monkeypatch.setattr(
+        teleop,
+        "solve_canonical_eef",
+        lambda *_args, **_kwargs: np.asarray([0.05, 0.8, 0.05, 0.2], dtype=np.float32),
+    )
+
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    # Left moves; right keeps its joint but its gripper still follows the trigger.
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.05, 0.8, -0.04, 0.2])
+    state = runtime.teleop_execution
+    assert state.condition is teleop.TeleopExecutionCondition.COMMANDING
+    assert "right_arm held: IK position error 0.1000 m" in state.last_fault
+    assert state.rebase_arms == (False, True)
+
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.1)
+    assert client.contexts[0].rebase_arms == ()
+    assert client.contexts[1].rebase_arms == (False, True)
+    np.testing.assert_allclose(runtime.transport.published[1][1], [0.05, 0.8, 0.05, 0.2])
+    assert state.rebase_arms == ()
+    assert state.last_fault == ""
+
+
+def test_handler_holds_an_arm_whose_ik_overshoots_past_the_tolerance(monkeypatch) -> None:
+    target = np.asarray(
+        [0.4, 0.1, 0.3, 1, 0, 0, 0, 0.8, 0.5, -0.1, 0.2, 1, 0, 0, 0, 0.2],
+        dtype=np.float32,
+    )
+    client = _Client([TeleopResult.from_command(CanonicalEefCommand(target, (True, True)))])
+    runtime = _runtime(client)
+    runtime.robot.joint_position_limits = {
+        group.name: {name: (0.0, 1.0) for name in group.joint_names}
+        for group in runtime.robot.actuator_groups
+    }
+    runtime.teleop_execution.ik_limit_tolerance_rad = 0.02
+    runtime.transport.qpos = np.asarray([0.01, 0.3, 0.95, 0.7], dtype=np.float32)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: target.copy())
+    monkeypatch.setattr(
+        teleop,
+        "solve_canonical_eef",
+        lambda *_args, **_kwargs: np.asarray([0.05, 0.8, 1.2, 0.2], dtype=np.float32),
+    )
+
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.05, 0.8, 0.95, 0.2])
+    assert "right_arm held: IK limit: right_arm.r0=1.20000" in runtime.teleop_execution.last_fault
+    assert runtime.teleop_execution.rebase_arms == (False, True)
+
+
+def test_handler_publishes_nothing_when_every_active_arm_is_held(monkeypatch) -> None:
+    target = np.asarray(
+        [0.4, 0.1, 0.3, 1, 0, 0, 0, 0.8, 0.5, -0.1, 0.2, 1, 0, 0, 0, 0.2],
+        dtype=np.float32,
+    )
+    tracked = target.copy()
+    tracked[0] += 0.1
+    tracked[8] += 0.1
+    client = _Client([TeleopResult.from_command(CanonicalEefCommand(target, (True, True)))])
+    runtime = _runtime(client)
+    forward_values = iter((target, tracked))
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: next(forward_values))
+    monkeypatch.setattr(teleop, "solve_canonical_eef", lambda *_args, **_kwargs: np.zeros(4))
+
+    assert not teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert runtime.transport.published == []
+    state = runtime.teleop_execution
+    assert state.condition is teleop.TeleopExecutionCondition.REJECTED
+    assert "left_arm held" in state.last_fault and "right_arm held" in state.last_fault
+    assert state.rebase_arms == (True, True)
+
+
+def test_teleop_faults_are_logged_at_most_once_per_second(monkeypatch, caplog) -> None:
+    client = _Client([TeleopResult.rejected("VR anchor outside workspace")] * 3)
+    runtime = _runtime(client)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        for now in (1.0, 1.5, 2.1):
+            assert not teleop.step_teleop(_config(), runtime, _session(), now=now)
+    messages = [r.getMessage() for r in caplog.records if "anchor outside" in r.getMessage()]
+    assert messages == ["Teleop: VR anchor outside workspace"] * 2

@@ -154,7 +154,8 @@ def test_tracking_loss_drops_one_tick_without_reanchoring() -> None:
     np.testing.assert_allclose(recovered.target_eef[:3], [0.5, 0.1, 0.3], atol=1e-6)
 
 
-def test_grip_off_freezes_accumulated_delta_and_reengagement_continues() -> None:
+def test_grip_off_holds_target_and_reengagement_anchors_at_measured_pose() -> None:
+    """A new long press starts from where the arm is, not from a stale target."""
     retarget = _retarget()
     retarget.update(_controller((0.0, 0.0, 0.0)), _measured())
     moved = retarget.update(_controller((0.2, 0.0, 0.0)), _measured())
@@ -167,16 +168,50 @@ def test_grip_off_freezes_accumulated_delta_and_reengagement_continues() -> None
     assert not disengaged.active
     np.testing.assert_allclose(disengaged.target_eef[:3], [0.5, 0.1, 0.3])
 
-    reengaged = retarget.update(
-        _controller((1.0, 0.0, 0.0)),
-        _measured(),
-    )
+    lagging = _measured()
+    lagging[0] = 0.47  # the arm stopped short of the old target
+    reengaged = retarget.update(_controller((1.0, 0.0, 0.0)), lagging)
     assert reengaged.active
-    assert not reengaged.latched
-    np.testing.assert_allclose(reengaged.target_eef[:3], [0.5, 0.1, 0.3])
+    assert reengaged.latched
+    np.testing.assert_allclose(reengaged.target_eef[:3], [0.47, 0.1, 0.3], atol=1e-6)
 
-    continued = retarget.update(_controller((1.2, 0.0, 0.0)), _measured())
-    np.testing.assert_allclose(continued.target_eef[:3], [0.6, 0.1, 0.3])
+    continued = retarget.update(_controller((1.2, 0.0, 0.0)), lagging)
+    np.testing.assert_allclose(continued.target_eef[:3], [0.57, 0.1, 0.3], atol=1e-6)
+
+
+def test_rebase_drops_the_unreachable_excess_and_reverses_at_once() -> None:
+    retarget = _retarget()
+    retarget.update(_controller((0.0, 0.0, 0.0)), _measured())
+    retarget.update(_controller((0.6, 0.0, 0.0)), _measured())  # target x 0.7, out of reach
+    reached = _measured()
+    reached[0] = 0.45
+    rebased = retarget.update(_controller((0.6, 0.0, 0.0)), reached, rebase=True)
+    assert rebased.latched and rebased.active
+    np.testing.assert_allclose(rebased.target_eef[:3], [0.45, 0.1, 0.3], atol=1e-6)
+    back = retarget.update(_controller((0.4, 0.0, 0.0)), reached)
+    np.testing.assert_allclose(back.target_eef[:3], [0.35, 0.1, 0.3], atol=1e-6)
+
+
+def test_rebase_is_ignored_while_the_grip_is_released() -> None:
+    retarget = _retarget()
+    retarget.update(_controller((0.0, 0.0, 0.0)), _measured())
+    retarget.update(_controller((0.2, 0.0, 0.0)), _measured())
+    released = retarget.update(
+        _controller((0.2, 0.0, 0.0), grip_engaged=False), _measured(), rebase=True
+    )
+    assert not released.active and not released.latched
+    np.testing.assert_allclose(released.target_eef[:3], [0.5, 0.1, 0.3], atol=1e-6)
+
+
+def test_reengagement_starts_exactly_at_the_measured_pose_despite_the_filter() -> None:
+    retarget = _retarget(eef_filter_alpha=0.5)
+    retarget.update(_controller(), _measured())
+    retarget.update(_controller((0.4, 0.0, 0.0)), _measured())
+    retarget.update(_controller(grip_engaged=False), _measured())
+    elsewhere = _measured()
+    elsewhere[:3] = [0.3, 0.2, 0.25]
+    reengaged = retarget.update(_controller((0.9, 0.0, 0.0)), elsewhere)
+    np.testing.assert_allclose(reengaged.target_eef, elsewhere, atol=1e-6)
 
 
 def test_reset_clears_accumulated_delta_and_home() -> None:
@@ -198,48 +233,30 @@ def test_arm_retargeter_filters_incremental_target() -> None:
     np.testing.assert_allclose(moved.target_eef[:3], [0.45, 0.1, 0.3])
 
 
-def test_grip_reengagement_accumulates_orientation_delta() -> None:
+def _turned(degrees):
+    return VrControllerState(
+        hand="left",
+        valid=True,
+        grip_engaged=True,
+        pose=VrPose(
+            np.zeros(3, dtype=np.float32),
+            Rotation.from_euler("z", degrees, degrees=True).as_quat().astype(np.float32),
+        ),
+    )
+
+
+def test_grip_reengagement_ratchets_orientation_from_the_measured_pose() -> None:
     retarget = _retarget()
     retarget.update(_controller(), _measured())
-    quarter_turn = Rotation.from_euler("z", 90, degrees=True).as_quat()
-    first_turn = retarget.update(
-        VrControllerState(
-            hand="left",
-            valid=True,
-            grip_engaged=True,
-            pose=VrPose(
-                np.zeros(3, dtype=np.float32),
-                quarter_turn.astype(np.float32),
-            ),
-        ),
-        _measured(),
-    )
+    first_turn = retarget.update(_turned(90), _measured())
     assert first_turn.target_eef[3] == pytest.approx(0.7071068, abs=1e-5)
 
-    retarget.update(_controller(grip_engaged=False), _measured())
-    half_turn = Rotation.from_euler("z", 180, degrees=True).as_quat()
-    retarget.update(
-        VrControllerState(
-            hand="left",
-            valid=True,
-            grip_engaged=True,
-            pose=VrPose(np.zeros(3, dtype=np.float32), half_turn.astype(np.float32)),
-        ),
-        _measured(),
-    )
-    three_quarter_turn = Rotation.from_euler("z", 270, degrees=True).as_quat()
-    continued = retarget.update(
-        VrControllerState(
-            hand="left",
-            valid=True,
-            grip_engaged=True,
-            pose=VrPose(
-                np.zeros(3, dtype=np.float32),
-                three_quarter_turn.astype(np.float32),
-            ),
-        ),
-        _measured(),
-    )
+    # The arm followed: its measured orientation is now the 90 deg target.
+    followed = _measured()
+    followed[3:7] = first_turn.target_eef[3:7]
+    retarget.update(_controller(grip_engaged=False), followed)
+    retarget.update(_turned(180), followed)  # re-engage with the hand turned further
+    continued = retarget.update(_turned(270), followed)
     assert abs(float(continued.target_eef[3])) == pytest.approx(0.0, abs=1e-5)
     assert abs(float(continued.target_eef[6])) == pytest.approx(1.0, abs=1e-5)
 
@@ -274,6 +291,46 @@ def test_clamp_mode_still_rejects_an_anchor_outside_the_box() -> None:
     outside[0] = 0.6
     with pytest.raises(ValueError, match="anchor outside workspace"):
         retarget.update(_controller(), outside)
+
+
+def test_clamp_mode_anchors_on_the_box_within_tolerance_and_retries_after_refusal() -> None:
+    retarget = ArmRetargeter(
+        base_from_xr_rotation=np.eye(3),
+        position_scale=0.5,
+        gripper=GripperMapping(mode="binary", threshold=0.5),
+        workspace=WorkspaceBounds(
+            minimum=np.asarray([0.0, 0.0, 0.0]), maximum=np.asarray([0.45, 1.0, 1.0])
+        ),
+        workspace_mode="clamp",
+        anchor_tolerance_m=0.03,
+    )
+    far = _measured()
+    far[0] = 0.5  # 5 cm outside: refused, nothing latched
+    with pytest.raises(ValueError, match="anchor outside workspace by 0.050 m"):
+        retarget.update(_controller(), far)
+    near = _measured()
+    near[0] = 0.47  # 2 cm outside: starts on the face
+    anchored = retarget.update(_controller(), near)
+    assert anchored.latched
+    np.testing.assert_allclose(anchored.target_eef[:3], [0.45, 0.1, 0.3], atol=1e-6)
+    inward = retarget.update(_controller((-0.1, 0.0, 0.0)), near)
+    np.testing.assert_allclose(inward.target_eef[:3], [0.40, 0.1, 0.3], atol=1e-6)
+
+
+def test_reject_mode_ignores_the_anchor_tolerance() -> None:
+    retarget = ArmRetargeter(
+        base_from_xr_rotation=np.eye(3),
+        position_scale=0.5,
+        gripper=GripperMapping(mode="binary", threshold=0.5),
+        workspace=WorkspaceBounds(
+            minimum=np.asarray([0.0, 0.0, 0.0]), maximum=np.asarray([0.45, 1.0, 1.0])
+        ),
+        anchor_tolerance_m=0.03,
+    )
+    near = _measured()
+    near[0] = 0.46
+    with pytest.raises(ValueError, match="anchor outside workspace"):
+        retarget.update(_controller(), near)
 
 
 def test_unknown_workspace_mode_is_refused() -> None:

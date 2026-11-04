@@ -177,6 +177,39 @@ def test_client_produces_canonical_eef_without_robot_dependencies() -> None:
     np.testing.assert_allclose(moved.command.value[:3], [0.45, 0.1, 0.3], atol=1e-6)
 
 
+def _measured_context(x: float, *, rebase: tuple[bool, ...] = ()) -> TeleopContext:
+    return TeleopContext(
+        measured_qpos=np.zeros(7, dtype=np.float32),
+        measured_eef=np.asarray([x, 0.1, 0.3, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        now=time.monotonic(),
+        rebase_arms=rebase,
+    )
+
+
+def test_client_rebase_flag_reanchors_the_arm_at_its_measured_pose() -> None:
+    client = _client()
+    client._ingest(json.dumps(_frame(0, squeeze=0.0)).encode())
+    client.poll(_measured_context(0.4))
+    client._ingest(json.dumps(_frame(2, squeeze=0.0)).encode())
+    ahead = client.poll(_measured_context(0.4))
+    np.testing.assert_allclose(ahead.command.value[:3], [0.5, 0.1, 0.3], atol=1e-6)
+
+    # The application held the arm at x=0.42 (target out of reach): start over there.
+    client._ingest(json.dumps(_frame(3, squeeze=0.0)).encode())
+    rebased = client.poll(_measured_context(0.42, rebase=(True,)))
+    np.testing.assert_allclose(rebased.command.value[:3], [0.42, 0.1, 0.3], atol=1e-6)
+    client._ingest(json.dumps(_frame(4, squeeze=0.0)).encode())
+    moved = client.poll(_measured_context(0.42))
+    np.testing.assert_allclose(moved.command.value[:3], [0.47, 0.1, 0.3], atol=1e-6)
+
+
+def test_client_rejects_a_rebase_mask_for_the_wrong_arm_count() -> None:
+    client = _client()
+    client._ingest(json.dumps(_frame(0, squeeze=0.0)).encode())
+    with pytest.raises(TeleopClientError, match="rebase mask"):
+        client.poll(_measured_context(0.4, rebase=(True, False)))
+
+
 def test_client_result_token_survives_fresh_frame_in_same_health_session() -> None:
     client = _client()
     client._ingest(json.dumps(_frame(squeeze=0.0)).encode())
@@ -244,6 +277,7 @@ def test_generic_factory_applies_validated_per_arm_override() -> None:
         ("base_from_xr_rotation", np.zeros((3, 3)), "base_from_xr_rotation"),
         ("workspace", {"min": [0, 0, 0], "max": [0, 1, 1]}, "workspace"),
         ("gripper", {"threshold": 1.5}, "gripper.threshold"),
+        ("workspace_anchor_tolerance_m", -0.01, "workspace_anchor_tolerance_m"),
     ],
 )
 def test_vr_validator_rejects_invalid_per_arm_override(field, value, match) -> None:
