@@ -12,6 +12,7 @@ import pytest
 from yourdfpy import URDF
 
 from core.app.handlers import teleop
+from examples.hardware.arx_x5.robot import ARX_X5_STALL_HOLD_LEAD_RAD, ARX_X5_STALL_WINDOW_S
 from core.config import load_config
 from robots.safety import smooth_reset_trajectory, validate_joint_positions
 from robots.zoo.arx_x5 import ArxX5, station
@@ -191,16 +192,23 @@ def test_real_teleop_limits():
     }
     # The lead bounds how hard a blocked joint pushes: 2026-11-05 the right J1 reached its
     # 27 Nm limit at 0.22 rad (~123 Nm/rad) and the SDK's stall protection locked the arm.
-    assert safety.max_command_lead_rad == pytest.approx(0.12)
-    assert fast.max_command_lead_rad == pytest.approx(0.16)
+    assert list(safety.max_command_lead_rad) == pytest.approx([0.12] * 3 + [0.24] * 3)
+    assert list(fast.max_command_lead_rad) == pytest.approx([0.16] * 3 + [0.30] * 3)
     for limits in (safety, fast):
-        # J1 push of a kept target (lead + hold slack) at least 15% under its limit.
-        held = limits.max_command_lead_rad + teleop._HOLD_LEAD_SLACK_RAD
+        leads = np.asarray(limits.max_command_lead_rad, dtype=np.float64)
+        assert leads.shape == (6,)
+        # J1 push of a kept target (lead + hold slack) at least 15% under its limit; J2/J3
+        # (the other big motors) are kept at the J1 value.
+        held = leads[0] + teleop._HOLD_LEAD_SLACK_RAD
         assert held * 123.0 <= 0.85 * 27.0
-        assert limits.max_command_lead_rad >= limits.max_qpos_step  # one full step allowed
+        assert np.all(leads[:3] == leads[0])
+        # The node yields any blocked joint to this lead before the SDK stall lock.
+        assert ARX_X5_STALL_HOLD_LEAD_RAD <= leads.min()
+        assert ARX_X5_STALL_WINDOW_S < 0.5
+        assert np.all(leads >= limits.max_qpos_step)  # one full step allowed
         # Codex round 12: a lead below the margin can leave limit_toward_measured with an
         # empty range for a joint that sagged out of reach of its last command.
-        assert limits.max_command_lead_rad >= limits.command_limit_margin_rad
+        assert np.all(leads >= limits.command_limit_margin_rad)
     fake = load_config(FAKE_CFG).collection.teleop.safety
     assert set(fake) == set(safety)
     assert {k: v for k, v in fake.items() if k not in SIM_RELAXED} == {

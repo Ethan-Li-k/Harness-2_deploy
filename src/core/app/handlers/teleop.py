@@ -84,8 +84,9 @@ class TeleopExecutionState:
     # Independent of the client: table height and arm-to-arm distance of every command.
     clearance: StationClearance | None = None
     # How far a joint command may run ahead of the measured joint (0 = unbounded): an
-    # arm that trails (or is blocked) does not build up a growing command error.
-    max_command_lead_rad: float = 0.0
+    # arm that trails (or is blocked) does not build up a growing command error. One
+    # value for every arm joint, or one per joint of an arm (J1..Jn, same for each arm).
+    max_command_lead_rad: float | tuple[float, ...] = 0.0
     # Once-per-second follow summary in the log: is the arm limited by the step cap,
     # the lead cap, or its own lag? (See _note_follow.)
     follow_window_start: float = float("-inf")
@@ -100,6 +101,14 @@ class TeleopExecutionState:
     # Per arm: stopped at its measured pose; takes no new command until the operator
     # engages it again. Set only once the stop is published (``_publish_action``).
     halted: list[bool] = dataclasses.field(default_factory=list)
+    # When each stop was first seen published; a stopped arm that has come to rest on
+    # its stop resumes by itself after _HALT_RESUME_S (see _resume_settled_arms).
+    halted_at: list[float | None] = dataclasses.field(default_factory=list)
+    # Per arm: the last gate held its new command on the station clearance. Such an arm
+    # is re-anchored at its kept command, not at its measured pose (2026-11-06: an arm
+    # resting a few mm deeper in the band than its command was re-anchored there every
+    # tick, so every new target started deeper than the command and was refused, 74 s).
+    gate_clearance_held: list[bool] = dataclasses.field(default_factory=list)
     arm_engaged: list[bool] = dataclasses.field(default_factory=list)
     # Why every arm was stopped: nothing is published until ARM goes off and on.
     halted_all: str = ""
@@ -172,10 +181,8 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
         clearance=StationClearance.from_config(
             safety.get("clearance"), tuple(group.name for group in runtime.robot.arm_groups)
         ),
-        max_command_lead_rad=float(safety.get("max_command_lead_rad", 0.0)),
+        max_command_lead_rad=_lead_setting(safety.get("max_command_lead_rad", 0.0)),
     )
-    if not np.isfinite(state.max_command_lead_rad) or state.max_command_lead_rad < 0:
-        raise ValueError("max_command_lead_rad must be finite and non-negative")
     for name in ("max_qpos_step", "max_position_error_m", "max_orientation_error_rad"):
         value = getattr(state, name)
         if not np.isfinite(value) or value <= 0:
@@ -581,11 +588,50 @@ def _apply_grippers(
 
 
 _FOLLOW_CAPPED_RAD = 1e-4
+# A stopped arm resumes by itself once it has rested this long within _HALT_SETTLE_RAD
+# of its stop command (2026-11-06: an arm stopped near the other arm stayed stopped for
+# 87 s because the operator did not do the two 1 s grip long-presses).
+_HALT_RESUME_S = 0.5
+_HALT_SETTLE_RAD = 0.02
 _FOLLOW_LOG_INTERVAL_S = 1.0
 # Encoder noise: a re-checked hold moving a target by less than this is not published.
 _HOLD_DEADBAND_RAD = 0.005
 # An arm decelerating at the lead may read a little past it without being blocked.
 _HOLD_LEAD_SLACK_RAD = 0.02
+
+
+def _lead_setting(value: object) -> float | tuple[float, ...]:
+    """``max_command_lead_rad``: a number, or one number per arm joint."""
+    if isinstance(value, (list, tuple)):
+        leads = tuple(float(item) for item in value)
+        if not leads:
+            raise ValueError("max_command_lead_rad list must not be empty")
+    else:
+        leads = (float(value),)  # type: ignore[arg-type]
+    if not all(np.isfinite(item) and item >= 0 for item in leads):
+        raise ValueError("max_command_lead_rad must be finite and non-negative")
+    if len(set(leads)) > 1 and 0.0 in leads:
+        raise ValueError("max_command_lead_rad cannot leave single joints unbounded")
+    return leads[0] if len(leads) == 1 else leads
+
+
+def _lead_vector(runtime: RuntimeState, state: TeleopExecutionState) -> np.ndarray:
+    """Per qpos entry: the command lead of that joint (grippers 0, never limited)."""
+    size = sum(int(group.dof) for group in runtime.robot.actuator_groups)
+    arms = _arm_joint_indices(runtime)
+    lead = np.zeros(size, dtype=np.float64)
+    setting = state.max_command_lead_rad
+    for joints in arms:
+        joints = np.asarray(joints, dtype=np.int64)
+        if isinstance(setting, tuple):
+            if len(setting) != len(joints):
+                raise TeleopExecutionError(
+                    f"max_command_lead_rad has {len(setting)} values for {len(joints)} arm joints"
+                )
+            lead[joints] = setting
+        else:
+            lead[joints] = float(setting)
+    return lead
 
 
 def _freeze_inactive_arm_joints(
@@ -723,6 +769,7 @@ def _solve_eef_command(
     command: CanonicalEefCommand,
     current_qpos: np.ndarray,
     raw_qpos: np.ndarray | None = None,
+    now: float | None = None,
 ) -> tuple[np.ndarray | None, str]:
     """Return (qpos to publish or None, why some active arm is held).
 
@@ -747,7 +794,11 @@ def _solve_eef_command(
     for index, on in enumerate(engaged):
         if on and not state.arm_engaged[index]:
             state.halted[index] = False  # the operator engaged it again
+            state.halted_at[index] = None
     state.arm_engaged = list(engaged)
+    resumed = _resume_settled_arms(
+        runtime, state, raw_qpos, time.monotonic() if now is None else float(now)
+    )
     # Held arms get re-anchored, so a stopped arm does not jump when it resumes.
     active = tuple(on and not state.halted[i] for i, on in enumerate(engaged))
     previous = current_qpos if state.last_safe_qpos is None else state.last_safe_qpos
@@ -757,7 +808,7 @@ def _solve_eef_command(
             config, runtime, state, idle, previous, raw_qpos, current_qpos, [False] * len(names)
         )
         state.rebase_arms = engaged if any(engaged) else ()
-        return action, "; ".join(notes)
+        return action, "; ".join([*resumed, *notes])
     try:
         solved = solve_canonical_eef(config, runtime, target, seed_qpos=current_qpos)
     except Exception as error:
@@ -818,6 +869,7 @@ def _solve_eef_command(
         config, runtime, state, candidate, previous, raw_qpos, current_qpos, moving
     )
     holds.extend(notes)
+    holds[:0] = resumed
     held = tuple(on and not m for on, m in zip(engaged, moving, strict=True))
     state.rebase_arms = held if any(held) else ()
     note = "; ".join(holds)
@@ -964,14 +1016,74 @@ def _reports_arm(fault: str, name: str) -> bool:
     return any(entry.strip().startswith(f"{name}=") for entry in fault.split("; "))
 
 
+def _clearance_anchor_eef(
+    config: ConfigDict, runtime: RuntimeState, state: TeleopExecutionState, measured_eef: np.ndarray
+) -> np.ndarray:
+    """The EEF a client re-anchors at: measured, except the pose (not the gripper) of an
+    arm held on the clearance, which is anchored at its kept command. From there the hand
+    pulling back is judged against the command, so it passes at once; pushing on stays held.
+    """
+    walled = state.gate_clearance_held
+    rebase = state.rebase_arms
+    if state.last_safe_qpos is None or not any(
+        w and r for w, r in zip(walled, rebase, strict=False)
+    ):
+        return measured_eef
+    commanded = np.asarray(
+        forward_canonical_eef(config, runtime, np.asarray(state.last_safe_qpos)), dtype=np.float32
+    ).reshape(-1)
+    anchor = measured_eef.copy()
+    for index, (w, r) in enumerate(zip(walled, rebase, strict=False)):
+        if w and r:
+            anchor[index * 8 : index * 8 + 7] = commanded[index * 8 : index * 8 + 7]
+    return anchor
+
+
+def _resume_settled_arms(
+    runtime: RuntimeState, state: TeleopExecutionState, raw_qpos: np.ndarray, now: float
+) -> list[str]:
+    """Clear the stop of every engaged arm that has rested on it for _HALT_RESUME_S.
+
+    The stop command is where the arm was measured, so "rested" means every joint read
+    within _HALT_SETTLE_RAD of it: the stop is done and the arm is not being pushed. The
+    client re-anchors a stopped arm every tick (``rebase_arms``), so it resumes from where
+    it is, with the hand's motion from then on, as after a new grip engagement. An arm
+    that does not come to rest (blocked, sagging) stays stopped until the grip long-press.
+    An all-arm stop (``halted_all``) or a hardware fault still needs ARM off and on.
+    """
+    if state.last_safe_qpos is None or state.halted_all or state.fault_latched:
+        return []
+    names = _arm_names(runtime)
+    measured = np.asarray(raw_qpos, dtype=np.float64)
+    last = np.asarray(state.last_safe_qpos, dtype=np.float64)
+    notes = []
+    for index, joints in enumerate(_arm_joint_indices(runtime)):
+        if not (state.halted[index] and state.arm_engaged[index]):
+            continue
+        if float(np.max(np.abs(measured[joints] - last[joints]))) > _HALT_SETTLE_RAD:
+            state.halted_at[index] = None  # still moving (or pushed): start over
+            continue
+        if state.halted_at[index] is None:
+            state.halted_at[index] = now
+            continue
+        if now - float(state.halted_at[index]) >= _HALT_RESUME_S:
+            state.halted[index] = False
+            state.halted_at[index] = None
+            notes.append(f"{names[index]} resumed: it came to rest on its stop")
+    return notes
+
+
 def _sync_stop_state(state: TeleopExecutionState, arm_count: int) -> None:
     """Stops last until the next activation or reset, which clear ``last_safe_qpos``."""
     if state.last_safe_qpos is None or len(state.halted) != arm_count:
         state.halted = [False] * arm_count
+        state.halted_at = [None] * arm_count
         state.arm_engaged = [False] * arm_count
         state.halted_all = ""
         state.gate_halts = [False] * arm_count
         state.gate_halted_all = ""
+    if len(state.halted_at) != len(state.halted):
+        state.halted_at = [None] * len(state.halted)
 
 
 def _publishable(
@@ -1044,11 +1156,11 @@ def _gate_command(
     halted = state.halted
     moving = [bool(is_moving) and not halted[i] for i, is_moving in enumerate(moving)]
     notes = [
-        f"{names[i]} is stopped: long-press its grip off and on to resume"
+        f"{names[i]} is stopped: it resumes once it is still (or long-press its grip off and on)"
         for i in range(len(arms))
         if halted[i]
     ]
-    lead = state.max_command_lead_rad
+    lead = _lead_vector(runtime, state)
     margin = state.command_limit_margin_rad
     raw = np.asarray(raw_qpos, dtype=np.float64)
     last = np.asarray(previous, dtype=np.float32)
@@ -1057,13 +1169,16 @@ def _gate_command(
     ).astype(np.float32)
     in_band = limit_toward_measured(runtime.robot, last, raw, margin=margin).astype(np.float32)
     stopped = np.asarray(bounded_qpos, dtype=np.float32)
-    if lead > 0:
+    if np.any(lead > 0):
         ahead = np.abs(np.asarray(action, dtype=np.float64) - raw)
         ahead[list(runtime.robot.gripper_indices)] = 0.0
-        state.follow_tick_lead_capped = bool(np.any(ahead > lead + _FOLLOW_CAPPED_RAD))
+        state.follow_tick_lead_capped = bool(
+            np.any((lead > 0) & (ahead > lead + _FOLLOW_CAPPED_RAD))
+        )
     fixed: list[int] = []
     holding: list[int] = []
     halts = [False] * len(arms)
+    walled = [False] * len(arms)
     halted_all = ""
 
     def stop(index: int, why: str) -> None:
@@ -1083,9 +1198,10 @@ def _gate_command(
         change = float(np.max(np.abs(in_band[joints] - last[joints])))
         unchanged = halted[index] or change <= _HOLD_DEADBAND_RAD
         command[joints] = last[joints] if unchanged else in_band[joints]
-        gap = float(np.max(np.abs(command[joints].astype(np.float64) - raw[joints])))
-        if lead > 0 and gap > lead + _HOLD_LEAD_SLACK_RAD:
-            stop(index, f"{gap:.3f} rad from its last command")
+        gaps = np.abs(command[joints].astype(np.float64) - raw[joints])
+        over = (lead[joints] > 0) & (gaps > lead[joints] + _HOLD_LEAD_SLACK_RAD)
+        if np.any(over):
+            stop(index, f"{float(np.max(gaps[over])):.3f} rad from its last command")
         elif unchanged:
             holding.append(index)
 
@@ -1108,6 +1224,7 @@ def _gate_command(
                 for index, message in found:
                     if moving[index]:
                         moving[index] = False
+                        walled[index] = True
                         notes.append(f"{names[index]} held: {message}")
                         keep(index)
                     else:
@@ -1127,6 +1244,9 @@ def _gate_command(
         notes = [f"all arms stopped, turn ARM off and on to resume: {halted_all}"]
     state.gate_halts = halts
     state.gate_halted_all = halted_all
+    state.gate_clearance_held = [
+        w and not h and not halted_all for w, h in zip(walled, halts, strict=True)
+    ]
     return command, moving, notes, bool(halted_all) or any(halts)
 
 
@@ -1224,6 +1344,7 @@ def _step_active_teleop(
         measured_eef = np.asarray(
             forward_canonical_eef(config, runtime, raw_qpos), dtype=np.float32
         ).reshape(-1)[: 8 * len(runtime.robot.arm_groups)]
+        anchor_eef = _clearance_anchor_eef(config, runtime, state, measured_eef)
     except Exception as error:
         raise TeleopExecutionError(f"teleop FK failed: {error}") from error
     try:
@@ -1233,7 +1354,7 @@ def _step_active_teleop(
         result = client.poll(
             TeleopContext(
                 measured_qpos=raw_qpos.copy(),
-                measured_eef=measured_eef,
+                measured_eef=anchor_eef,
                 now=current_time,
                 rebase_arms=state.rebase_arms,
             )
@@ -1265,7 +1386,7 @@ def _step_active_teleop(
     hold_note = ""
     if isinstance(command, CanonicalEefCommand):
         action, hold_note = _solve_eef_command(
-            config, runtime, state, command, current_qpos, raw_qpos
+            config, runtime, state, command, current_qpos, raw_qpos, current_time
         )
         if action is None:
             state.condition = TeleopExecutionCondition.REJECTED

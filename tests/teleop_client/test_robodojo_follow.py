@@ -145,6 +145,56 @@ class _TrailingArm:
         self.target = np.asarray(action, dtype=np.float64).copy()
 
 
+class _BiasedArm:
+    """Reaches every command but rests ``bias`` rad off it on J1 (steady-state error)."""
+
+    def __init__(self, robot, bias):
+        self.q = np.asarray(robot.initial_qpos, dtype=np.float64).copy()
+        self.bias = np.zeros_like(self.q)
+        self.bias[[0, 7]] = bias
+
+    def get_latest_qpos(self):
+        return self.q.astype(np.float32)
+
+    def publish_action(self, action, target=None):
+        self.q = np.asarray(action, dtype=np.float64) + self.bias
+
+
+@pytest.mark.parametrize("bias", [(0.01, -0.01), (-0.01, 0.01)], ids=["in", "out"])
+def test_pulling_the_hands_back_frees_arms_held_in_the_arm_distance_band(bias) -> None:
+    """2026-11-06: the arms sat 9.6 cm apart for 74 s, every command refused. A held arm
+    was re-anchored at its measured pose every tick, so with the arm resting a little
+    deeper than its command the hand pulling back never added up to a passing target."""
+    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    runtime.transport = _BiasedArm(runtime.robot, bias)
+    check, solver = _clearance(config, runtime)
+    loop_._restart(runtime, hand, "right")
+    runtime.transport.q = np.asarray(runtime.robot.initial_qpos, dtype=np.float64).copy()
+    hand.engaged = {"left": True, "right": True}
+    gaps = []
+
+    def observe():
+        left, right = check.points(solver, runtime.transport.q)
+        gaps.append(float(np.linalg.norm(left[:, None] - right[None], axis=-1).min()))
+
+    def hands(forward, inward):
+        hand.position["left"] = UPSTREAM_WS_FROM_XR.T @ np.asarray([forward, -inward, 0])
+        hand.position["right"] = UPSTREAM_WS_FROM_XR.T @ np.asarray([forward, inward, 0])
+
+    logging.disable(logging.WARNING)
+    try:
+        _drive(config, runtime, hand, 4.0, lambda f: hands(0.15 * _ease(f * 3), 0.45 * _ease(f * 1.5 - 0.4)), observe)
+        assert gaps[-1] < check.min_arm_distance_m + 0.01  # at the band
+        _drive(config, runtime, hand, 1.0, lambda f: hands(0.15, 0.45), observe)  # hold
+        stuck = gaps[-1]
+        # Pull both hands 15 cm back out, toward their own side.
+        _drive(config, runtime, hand, 3.0, lambda f: hands(0.15, 0.45 - 0.15 * _ease(f * 1.5)), observe)
+    finally:
+        logging.disable(logging.NOTSET)
+    assert not any(runtime.teleop_execution.halted) and not runtime.teleop_execution.halted_all
+    assert gaps[-1] > stuck + 0.05, (stuck, gaps[-1])
+
+
 @pytest.mark.parametrize("dynamics", [(0.35, 0.0), (0.45, 0.45)], ids=["trailing", "overshooting"])
 def test_a_trailing_or_overshooting_arm_still_keeps_the_station_clearance(dynamics) -> None:
     """Codex round 7: the closed-loop tests used arms that reach every command at once."""
@@ -194,7 +244,7 @@ def test_a_lagging_arm_gets_the_step_or_the_lead_over_lag_speed(path, gain) -> N
     full step. Neither cap may throttle the arm below the smaller of the two."""
     config, runtime, hand = loop_._make_loop(path)
     safety = config.collection.teleop.safety
-    step = min(safety.max_qpos_step, gain * safety.max_command_lead_rad)
+    step = min(safety.max_qpos_step, gain * min(safety.max_command_lead_rad))
     runtime.transport = _TrailingArm(runtime.robot, gain, 0.0)
     loop_._restart(runtime, hand, "right")
     joints = []
@@ -401,7 +451,7 @@ def test_a_command_jumps_past_the_step_only_toward_the_measured_arm() -> None:
     measured joint, and within the lead of the measured joint."""
     config, runtime, _hand = loop_._make_loop(FAST_CFG)
     state = runtime.teleop_execution
-    step, lead = state.max_qpos_step, state.max_command_lead_rad
+    step, lead = state.max_qpos_step, teleop._lead_vector(runtime, state)
     assert step <= 0.1
     rng = np.random.default_rng(11)
     arm_joints = teleop._arm_joint_indices(runtime)
@@ -435,7 +485,7 @@ def test_a_command_jumps_past_the_step_only_toward_the_measured_arm() -> None:
         )
         stops += any("stopped where it is" in note for note in notes)
         for i in all_joints:
-            assert abs(action[i] - measured[i]) <= lead + teleop._HOLD_LEAD_SLACK_RAD + 1e-5
+            assert abs(action[i] - measured[i]) <= lead[i] + teleop._HOLD_LEAD_SLACK_RAD + 1e-5
             if abs(action[i] - previous[i]) <= step + 1e-5:
                 continue
             jumps += 1

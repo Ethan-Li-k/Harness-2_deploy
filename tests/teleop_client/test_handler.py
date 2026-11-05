@@ -1736,6 +1736,66 @@ def test_a_stopped_arm_takes_no_command_until_the_operator_engages_it_again(monk
     assert _left_targets(runtime)[-1] == pytest.approx(0.32)
 
 
+def test_an_arm_held_on_the_clearance_is_re_anchored_at_its_command(monkeypatch) -> None:
+    """2026-11-06: both arms sat 9.6 cm apart (inside the 10 cm band) and every command
+    was refused for 74 s. A held arm was re-anchored at its measured pose, which rested a
+    little deeper than its command, so every new target started deeper and was refused.
+    A clearance hold re-anchors the pose at the kept command; the gripper stays measured."""
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.30, 0.2, 0.5, 0.5], measured=[0.33, 0.7, 0.5, 0.5],
+        solved=[0.40, 0.5, 0.5, 0.5],
+    )
+    state.clearance = _StubClearance([0.35, 1.0])
+    teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert "left_arm held: too low" in state.last_fault and not state.halted[0]
+    assert state.rebase_arms == (True, False) and state.gate_clearance_held == [True, False]
+    monkeypatch.setattr(  # FK: x = J1 of each arm, gripper = its gripper entry
+        teleop,
+        "forward_canonical_eef",
+        lambda _c, _r, q: np.r_[q[0], 0, 0, 1, 0, 0, 0, q[1], q[2], 0, 0, 1, 0, 0, 0, q[3]],
+    )
+    measured = np.tile(np.asarray([0.33, 0, 0, 1, 0, 0, 0, 0.7], dtype=np.float32), 2)
+    anchor = teleop._clearance_anchor_eef(_config(), runtime, state, measured)
+    assert anchor[0] == pytest.approx(float(state.last_safe_qpos[0]))  # the kept command
+    assert anchor[7] == pytest.approx(0.7)  # gripper: measured
+    np.testing.assert_array_equal(anchor[8:], measured[8:])  # the other arm: measured
+
+
+def test_a_stopped_arm_resumes_by_itself_once_it_rests_on_its_stop(monkeypatch) -> None:
+    """2026-11-06: a right arm stopped near the left one stayed stopped for 87 s; the
+    operator never did the two 1 s grip long-presses. An engaged arm resting within
+    _HALT_SETTLE_RAD of its stop for _HALT_RESUME_S resumes from where it is."""
+    runtime, state = _stop_case(monkeypatch, [_eef_result((True, False))] * 40, [0.32, 0.5, 0.5, 0.5])
+    teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert state.halted == [True, False]
+    times = [1.0 + i / 30 for i in range(1, 30)]
+    resumed_at = None
+    for now in times:
+        teleop.step_teleop(_config(), runtime, _session(), now=now)
+        if resumed_at is None and not state.halted[0]:
+            resumed_at = now
+    # First still tick seen at 1.033, so it resumes 0.5 s after that, not before.
+    assert resumed_at is not None and 1.0 + 0.5 <= resumed_at <= 1.0 + 0.5 + 2 / 30 + 1e-9
+    assert _left_targets(runtime)[0] == pytest.approx(0.3)
+    assert _left_targets(runtime)[-1] == pytest.approx(0.32)
+
+
+def test_a_stopped_arm_that_is_not_still_stays_stopped(monkeypatch) -> None:
+    """Blocked or sagging (measured away from its stop command): no automatic resume."""
+    runtime, state = _stop_case(monkeypatch, [_eef_result((True, False))] * 40, [0.32, 0.5, 0.5, 0.5])
+    teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert state.halted == [True, False]
+    for i in range(1, 40):
+        q = np.asarray(runtime.transport.qpos, dtype=np.float32).copy()
+        q[0] = 0.33  # 0.03 rad off its stop
+        runtime.transport.qpos = q
+        teleop.step_teleop(_config(), runtime, _session(), now=1.0 + i / 30)
+    assert state.halted[0]
+
+
 def test_a_stopped_arm_refused_again_stops_everything_until_arm_is_cycled(monkeypatch) -> None:
     """Codex round 10: a latched arm kept a refused target, exempt from the check. With
     no other way out left, every arm stops and nothing more is published."""

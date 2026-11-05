@@ -3,7 +3,8 @@
 Same as x5_vr.py except two speed limits:
 - max_qpos_step 0.08 rad/tick (2.4 rad/s at 30 Hz, the upstream EVA real-X5 value;
   x5_vr.py: 0.05). CLAUDE.md caps a joint step at 0.1 rad.
-- max_command_lead_rad 0.16 (x5_vr.py: 0.12). A lagging arm is capped at lead / lag
+- max_command_lead_rad 0.16 on J1-J3, 0.30 on the wrist J4-J6 (x5_vr.py: 0.12 / 0.24).
+  A lagging arm is capped at lead / lag
   (0.16 rad over 100 ms of lag = 1.6 rad/s; 0.12: 1.2 rad/s), and the lead was what
   held the arm back (user, 2026-11-05: "当前速度过慢"). The lead also bounds how hard a
   blocked joint pushes: the 2026-11-05 stall reached the 27 Nm J1 limit at 0.22 rad
@@ -18,5 +19,7 @@ Use it only after the default speed has run cleanly on the real arms.
 _base_ = ["x5_vr.py"]
 
 collection = dict(
-    teleop=dict(safety=dict(max_qpos_step=0.08, max_command_lead_rad=0.16))
+    teleop=dict(
+        safety=dict(max_qpos_step=0.08, max_command_lead_rad=[0.16, 0.16, 0.16, 0.30, 0.30, 0.30])
+    )
 )

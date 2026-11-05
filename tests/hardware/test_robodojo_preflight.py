@@ -798,3 +798,17 @@ def test_the_pico_connected_stage_passes_the_offset_on(monkeypatch, capsys) -> N
     assert preflight.main(["pico-connected"]) == 0
     assert seen == [42, None]
     capsys.readouterr()
+
+
+def test_an_auto_home_in_progress_or_refused_is_named(capsys, tmp_path) -> None:
+    moving = (2, "ARX X5 auto HOME: moving ['right_arm'] to HOME over 9.4 s (largest joint "
+                 "change 30.0 deg); Ctrl+C holds the arms where they are")
+    report, out = _check_node(capsys, tmp_path, _run_log(GOOD[0], moving))
+    assert report.failures == 1 and "正在自动回零" in out
+    refused = (3, "MANUAL INTERVENTION: Automatic HOME refused, the arms hold where they are: "
+                  "right_arm: a key point would be 0.0120 m below the table clearance. The arms "
+                  "are held in place. Support both arms")
+    report, out = _check_node(capsys, tmp_path, _run_log(GOOD[0], moving, refused))
+    assert report.failures == 1 and "需要人工处理" in out
+    assert "0.0120 m below the table clearance" in out and "Support both" not in out
+

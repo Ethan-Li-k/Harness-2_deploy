@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from examples.hardware.arx_x5.node import ArxX5ZmqNode
 from transport.zmq import unpack_observation
@@ -187,3 +188,47 @@ def test_arx_x5_observation_reports_arms_that_cannot_follow() -> None:
     node._publish_observation()
 
     assert unpack_observation(published[0]).hardware_fault == arm_fault(status)
+
+
+class _RefusingRobot:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def ensure_home(self, should_stop=None, check_path=None):
+        raise self.exc
+
+
+def _bare_node(robot):
+    import threading
+
+    from examples.hardware.arx_x5 import node as node_mod
+
+    node = object.__new__(node_mod.ArxX5ZmqNode)
+    node._robot = robot
+    node._stop = threading.Event()
+    return node
+
+
+def test_a_refused_auto_home_keeps_holding_until_ctrl_c(caplog) -> None:
+    import threading
+
+    from examples.hardware.arx_x5.robot import ManualInterventionRequired
+
+    node = _bare_node(_RefusingRobot(ManualInterventionRequired("path refused", holding=True)))
+    worker = threading.Thread(target=node.serve_forever)
+    worker.start()
+    worker.join(0.5)
+    assert worker.is_alive()  # still holding: closing now would let the arms sink
+    node._stop.set()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert "MANUAL INTERVENTION: path refused. The arms are held" in caplog.text
+
+
+def test_a_refusal_before_any_hold_exits_and_says_support_the_arms(caplog) -> None:
+    from examples.hardware.arx_x5.robot import ManualInterventionRequired
+
+    node = _bare_node(_RefusingRobot(ManualInterventionRequired("J2 beyond its limits")))
+    with pytest.raises(ManualInterventionRequired):
+        node.serve_forever()
+    assert "MANUAL INTERVENTION: J2 beyond its limits. No position command" in caplog.text

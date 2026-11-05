@@ -6,7 +6,7 @@
 #   bash robodojo/start_stack.sh fake   Fake X5 node + WebXR node + EVA (fake_x5_vr.py)
 #   bash robodojo/start_stack.sh real   WebXR node + EVA (x5_vr.py) for a hardware node that a
 #                                       person already started with robodojo/run_hardware.sh
-#   bash robodojo/start_stack.sh real fast   same, 0.08 rad/tick and 0.16 rad lead (x5_vr_fast.py)
+#   bash robodojo/start_stack.sh real fast   same, 0.08 rad/tick, lead 0.16 (J1-J3) / 0.30 (wrist) (x5_vr_fast.py)
 #
 # Both modes first run robodojo/preflight.py (offline tests, cached per code version); real
 # mode also requires a hardware node that verified both arms at HOME and reports them and

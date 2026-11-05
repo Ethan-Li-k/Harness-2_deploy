@@ -631,6 +631,8 @@ class NodeSession:
     status: str = ""
     status_time: float | None = None  # epoch
     home: list[str] = dataclasses.field(default_factory=list)
+    homing: bool = False  # the startup auto HOME began
+    manual: str = ""  # why the auto HOME needs a person (node logged MANUAL INTERVENTION)
 
 
 def parse_node_session(text: str, pid: int | None = None) -> NodeSession:
@@ -662,6 +664,13 @@ def parse_node_session(text: str, pid: int | None = None) -> NodeSession:
             break
         if "verified at HOME and holding position" in line:
             session.verified = True
+        elif "ARX X5 auto HOME: moving" in line:
+            session.homing = True
+        elif "MANUAL INTERVENTION:" in line:
+            text_ = line.split("MANUAL INTERVENTION:", 1)[1]
+            for tail in (". The arms are held", ". No position command"):
+                text_ = text_.split(tail, 1)[0]
+            session.manual = text_.strip()
         elif "live joints (deg)" in line:
             session.home.append(line.split(": ", 1)[-1])
         elif "Hardware status:" in line:
@@ -792,7 +801,16 @@ def check_node(report: Report, *, now: float | None = None, log: Path | None = N
         report.fail("硬件节点", "本次启动报错:\n         " + (why or "见 robodojo/logs/hardware.log"),
                     "按报错处理后在终端 A 按 Ctrl+C,再重新运行 run_hardware.sh")
         return
+    if session.manual:
+        report.fail("硬件节点", "自动回零没有完成,需要人工处理:\n         " + session.manual,
+                    "托住两臂,排除原因后在终端 A 按 Ctrl+C(臂随后进入阻尼会下沉),"
+                    "手动放回零位附近,再重新运行 run_hardware.sh")
+        return
     if not session.verified:
+        if session.homing:
+            report.fail("硬件节点", "正在自动回零,还没有到位", "等终端 A 打印 verified at HOME "
+                        "and holding position 再运行")
+            return
         report.fail("硬件节点", "还没有确认两臂在零位(日志里没有 verified at HOME)",
                     "等终端 A 打印 verified at HOME and holding position 再运行")
         return

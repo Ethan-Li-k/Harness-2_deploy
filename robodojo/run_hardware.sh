@@ -2,8 +2,8 @@
 # Robodojo real-hardware ARX X5 node. Only a person standing at the arms runs this.
 #
 # Before running (Robodojo/CLAUDE.md):
-#   * both arms resting at the Robodojo HOME (J1 = +90 left / -90 right, facing the front);
-#     connecting enables PROTECT/damping, so an arm away from HOME sinks
+#   * both arms folded near the Robodojo HOME (J1 = +90 left / -90 right, facing the front)
+#     or supported by hand; connecting enables PROTECT/damping until the node holds them
 #   * nobody within 1.5 m, nothing fragile; E-stop / power switch at hand
 #   * CAN up: bash ~/Robodojo/scripts/boot.sh   (this script never runs sudo or slcand)
 #   * no other process on can1/can3 or the cameras (physrsi_real, keyboard teleop, ...)
@@ -12,9 +12,14 @@
 # CAN adapters and slcand, an idle bus, no other arm controller, cameras on USB 3; it never
 # loads the SDK, sends on CAN or talks to the motors) and stops on any failure with the reason. Then it checks the
 # SDK import, asks for confirmation, and starts node.py with type 0, gripper GRIPPER_OPEN_POS/GRIPPER_CLOSE_POS (default 4.0/0.0),
-# the station cameras and robodojo/configs/x5_vr.py. The node connects, verifies both arms
-# are within 3 deg of HOME (otherwise it refuses before any position command), holds the
-# live joints, and then moves only on EVA commands (0.01 rad/tick, HOME at 0.15 rad/s).
+# the station cameras and robodojo/configs/x5_vr.py. The node connects, refuses (before any
+# position command) an unhealthy arm or one beyond its joint limits, holds the live joints,
+# and brings an arm more than 3 deg off HOME back to HOME automatically (peak 0.15 rad/s,
+# >= 3 s; path checked for table height and arm distance only, not objects). A refused
+# path, a blocked joint or a missed HOME logs "MANUAL INTERVENTION" and keeps the arms held
+# in place until Ctrl+C (Ctrl+C puts them in damping, which lets them sink: support them
+# first). An arm refused before any hold (fault, beyond its limits) is already in damping.
+# After that it moves only on EVA commands.
 # Unlike the upstream launcher: no CAN reset, no J2 probe move, no gripper clear frame,
 # no startup move to all-zero joints, 30 Hz (matches EVA) instead of 100 Hz.
 # Stop: Ctrl+C (arms go to PROTECT/damping; HOME them in EVA first). Anything abnormal:
@@ -40,8 +45,13 @@ export PYTHONPATH="$ARX_SDK_DIR:$ARX_REPO_DIR:$ARX_REPO_DIR/src"
 if [[ "${ROBODOJO_HW_CONFIRMED:-}" != "yes" ]]; then
   cat <<'EOF'
 About to enable BOTH ARX X5 arms (can1 left, can3 right).
-  - both arms resting at HOME, J1 facing the front
+  - arms off HOME return to HOME by themselves (slow, all joints together; table height and
+    arm distance are checked, objects are NOT): clear the path back to HOME
+  - arms beyond their joint limits or with a fault are refused (no motion): handle by hand
+  - "MANUAL INTERVENTION": the arms stay held; support them, then Ctrl+C (they go to damping)
   - 1.5 m clear, E-stop / power switch at hand
+  回零:不在零位的臂会自动慢速回零(各关节一起动;只查桌面高度和两臂间距,不查物体),
+  先清空回零路径。出现 MANUAL INTERVENTION:臂会保持不动,先托住再按 Ctrl+C(随后进入阻尼会下沉)。
 EOF
   read -r -p 'Type "yes" to continue: ' answer
   [[ "$answer" == "yes" ]] || die "not confirmed"

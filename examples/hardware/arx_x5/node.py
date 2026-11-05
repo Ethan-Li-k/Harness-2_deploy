@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 GROUP_NAMES: tuple[str, str] = ("left_arm", "right_arm")
 GROUP_DOF = 7
 ARM_DOF = 6
+TOTAL_DOF = len(GROUP_NAMES) * GROUP_DOF
 DEFAULT_LEFT_CAN_PORT = "can1"
 DEFAULT_RIGHT_CAN_PORT = "can3"
 # Robodojo X5 2023 (see src/robots/zoo/arx_x5/station.py); robot.py refuses other types.
@@ -146,6 +147,9 @@ class ArxX5ZmqConfig:
     passive_collection: bool = False
     status_log_interval_s: float = 5.0
     start_at_zero: bool = False
+    # StationClearance from the EVA config (collection.teleop.safety.clearance): checks
+    # the startup auto-HOME path. None: the arms only start if they already rest at HOME.
+    clearance: Any = None
 
 
 class EmptyCameraCache:
@@ -186,6 +190,22 @@ def load_disabled_cameras(config_path: str) -> tuple[str, ...]:
     if disabled is None:
         return ()
     return tuple(str(name) for name in disabled)
+
+
+def load_clearance(config_path: str) -> Any:
+    """The EVA config's teleop clearance check (table height, arm distance), or None."""
+    if not config_path:
+        return None
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(f"EVA config not found: {path}")
+    cfg = _load_config(path)
+    value = cfg.get("collection", {}).get("teleop", {}).get("safety", {}).get("clearance")
+    if not value:
+        return None
+    from core.app.handlers.clearance import StationClearance
+
+    return StationClearance.from_config(value, GROUP_NAMES)
 
 
 def format_status(status: dict[str, str]) -> str:
@@ -596,10 +616,73 @@ class ArxX5ZmqNode:
         self._last_status_observation_count = self._published_observations
         self._last_status_action_count = self._received_actions
 
+    def check_home_path(
+        self, start: dict[str, np.ndarray], goal: dict[str, np.ndarray]
+    ) -> str | None:
+        """Startup auto-HOME path check, the same one EVA applies to every teleop command:
+        along the joint-space path from ``start`` to ``goal`` no key point (link2..link6,
+        fingertip, finger edges) gets lower than the table clearance or closer to the
+        other arm than it is now. Objects on the table are not checked. A disabled arm
+        is taken to stand still at HOME. Returns why the path is refused, or None."""
+        clearance = self._config.clearance
+        if clearance is None:
+            return "no clearance config (--eva-config) to check the path"
+        measured = np.zeros(TOTAL_DOF, dtype=np.float64)
+        command = np.zeros(TOTAL_DOF, dtype=np.float64)
+        arm_joints = []
+        robot = _robot_module()
+        for index, group_name in enumerate(GROUP_NAMES):
+            offset = index * GROUP_DOF
+            home = robot.ARX_X5_HOME_QPOS[group_name]
+            measured[offset : offset + ARM_DOF] = start.get(group_name, home)
+            command[offset : offset + ARM_DOF] = goal.get(group_name, home)
+            arm_joints.append(np.arange(offset, offset + ARM_DOF))
+        if self._fk_solver is None:
+            self._fk_solver = self._build_fk_solver()
+        try:
+            found = clearance.violations(self._fk_solver, command, measured, arm_joints)
+        except Exception as exc:  # no check, no motion
+            return f"path check failed: {exc}"
+        return "; ".join(f"{GROUP_NAMES[index]}: {why}" for index, why in found) or None
+
+    def _wait_for_operator(self, exc: BaseException) -> None:
+        """The arms hold their live joints under position control; closing the SDK would
+        put them in damping, which lets them sink. Keep holding until Ctrl+C."""
+        logger.error(
+            "MANUAL INTERVENTION: %s. The arms are held in place. Support both arms (Ctrl+C "
+            "puts them in damping and they will sink), clear the cause, then press Ctrl+C, "
+            "move the arms near HOME by hand and rerun run_hardware.sh. 需要人工处理:两臂"
+            "正原地保持;先托住两臂,排除原因后再按 Ctrl+C(随后进入阻尼,会下沉),"
+            "手动把臂放回零位附近,再重新运行 run_hardware.sh。",
+            exc,
+        )
+        next_log = time.monotonic() + 10.0
+        while not self._stop.wait(0.2):
+            if time.monotonic() >= next_log:
+                logger.warning("Still holding the arms after a refused auto HOME; Ctrl+C to stop")
+                next_log = time.monotonic() + 10.0
+        logger.warning("Operator stop after a refused auto HOME: arms go to damping now")
+
     def serve_forever(self) -> None:
-        # Robodojo: no startup motion. Both arms must already rest at HOME; the robot
-        # adapter verifies that and only then holds the live joints.
-        if not self._robot.verify_home(should_stop=self._stop.is_set):
+        # Robodojo: the only startup motion is a checked, slow return to HOME (see
+        # ArxX5DualArm.ensure_home); arms beyond their limits, unhealthy, blocked or on a
+        # refused path are left to the operator.
+        try:
+            homed = self._robot.ensure_home(
+                should_stop=self._stop.is_set, check_path=self.check_home_path
+            )
+        except Exception as exc:
+            if not getattr(exc, "holding", False):
+                logger.error(
+                    "MANUAL INTERVENTION: %s. No position command was sent: the arms are in "
+                    "damping (they do not resist gravity), support them now. 需要人工处理:"
+                    "臂处于阻尼状态,会慢慢下沉,请立即托住。",
+                    exc,
+                )
+                raise
+            self._wait_for_operator(exc)
+            return
+        if not homed:
             return
         self._reseed_fk_solver_from_live_state()
         period = 1.0 / max(self._config.publish_rate_hz, 1e-6)
@@ -809,6 +892,7 @@ def build_config(args: argparse.Namespace) -> ArxX5ZmqConfig:
         debug_alicia=bool(args.debug_alicia),
         passive_collection=bool(args.passive_collection),
         status_log_interval_s=args.status_log_interval,
+        clearance=load_clearance(args.eva_config),
     )
 
 

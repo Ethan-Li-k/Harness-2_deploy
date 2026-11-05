@@ -61,7 +61,12 @@ collection = dict(
             # into damping until the node restarts (J1 stiffness ~120 Nm/rad from that
             # log). 0.12 rad pushes ~15 Nm. It also caps speed at lead / lag (0.12 rad over
             # 100 ms of lag = 1.2 rad/s, under max_qpos_step's 1.5 rad/s).
-            max_command_lead_rad=0.12,
+            # Per joint J1..J6 (2026-11-06): the lead cap bound in half of all teleop
+            # seconds, ~75% of them on a wrist joint (J4-J6), so the wrist trailed the hand.
+            # The wrist gets 0.24: the J1 stall numbers above do not apply to its smaller
+            # motors, and a blocked joint of any kind is yielded by the node within 0.25 s
+            # (robot.py StallYield, 0.05 rad ahead), before the SDK's 0.5 s stall lock.
+            max_command_lead_rad=[0.12, 0.12, 0.12, 0.24, 0.24, 0.24],
             # Checked on every command, independent of the client (see the docstring).
             # Values: physrsi_real/config.json safety (tip_offset_m, table_z_m +
             # table_clearance_m, min_arm_distance_m) and station.BASE_XYZ_M / BASE_YAW_DEG.

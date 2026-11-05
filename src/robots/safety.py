@@ -121,16 +121,20 @@ def limit_toward_measured(robot, qpos, measured, *, margin=0.0, lead=0.0, refere
       either URDF limit than it is measured now, nor than ``reference`` (the last
       command) if given, so that a sagging joint cannot walk a target into the band.
     - Lead (``lead`` > 0): a joint command stays within ``lead`` rad of the measured
-      joint, so a trailing arm is never asked to cover more than that at once.
+      joint, so a trailing arm is never asked to cover more than that at once. ``lead``
+      is one number or one per qpos entry (0 = that joint unbounded).
     The clip only ever moves a command toward the measured joint or the reference.
     Grippers are untouched.
     """
-    margin, lead = float(margin), float(lead)
+    margin = float(margin)
     if not np.isfinite(margin) or not 0 <= margin <= 0.5:
         raise ValueError("command limit margin must be finite and within [0, 0.5] rad")
-    if not np.isfinite(lead) or lead < 0:
-        raise ValueError("command lead must be finite and >= 0 rad")
     value = _vector(robot, qpos)
+    leads = np.asarray(lead, dtype=np.float64)
+    if leads.ndim == 0:
+        leads = np.full(value.shape, float(leads))
+    if leads.shape != value.shape or not np.all(np.isfinite(leads)) or np.any(leads < 0):
+        raise ValueError("command lead must be finite and >= 0 rad, one value or one per joint")
     now = _vector(robot, measured)
     anchor = now if reference is None else _vector(robot, reference)
     for index, _name, lower, upper in _bounds(robot):
@@ -138,8 +142,9 @@ def limit_toward_measured(robot, qpos, measured, *, margin=0.0, lead=0.0, refere
         last = float(np.clip(anchor[index], lower, upper))
         low = min(lower + margin, max(here, last))
         high = max(upper - margin, min(here, last))
-        if lead > 0:
-            low, high = max(low, here - lead), min(high, here + lead)
+        joint_lead = float(leads[index])
+        if joint_lead > 0:
+            low, high = max(low, here - joint_lead), min(high, here + joint_lead)
         value[index] = np.clip(value[index], low, high)
     return value
 

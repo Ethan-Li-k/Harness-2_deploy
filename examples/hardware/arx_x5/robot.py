@@ -51,6 +51,20 @@ ARX_X5_HOME_TOLERANCE_RAD = float(np.deg2rad(station.HOME_TOLERANCE_DEG))
 # First position command after connecting re-issues the live joints. Never duration=0.
 ARX_X5_HOLD_DURATION_S = 1.0
 ARX_X5_SAFETY_WARNING_INTERVAL_SEC = 2.0
+# Startup auto-HOME (2026-11-05: J1 and J6 rest wherever they were left when folded, so
+# a 3 deg gate alone refused most starts). Same speed as EVA RESET/HOME, a smooth
+# (cosine) profile whose peak joint speed is AUTO_HOME_MAX_VELOCITY, never under the
+# 3 s first-move minimum of CLAUDE.md. A joint that trails its command by more than
+# AUTO_HOME_MAX_LAG is blocked (or sagging): the arms hold where they are and the
+# operator takes over. That lag stays well under the SDK stall torque (J1 ~12 Nm).
+ARX_X5_AUTO_HOME_MAX_VELOCITY_RAD_S = 0.15
+ARX_X5_AUTO_HOME_MIN_DURATION_S = 3.0
+ARX_X5_AUTO_HOME_MAX_LAG_RAD = 0.10
+ARX_X5_AUTO_HOME_SETTLE_S = 2.0
+# Live joints may read this far outside the documented limits (encoder error; HOME's
+# J2/J3 rest on their 0 stop and read slightly negative), as scripts/arx_readonly_check.py.
+# Farther out the arm is beyond its limits: no automatic motion, the operator handles it.
+ARX_X5_LIMIT_READ_TOLERANCE_RAD = float(np.deg2rad(3.0))
 # Stall yield (2026-11-05: the right J1 was blocked twice and the SDK's stall protection,
 # torque >= ~85% of its limit with ~0 velocity for 0.5 s, locked the arm until the node
 # restarted; the second time at 23.76 Nm with 0.16 rad of command lead). A joint whose
@@ -73,6 +87,21 @@ ARX_X5_ARM_JOINT_LIMITS = np.asarray(
     ],
     dtype=np.float64,
 )
+
+
+class ManualInterventionRequired(RuntimeError):
+    """The arms cannot be brought to HOME automatically; a person must handle them.
+
+    ``holding``: the arms were left under position control at their live joints. The
+    node then keeps them there until Ctrl+C, because closing the SDK puts them in
+    PROTECT/damping, which does not resist gravity (CLAUDE.md): the operator must
+    support the arms before stopping. False: no position command was ever sent, the
+    arms are in damping already (since connect) and may be sinking.
+    """
+
+    def __init__(self, message: str, *, holding: bool = False) -> None:
+        super().__init__(message)
+        self.holding = holding
 
 
 class ArxX5ArmConfig(Protocol):
@@ -441,17 +470,34 @@ class ArxX5DualArm:
             raise RuntimeError("official SDK rejected the position-hold command")
         return positions
 
-    def verify_home(self, should_stop: Any | None = None) -> bool:
-        """Startup gate: both enabled arms must already rest at the Robodojo HOME.
+    def ensure_home(
+        self,
+        should_stop: Any | None = None,
+        check_path: Any | None = None,
+    ) -> bool:
+        """Startup: bring both enabled arms to the Robodojo HOME, then hold there.
 
         Replaces upstream ``slow_home`` (a fixed 5 s SDK move to all-zero joints, which
-        here would swing J1 about 90 deg). This never moves the arms toward a target:
-        it connects (SDK PROTECT/damping), checks health and the live joints against
-        ``ARX_X5_HOME_QPOS`` within ``ARX_X5_HOME_TOLERANCE_RAD``, and only then
-        re-issues the live joints as a position hold. Any failure raises before a hold
-        is sent; the caller closes the arms (they stay in damping, as after connect).
+        here would swing J1 about 90 deg). Steps:
+
+        1. connect (SDK PROTECT/damping) and check health; a fault or an offline joint
+           raises ``ManualInterventionRequired`` before any position command;
+        2. read the live joints; any joint beyond the documented limits (more than
+           ``ARX_X5_LIMIT_READ_TOLERANCE_RAD``) raises ``ManualInterventionRequired``,
+           again before any position command;
+        3. hold the live joints (position control: an arm away from HOME stops sinking);
+        4. arms already within ``ARX_X5_HOME_TOLERANCE_RAD`` of HOME stay where they are;
+           otherwise ``check_path(start, goal)`` (dict arm -> 6 joints, rad; returns a
+           reason string or None) must pass, and the arms move together to HOME at
+           ``ARX_X5_AUTO_HOME_MAX_VELOCITY_RAD_S``. A failed check, a blocked joint, an
+           SDK fault or a miss of HOME after settling holds the arms where they are and
+           raises ``ManualInterventionRequired``. Without ``check_path`` nothing moves.
+
+        Returns False when ``should_stop`` fires (the arms then hold where they are).
+        The caller closes the arms on any exit (PROTECT/damping, as after connect).
         """
         arms: dict[str, Any] = {}
+        start: dict[str, np.ndarray] = {}
         problems: list[str] = []
         for group_name in GROUP_NAMES:
             if group_name in self._disabled_groups:
@@ -460,21 +506,9 @@ class ArxX5DualArm:
                 return False
             arm = self._connect(group_name, hold=False)
             if arm is None:
-                raise RuntimeError(f"Cannot start with offline ARX X5 arm: {group_name}")
-            fault = getattr(arm, "fault", None)
-            offline_joints = tuple(getattr(arm, "offline_joints", ()))
-            if fault is not None or offline_joints:
-                details = []
-                if offline_joints:
-                    details.append(f"offline_joints={self._format_joint_names(offline_joints)}")
-                if fault is not None:
-                    details.append(f"fault={fault}")
-                raise RuntimeError(
-                    f"Refusing to start unhealthy ARX X5 arm {group_name}: {', '.join(details)}"
-                )
-            positions = np.asarray(arm.get_joint_positions(), dtype=np.float64)[:ARM_DOF]
-            if positions.shape != (ARM_DOF,) or not np.all(np.isfinite(positions)):
-                raise RuntimeError(f"Invalid live ARX X5 qpos for {group_name}: {positions}")
+                raise ManualInterventionRequired(f"Cannot start with offline ARX X5 arm: {group_name}")
+            self._raise_if_unhealthy(group_name, arm, "Refusing to start unhealthy ARX X5 arm")
+            positions = self._live_arm_q(group_name, arm)
             error = positions - ARX_X5_HOME_QPOS[group_name]
             worst = int(np.argmax(np.abs(error)))
             logger.info(
@@ -484,26 +518,198 @@ class ArxX5DualArm:
                 float(np.rad2deg(abs(error[worst]))),
                 worst + 1,
             )
-            if abs(error[worst]) > ARX_X5_HOME_TOLERANCE_RAD:
+            low = ARX_X5_ARM_JOINT_LIMITS[:, 0] - ARX_X5_LIMIT_READ_TOLERANCE_RAD
+            high = ARX_X5_ARM_JOINT_LIMITS[:, 1] + ARX_X5_LIMIT_READ_TOLERANCE_RAD
+            for joint in np.flatnonzero((positions < low) | (positions > high)):
+                lo, hi = np.rad2deg(ARX_X5_ARM_JOINT_LIMITS[joint])
                 problems.append(
-                    f"{group_name} J{worst + 1} is {np.rad2deg(error[worst]):+.1f} deg from HOME "
-                    f"(live {np.round(np.rad2deg(positions), 1).tolist()}, "
-                    f"HOME {list(station.HOME_Q_DEG[group_name])})"
+                    f"{group_name} J{joint + 1} = {np.rad2deg(positions[joint]):.1f} deg is beyond "
+                    f"its limits [{lo:.0f}, {hi:.0f}]"
                 )
             arms[group_name] = arm
+            start[group_name] = positions
         if problems:
-            raise RuntimeError(
-                "Refusing to take control: arms must rest at the Robodojo HOME within "
-                f"{station.HOME_TOLERANCE_DEG:.0f} deg. " + "; ".join(problems)
+            raise ManualInterventionRequired(
+                "Arm beyond its joint limits, no automatic HOME: support the arm, move it back "
+                "by hand (or with the SDK at the bench) and restart. " + "; ".join(problems)
             )
 
+        # Position hold first: from here on an arm away from HOME no longer sinks.
         for group_name, arm in arms.items():
-            positions = self._hold_live_joints(arm)
-            offset = self._offset(group_name)
-            with self._lock:
-                self._qpos[offset : offset + ARM_DOF] = positions.astype(np.float32)
+            start[group_name] = self._hold_live_joints(arm)
+            self._store_arm_q(group_name, start[group_name])
+
+        away = {
+            group_name: q
+            for group_name, q in start.items()
+            if np.max(np.abs(q - ARX_X5_HOME_QPOS[group_name])) > ARX_X5_HOME_TOLERANCE_RAD
+        }
+        if away:
+            if check_path is None:
+                raise ManualInterventionRequired(
+                    "Arms are not at HOME and no path check is available for an automatic HOME: "
+                    + ", ".join(sorted(away)),
+                    holding=True,
+                )
+            goal = {
+                group_name: (ARX_X5_HOME_QPOS[group_name] if group_name in away else q).copy()
+                for group_name, q in start.items()
+            }
+            reason = check_path(
+                {name: q.copy() for name, q in start.items()},
+                {name: q.copy() for name, q in goal.items()},
+            )
+            if reason:
+                raise ManualInterventionRequired(
+                    f"Automatic HOME refused, the arms hold where they are: {reason}",
+                    holding=True,
+                )
+            if not self._move_to(arms, start, goal, should_stop):
+                return False
         logger.info("ARX X5 arms verified at HOME and holding position: %s", sorted(arms))
         return True
+
+    def _raise_if_unhealthy(self, group_name: str, arm: Any, prefix: str) -> None:
+        fault = getattr(arm, "fault", None)
+        offline_joints = tuple(getattr(arm, "offline_joints", ()))
+        if fault is None and not offline_joints:
+            return
+        details = []
+        if offline_joints:
+            details.append(f"offline_joints={self._format_joint_names(offline_joints)}")
+        if fault is not None:
+            details.append(f"fault={fault}")
+        raise ManualInterventionRequired(f"{prefix} {group_name}: {', '.join(details)}")
+
+    @staticmethod
+    def _live_arm_q(group_name: str, arm: Any) -> np.ndarray:
+        positions = np.asarray(arm.get_joint_positions(), dtype=np.float64)[:ARM_DOF]
+        if positions.shape != (ARM_DOF,) or not np.all(np.isfinite(positions)):
+            raise ManualInterventionRequired(f"Invalid live ARX X5 qpos for {group_name}: {positions}")
+        return positions
+
+    def _store_arm_q(self, group_name: str, positions: np.ndarray) -> None:
+        offset = self._offset(group_name)
+        with self._lock:
+            self._qpos[offset : offset + ARM_DOF] = np.asarray(positions, dtype=np.float32)
+            self._measured_arm_q[group_name] = np.asarray(positions, dtype=np.float64).copy()
+
+    def _hold_all(self, arms: dict[str, Any]) -> None:
+        """Best effort: every arm holds its live joints (used when stopping a move)."""
+        for group_name, arm in arms.items():
+            try:
+                self._store_arm_q(group_name, self._hold_live_joints(arm))
+            except Exception as exc:
+                logger.error("ARX X5 %s could not hold its live joints: %s", group_name, exc)
+
+    def _move_to(
+        self,
+        arms: dict[str, Any],
+        start: dict[str, np.ndarray],
+        goal: dict[str, np.ndarray],
+        should_stop: Any | None,
+    ) -> bool:
+        """Move all ``arms`` together from ``start`` to ``goal`` (joint-space line)."""
+        distance = max(float(np.max(np.abs(goal[name] - start[name]))) for name in arms)
+        # Cosine profile: peak speed = pi / 2 * distance / duration.
+        duration = max(
+            ARX_X5_AUTO_HOME_MIN_DURATION_S,
+            0.5 * np.pi * distance / ARX_X5_AUTO_HOME_MAX_VELOCITY_RAD_S,
+        )
+        tick = self._action_duration_s
+        logger.warning(
+            "ARX X5 auto HOME: moving %s to HOME over %.1f s (largest joint change %.1f deg); "
+            "Ctrl+C holds the arms where they are",
+            sorted(name for name in arms if not np.array_equal(goal[name], start[name])),
+            duration,
+            float(np.rad2deg(distance)),
+        )
+        t0 = time.monotonic()
+        while True:
+            elapsed = time.monotonic() - t0
+            done = elapsed >= duration
+            fraction = 1.0 if done else 0.5 - 0.5 * np.cos(np.pi * elapsed / duration)
+            for group_name, arm in arms.items():
+                command = start[group_name] + fraction * (goal[group_name] - start[group_name])
+                problem = self._auto_home_problem(group_name, arm)
+                if problem:
+                    self._hold_all(arms)
+                    raise ManualInterventionRequired(
+                        f"Automatic HOME stopped, the arms hold where they are: {problem}",
+                        holding=True,
+                    )
+                if not arm.set_joint_positions(command.tolist(), duration=tick):
+                    self._hold_all(arms)
+                    raise ManualInterventionRequired(
+                        f"Automatic HOME stopped: the SDK rejected the {group_name} target",
+                        holding=True,
+                    )
+                self._store_arm_q(group_name, command)
+            if should_stop is not None and should_stop():
+                self._hold_all(arms)
+                logger.warning("ARX X5 auto HOME interrupted; the arms hold where they are")
+                return False
+            if done:
+                break
+            time.sleep(tick)
+
+        # Settle: wait until every arm reads within the HOME tolerance.
+        deadline = time.monotonic() + ARX_X5_AUTO_HOME_SETTLE_S
+        while True:
+            errors = {
+                name: self._live_arm_q(name, arm) - goal[name] for name, arm in arms.items()
+            }
+            worst = max(errors, key=lambda name: float(np.max(np.abs(errors[name]))))
+            if float(np.max(np.abs(errors[worst]))) <= ARX_X5_HOME_TOLERANCE_RAD:
+                break
+            if time.monotonic() >= deadline:
+                joint = int(np.argmax(np.abs(errors[worst])))
+                self._hold_all(arms)
+                raise ManualInterventionRequired(
+                    f"Automatic HOME ended {np.rad2deg(errors[worst][joint]):+.1f} deg off at "
+                    f"{worst} J{joint + 1}; the arms hold where they are",
+                    holding=True,
+                )
+            if should_stop is not None and should_stop():
+                self._hold_all(arms)
+                return False
+            time.sleep(tick)
+        for group_name, arm in arms.items():
+            try:
+                self._raise_if_unhealthy(
+                    group_name, arm, "Automatic HOME ended with an unhealthy arm"
+                )
+            except ManualInterventionRequired as exc:
+                self._hold_all(arms)
+                raise ManualInterventionRequired(str(exc), holding=True) from exc
+            with self._lock:
+                self._measured_arm_q[group_name] = self._live_arm_q(group_name, arm)
+        logger.info("ARX X5 auto HOME reached in %.1f s", time.monotonic() - t0)
+        return True
+
+    def _auto_home_problem(self, group_name: str, arm: Any) -> str:
+        """Why the auto HOME must stop now for this arm, or ''. Lag is measured against
+        the last target sent (kept in ``_qpos``)."""
+        fault = getattr(arm, "fault", None)
+        offline_joints = tuple(getattr(arm, "offline_joints", ()))
+        if fault is not None or offline_joints:
+            return (
+                f"{group_name} SDK reports fault={fault} "
+                f"offline_joints={self._format_joint_names(offline_joints)}"
+            )
+        measured = self._live_arm_q(group_name, arm)
+        with self._lock:
+            self._measured_arm_q[group_name] = measured.copy()
+            offset = self._offset(group_name)
+            last_command = self._qpos[offset : offset + ARM_DOF].astype(np.float64)
+        lag = np.abs(last_command - measured)
+        joint = int(np.argmax(lag))
+        if lag[joint] > ARX_X5_AUTO_HOME_MAX_LAG_RAD:
+            return (
+                f"{group_name} J{joint + 1} trails its command by {np.rad2deg(lag[joint]):.1f} deg "
+                "(blocked or sagging: check what is in the way)"
+            )
+        return ""
 
     def apply_action(self, wire_action: WireAction) -> None:
         try:
@@ -717,6 +923,7 @@ __all__ = [
     "SUPPORTED_ARX_X5_TYPES",
     "ArxX5ArmConfig",
     "ArxX5DualArm",
+    "ManualInterventionRequired",
     "clip_group_action",
     "initial_qpos",
     "limit_arm_command",
