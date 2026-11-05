@@ -105,3 +105,22 @@ def test_noise_below_a_limit_is_clipped_further_raises() -> None:
     q[j3] = -0.01
     with pytest.raises(ValueError, match=r"right_arm.joint3=-0.01000"):
         clip_within_tolerance(robot, q, 0.004)
+
+
+def test_status_log_carries_measured_joints_and_preflight_still_parses_it(monkeypatch) -> None:
+    from tests.hardware.test_robodojo_preflight import preflight
+
+    parse_status = preflight.parse_status
+
+    robot, arms = _build_robot(monkeypatch)
+    robot.read_state()
+    arms[1].positions = np.deg2rad([-87.2, 0.0, -0.2, -6.0, 0.0, -1.5])
+    robot.read_state()
+    text = robot.measured_joints_text()
+    assert "right_arm=(-87.2,0.0,-0.2,-6.0,0.0,-1.5)" in text
+    status = (
+        "arms=[left_arm=online right_arm=online] cameras=[cam_high=online(age=0.0s)] "
+        f"rates=[obs=30.0Hz actions=30.0Hz] joints_deg=[{text}]"
+    )
+    parts = parse_status(status)
+    assert parts["obs_hz"] == 30.0 and parts["arms"]["right_arm"] == "online"

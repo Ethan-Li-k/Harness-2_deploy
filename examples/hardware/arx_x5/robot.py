@@ -402,6 +402,17 @@ class ArxX5DualArm:
         self._last_joint_currents[group_name] = currents.copy()
         self._frame_extra[f"{group_name}.joint_current"] = currents.astype(np.float32)
 
+    def measured_joints_text(self) -> str:
+        """Last measured arm joints in degrees, for the status log (diagnosis: which
+        joint stalled where, a J2/J3 reading under its 0 stop)."""
+        with self._lock:
+            measured = dict(self._measured_arm_q)
+        return " ".join(
+            f"{name}=({','.join(f'{v:.1f}' for v in np.rad2deg(measured[name]))})"
+            for name in GROUP_NAMES
+            if name in measured
+        ) or "none"
+
     def extra_state(self) -> dict[str, np.ndarray]:
         """Raw readings of the last read_state(): per arm ``joint_current`` (6, A, from
         get_joint_currents) and ``gripper_pos_sdk`` (1, the measured gripper position,

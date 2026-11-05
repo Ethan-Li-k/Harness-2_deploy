@@ -208,6 +208,11 @@ def arm_fault(status: dict[str, str]) -> str:
     )
 
 
+def _joints_text(robot: Any) -> str:
+    query = getattr(robot, "measured_joints_text", None)
+    return query() if callable(query) else "none"
+
+
 def _extra_state(robot: Any) -> dict[str, np.ndarray] | None:
     """Raw currents / measured gripper of the frame just read (robots without them: None)."""
     query = getattr(robot, "extra_state", None)
@@ -578,11 +583,13 @@ class ArxX5ZmqNode:
         ) / elapsed_s
         action_hz = (self._received_actions - self._last_status_action_count) / elapsed_s
         logger.info(
-            "Hardware status: arms=[%s] cameras=[%s] rates=[obs=%.1fHz actions=%.1fHz]",
+            "Hardware status: arms=[%s] cameras=[%s] rates=[obs=%.1fHz actions=%.1fHz] "
+            "joints_deg=[%s]",
             format_status(self._robot.hardware_status()),
             format_status(self._cameras.hardware_status()),
             observation_hz,
             action_hz,
+            _joints_text(self._robot),
         )
         self._last_status_log_time = now
         self._next_status_log_time = now + self._config.status_log_interval_s
