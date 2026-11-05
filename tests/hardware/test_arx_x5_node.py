@@ -124,7 +124,10 @@ def test_arx_x5_observation_publishes_state_at_full_rate_and_each_camera_frame_o
     node._collection_active = False
     node._collection_control_source = "transport"
     node._last_published_seqs = {}
-    node._robot = SimpleNamespace(read_state=lambda: {"left_arm": left, "right_arm": right})
+    node._robot = SimpleNamespace(
+        read_state=lambda: {"left_arm": left, "right_arm": right},
+        hardware_status=lambda: {"left_arm": "online", "right_arm": "online(current_max=1.0@J1)"},
+    )
     node._cameras = SimpleNamespace(
         snapshot_versioned=lambda: ({"cam_high": 1}, {"cam_high": frame})
     )
@@ -145,3 +148,42 @@ def test_arx_x5_observation_publishes_state_at_full_rate_and_each_camera_frame_o
     np.testing.assert_array_equal(next_observation.state["left_arm"], left)
     assert next_observation.images == {}
     assert node._published_observations == 2
+    assert observation.hardware_fault == ""
+
+
+def test_arx_x5_observation_reports_arms_that_cannot_follow() -> None:
+    """2026-11-05: the SDK stall lock put the right arm in damping and EVA, not told,
+    kept commanding it for 80 s. Every non-online enabled arm is now in the frame."""
+    from examples.hardware.arx_x5.node import arm_fault
+
+    assert arm_fault({"left_arm": "online", "right_arm": "disabled"}) == ""
+    assert arm_fault({"left_arm": "online(current_max=4.83@J3)"}) == ""
+    for state in (
+        "fault(关节 joint1 (CAN ID 1) 堵转)",
+        "offline(J2)",
+        "gripper_fault(12:coil overtemperature)",
+        "connecting",
+        "retrying(2.0s)",
+        "online_but_unknown",
+    ):
+        assert arm_fault({"left_arm": "online", "right_arm": state}) == f"right_arm={state}"
+    status = {"left_arm": "offline(J2)", "right_arm": "fault(stall)"}
+    assert arm_fault(status) == "left_arm=offline(J2); right_arm=fault(stall)"
+
+    node = object.__new__(ArxX5ZmqNode)
+    node._config = SimpleNamespace(passive_collection=False)
+    node._collection_active = False
+    node._collection_control_source = "transport"
+    node._last_published_seqs = {}
+    state = {"left_arm": np.zeros(7, np.float32), "right_arm": np.zeros(7, np.float32)}
+    node._robot = SimpleNamespace(read_state=lambda: state, hardware_status=lambda: status)
+    node._cameras = SimpleNamespace(snapshot_versioned=lambda: ({}, {}))
+    node._hil_active = False
+    node._hil_error = ""
+    node._published_observations = 0
+    published: list[bytes] = []
+    node._obs_pub = SimpleNamespace(send=published.append)
+
+    node._publish_observation()
+
+    assert unpack_observation(published[0]).hardware_fault == arm_fault(status)

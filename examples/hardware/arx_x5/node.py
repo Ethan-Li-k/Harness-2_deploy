@@ -116,7 +116,7 @@ class ArxX5ZmqConfig:
         initial_gripper_scalar: gripper scalar commanded when an X5 arm first connects.
         start_at_zero: move both X5 arms to the all-zero joint position at startup.
         disabled_groups: arm groups intentionally absent from this deployment.
-        realsense_cameras: RealSense D405 cameras mapped to EVA image keys.
+        realsense_cameras: RealSense wrist cameras mapped to EVA image keys.
         publish_rate_hz: action/state loop and observation publish rate.
         left_alicia_port: Alicia-D leader port for the left X5 arm.
         right_alicia_port: Alicia-D leader port for the right X5 arm.
@@ -192,6 +192,26 @@ def format_status(status: dict[str, str]) -> str:
     if not status:
         return "none"
     return " ".join(f"{name}={state}" for name, state in status.items())
+
+
+def arm_fault(status: dict[str, str]) -> str:
+    """Enabled arms that cannot follow commands, from ``hardware_status()``.
+
+    Anything but ``online`` / ``disabled`` counts: an SDK fault (2026-11-05 the stall
+    protection locked the right arm in damping while EVA kept commanding it for 80 s),
+    offline joints, a gripper fault, or an arm still connecting / retrying.
+    """
+    return "; ".join(
+        f"{name}={state}"
+        for name, state in status.items()
+        if state != "disabled" and not (state == "online" or state.startswith("online("))
+    )
+
+
+def _extra_state(robot: Any) -> dict[str, np.ndarray] | None:
+    """Raw currents / measured gripper of the frame just read (robots without them: None)."""
+    query = getattr(robot, "extra_state", None)
+    return (query() or None) if callable(query) else None
 
 
 def flatten_group_state(state: dict[str, np.ndarray]) -> np.ndarray:
@@ -512,6 +532,8 @@ class ArxX5ZmqNode:
             hil_supported=not self._config.passive_collection,
             hil_active=self._hil_active,
             hil_error=self._hil_error,
+            hardware_fault=arm_fault(self._robot.hardware_status()),
+            extra_state=_extra_state(self._robot),
         )
         self._obs_pub.send(transport_zmq.pack_observation(obs))
         self._published_observations += 1
@@ -690,7 +712,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="KEY=SERIAL_OR_INDEX",
-        help="D405 mapping, e.g. cam_left_wrist=218622274805 or index:0; repeatable.",
+        help="RealSense mapping, e.g. cam_left_wrist=261922074923 or index:0; repeatable.",
     )
     parser.add_argument(
         "--orbbec-camera",
@@ -707,8 +729,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--realsense-native-resolution",
         default="848x480",
-        help="D405 capture mode, resized to --realsense-resolution. The Robodojo D405s "
-        "deliver no frames in 640x480 colour; 848x480 works.",
+        help="RealSense capture mode, resized to --realsense-resolution. The old "
+        "Robodojo D405s delivered no 640x480 colour; the D435/D435i do both.",
     )
     parser.add_argument("--realsense-fps", type=int, default=30)
     parser.add_argument("--realsense-timeout-ms", type=int, default=1000)
@@ -716,7 +738,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--realsense-profile",
         choices=ARX_X5_LIGHTING_PROFILES,
         default="auto",
-        help="D405 colour profile: auto keeps camera auto exposure (Robodojo default); "
+        help="RealSense colour profile: auto keeps camera auto exposure (Robodojo default); "
         "day/night load the upstream d405_profile.yaml tuned for other cameras.",
     )
     parser.add_argument(
@@ -800,6 +822,11 @@ def main() -> None:
     parser = build_arg_parser()
     args = parser.parse_args()
     log_stream = configure_hardware_logging(args.log_level)
+    # robodojo/preflight.py ties this log section to the running process by pid, and
+    # reads the epoch to compare time stamps whatever TZ each terminal uses.
+    logger.info(
+        "ARX X5 hardware node starting: pid=%d epoch=%.3f", os.getpid(), time.time()
+    )
     node: ArxX5ZmqNode | None = None
     try:
         config = build_config(args)

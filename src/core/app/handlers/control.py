@@ -157,6 +157,8 @@ def apply_gripper_command(
     Returns:
         True when a gripper command was published, False if no feedback / no gripper.
     """
+    if refuse_real_motion_on_fault(runtime, session, "Gripper command"):
+        return False  # before any lock changes
     current_qpos = runtime.transport.get_latest_qpos()
     if current_qpos is None:
         logger.info("No joint feedback available; cannot control gripper")
@@ -170,11 +172,6 @@ def apply_gripper_command(
         value = decide(float(current_qpos[index]))
         target_qpos[index] = value
         gripper_targets.append((group.name, value))
-        if session is not None:
-            if lock is True:
-                session.gripper_locks[group.name] = value
-            elif lock is False:
-                session.gripper_locks.pop(group.name, None)
         applied = True
     if not applied:
         logger.info("No matching gripper group found")
@@ -183,10 +180,21 @@ def apply_gripper_command(
         steps = max(config.inference_cfg.publish_rate, 10)
         rate = runtime.transport.create_rate(config.inference_cfg.publish_rate)
         for _ in range(steps):
-            publish_action(runtime, target_qpos, target=OutputTarget.REAL.value)
+            if not publish_action(runtime, target_qpos, target=OutputTarget.REAL.value):
+                refuse_real_motion_on_fault(runtime, session, "Gripper command")
+                return False
             rate.sleep()
-    else:
-        publish_action(runtime, target_qpos, target=OutputTarget.REAL.value)
+    elif not publish_action(runtime, target_qpos, target=OutputTarget.REAL.value):
+        refuse_real_motion_on_fault(runtime, session, "Gripper command")
+        return False
+    # Locks change only once the gripper was really commanded (a dropped command must
+    # not leave a lock that later actions would carry).
+    if session is not None:
+        for group_name, value in gripper_targets:
+            if lock is True:
+                session.gripper_locks[group_name] = value
+            elif lock is False:
+                session.gripper_locks.pop(group_name, None)
     for group_name, value in gripper_targets:
         runtime.transport.record_collection_gripper_action(group_name, value)
     return True
@@ -282,9 +290,55 @@ def set_gripper_immediate(
     )
 
 
-def publish_action(runtime: RuntimeState, action: np.ndarray, target: str) -> None:
-    """Publish one action to the given transport target ("real"/"sim"/"data")."""
+def hardware_fault(runtime: RuntimeState) -> str:
+    """Why an enabled arm cannot follow commands, as the hardware node reports it ("" when
+    healthy or when the transport does not report it). 2026-11-05 the SDK's stall
+    protection locked one arm in damping while EVA kept commanding both."""
+    query = getattr(runtime.transport, "hardware_fault", None)
+    value = query() if callable(query) else ""
+    return value if isinstance(value, str) else ""  # transports report text (mocks do not)
+
+
+_FAULT_LOGGED_AT = [float("-inf")]
+
+
+def publish_action(runtime: RuntimeState, action: np.ndarray, target: str) -> bool:
+    """Publish one action to the given transport target ("real"/"sim"/"data").
+
+    Interlock: nothing goes to the real arms while the hardware node reports an arm
+    fault (HOME, replay, policy, rollback, manual moves; teleop has its own stop). The
+    action is dropped rather than raised, so a console command cannot take EVA down.
+    Returns whether it was published."""
+    if target == OutputTarget.REAL.value:
+        fault = hardware_fault(runtime)
+        if fault:
+            now = time.monotonic()
+            if now - _FAULT_LOGGED_AT[0] >= 1.0:
+                _FAULT_LOGGED_AT[0] = now
+                logger.warning("Real action not published: hardware reports %s", fault)
+            return False
     runtime.transport.publish_action(action, target=target)
+    return True
+
+
+def _halt_run_on_fault(runtime: RuntimeState, session: SessionState) -> None:
+    """A policy run whose action was dropped by the fault interlock ends here: resuming
+    later would jump from where the arms are to a later action."""
+    refuse_real_motion_on_fault(runtime, session, "Policy run")
+    set_status(session, SessionStatus.READY, reason="hardware fault")
+
+
+def refuse_real_motion_on_fault(runtime: RuntimeState, session: SessionState | None, what: str) -> bool:
+    """True (and the reason in session.last_error) if a real motion must not start or go on."""
+    fault = hardware_fault(runtime)
+    if not fault:
+        return False
+    message = (f"{what} refused: hardware reports {fault}; restart the hardware node "
+               "(an SDK fault such as the stall lock clears only then)")
+    if session is not None:
+        session.last_error = message
+    logger.warning(message)
+    return True
 
 
 def _publish_manual_real_qpos(
@@ -315,7 +369,9 @@ def _publish_manual_real_qpos(
         if poll_motion_commands(config, runtime, session):
             consume_motion_interrupt(session, session.status)
             return False
-        publish_action(runtime, action, target=OutputTarget.REAL.value)
+        if not publish_action(runtime, action, target=OutputTarget.REAL.value):
+            refuse_real_motion_on_fault(runtime, session, "Manual move")
+            return False  # manual_real_qpos stays the last target really sent
         session.manual_real_qpos = np.asarray(action, dtype=np.float32).copy()
         rate.sleep()
 
@@ -328,7 +384,9 @@ def _publish_manual_real_qpos(
         if poll_motion_commands(config, runtime, session):
             consume_motion_interrupt(session, session.status)
             return False
-        publish_action(runtime, target, target=OutputTarget.REAL.value)
+        if not publish_action(runtime, target, target=OutputTarget.REAL.value):
+            refuse_real_motion_on_fault(runtime, session, "Manual move")
+            return False
         session.manual_real_qpos = np.asarray(target, dtype=np.float32).copy()
         rate.sleep()
     return True
@@ -379,35 +437,41 @@ def publish_real_action_with_preview(
     runtime: RuntimeState,
     action: np.ndarray,
     session: SessionState | None = None,
-) -> None:
+) -> bool:
     """Publish one action to the real robot, mirroring it to sim and recording it.
 
     The sim preview is skipped when a chunk is pending for real (the sim canvas is
     already frozen on the staged playback). When a session is given, the executed
     action is paired with the current obs in the episode loggers.
+
+    Returns False, with nothing previewed, published or recorded, while the hardware
+    node reports an arm fault (see ``publish_action``); callers must not advance. The
+    real arm goes first so that the preview and the recording follow only what it got.
     """
+    started = time.monotonic()
+    if not publish_action(runtime, action, target=OutputTarget.REAL.value):
+        return False
+    real_done = time.monotonic()
     should_preview = runtime.transport.has_sim_publishers() and (
         session is None or session.pending_real_chunk is None
     )
-    started = time.monotonic()
     if should_preview:
         publish_action(runtime, action, target=OutputTarget.SIM.value)
     preview_done = time.monotonic()
-    publish_action(runtime, action, target=OutputTarget.REAL.value)
-    real_done = time.monotonic()
     if session is not None:
         record_executed_action(config, session, action, runtime)
     record_done = time.monotonic()
     if record_done - started >= 0.02:
         logger.warning(
-            "[CONTROL_TIMING] stage=dispatch preview_ms=%.1f real_publish_ms=%.1f "
+            "[CONTROL_TIMING] stage=dispatch real_publish_ms=%.1f preview_ms=%.1f "
             "record_ms=%.1f total_ms=%.1f step=%d",
-            (preview_done - started) * 1000.0,
-            (real_done - preview_done) * 1000.0,
-            (record_done - real_done) * 1000.0,
+            (real_done - started) * 1000.0,
+            (preview_done - real_done) * 1000.0,
+            (record_done - preview_done) * 1000.0,
             (record_done - started) * 1000.0,
             session.step_index if session is not None else -1,
         )
+    return True
 
 
 def publish_action_chunk(
@@ -446,8 +510,12 @@ def publish_action_chunk(
                     clear_pending_real_chunk=has_pending,
                 )
                 return False
+        if target is OutputTarget.REAL and refuse_real_motion_on_fault(runtime, session, "Action chunk"):
+            return False
         if target is OutputTarget.REAL:
-            publish_real_action_with_preview(config, runtime, action, session=session)
+            if not publish_real_action_with_preview(config, runtime, action, session=session):
+                refuse_real_motion_on_fault(runtime, session, "Action chunk")
+                return False
             if session is not None:
                 session.step_index += 1
                 if advance_session_chunk_index:
@@ -654,6 +722,8 @@ def reset_with_setup(
     Raises:
         SystemExit: the transport shut down while waiting for feedback.
     """
+    if output_target is OutputTarget.REAL and refuse_real_motion_on_fault(runtime, session, "HOME/RESET"):
+        return False
     rate = runtime.transport.create_rate(config.inference_cfg.publish_rate)
     logger.info("Resetting to initial joint position on %s target", output_target.value)
     set_setup_stage(runtime, "waiting for joint feedback")
@@ -690,8 +760,12 @@ def reset_with_setup(
         if output_target is OutputTarget.REAL and poll_motion_commands(config, runtime, session):
             consume_motion_interrupt(session, SessionStatus.UNSET)
             return False
+        if output_target is OutputTarget.REAL and refuse_real_motion_on_fault(runtime, session, "HOME/RESET"):
+            return False
         if output_target is OutputTarget.REAL:
-            publish_real_action_with_preview(config, runtime, action)
+            if not publish_real_action_with_preview(config, runtime, action):
+                refuse_real_motion_on_fault(runtime, session, "HOME/RESET")
+                return False
         else:
             publish_action(runtime, action, target=output_target.value)
         rate.sleep()
@@ -733,7 +807,11 @@ def transition_to_first_frame(
         if poll_motion_commands(config, runtime, session):
             consume_motion_interrupt(session, SessionStatus.UNSET)
             return False
-        publish_real_action_with_preview(config, runtime, action)
+        if refuse_real_motion_on_fault(runtime, session, "Move to the trajectory start"):
+            return False
+        if not publish_real_action_with_preview(config, runtime, action):
+            refuse_real_motion_on_fault(runtime, session, "Move to the trajectory start")
+            return False
         rate.sleep()
     return True
 
@@ -1041,8 +1119,9 @@ def publish_next_action(config: ConfigDict, runtime: RuntimeState, session: Sess
             publish_action(runtime, action, target=OutputTarget.SIM.value)
             session.sim_preview_qpos = action.copy()
             record_executed_action(config, session, action, runtime)
-        else:
-            publish_real_action_with_preview(config, runtime, action, session=session)
+        elif not publish_real_action_with_preview(config, runtime, action, session=session):
+            _halt_run_on_fault(runtime, session)
+            return False
         publish_done = time.monotonic()
         if publish_done - started >= 0.02:
             logger.warning(
@@ -1076,8 +1155,9 @@ def publish_next_action(config: ConfigDict, runtime: RuntimeState, session: Sess
         publish_action(runtime, action, target=OutputTarget.SIM.value)
         session.sim_preview_qpos = action.copy()
         record_executed_action(config, session, action, runtime)
-    else:
-        publish_real_action_with_preview(config, runtime, action, session=session)
+    elif not publish_real_action_with_preview(config, runtime, action, session=session):
+        _halt_run_on_fault(runtime, session)
+        return False
 
     is_sync = strategy is not None and not strategy.runs_background_loop
     if is_sync and strategy is not None and not is_offline_transport(runtime):
@@ -1411,6 +1491,8 @@ __all__ = [
     "toggle_gripper_immediate",
     "set_gripper_immediate",
     "publish_action",
+    "hardware_fault",
+    "refuse_real_motion_on_fault",
     "_publish_manual_real_qpos",
     "set_manual_qpos",
     "manual_send",

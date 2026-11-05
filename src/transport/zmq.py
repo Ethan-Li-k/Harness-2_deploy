@@ -64,6 +64,13 @@ class WireObservation:
             mode only), used as action_qpos by the collection API.
         eef: optional actuator group_name -> end-effector pose array.
         action_eef: optional teleop end-effector action aligned with this frame.
+        hardware_fault: why an enabled arm cannot follow commands (SDK fault such as
+            the stall lock, offline joints, gripper fault, not connected); empty when
+            every enabled arm is online. EVA stops teleop while it is set.
+        extra_state: optional raw hardware readings that are not part of the policy
+            state (X5: ``<group>.joint_current`` in A, ``<group>.gripper_pos_sdk`` the
+            measured SDK gripper position). Collection saves them per episode in
+            ``meta/hardware/episode_XXXXXX.parquet`` at their capture times.
     """
 
     t: float
@@ -77,6 +84,8 @@ class WireObservation:
     hil_error: str = ""
     operator_event: str = ""
     operator_event_id: int = 0
+    hardware_fault: str = ""
+    extra_state: dict[str, np.ndarray] | None = None
 
 
 @dataclasses.dataclass
@@ -95,6 +104,10 @@ class WireAction:
     action: np.ndarray
     target: str = "real"
     mode: str | None = None
+
+
+# Raw collection vectors under this prefix are WireObservation.extra_state readings.
+EXTRA_STATE_PREFIX = "extra:"
 
 
 def pack_observation(obs: WireObservation) -> bytes:
@@ -127,6 +140,12 @@ def pack_observation(obs: WireObservation) -> bytes:
     if obs.operator_event:
         payload["operator_event"] = str(obs.operator_event)
         payload["operator_event_id"] = int(obs.operator_event_id)
+    if obs.hardware_fault:
+        payload["hardware_fault"] = str(obs.hardware_fault)
+    if obs.extra_state:
+        payload["extra_state"] = {
+            k: np.asarray(v, dtype=np.float32).reshape(-1) for k, v in obs.extra_state.items()
+        }
     return _PACKER.pack(payload)
 
 
@@ -146,6 +165,7 @@ def unpack_observation(payload: bytes) -> WireObservation:
     action = raw.get("action")
     eef = raw.get("eef")
     action_eef = raw.get("action_eef")
+    extra_state = raw.get("extra_state")
     return WireObservation(
         t=float(raw["t"]),
         images={k: np.asarray(v) for k, v in raw["images"].items()},
@@ -158,6 +178,12 @@ def unpack_observation(payload: bytes) -> WireObservation:
         hil_error=str(raw.get("hil_error", "")),
         operator_event=str(raw.get("operator_event", "")),
         operator_event_id=int(raw.get("operator_event_id", 0)),
+        hardware_fault=str(raw.get("hardware_fault", "")),
+        extra_state=(
+            None
+            if not extra_state
+            else {k: np.asarray(v, dtype=np.float32) for k, v in extra_state.items()}
+        ),
     )
 
 
@@ -385,6 +411,11 @@ class _ObservationReader:
             active=observation.hil_active,
             error=observation.hil_error,
         )
+
+    def hardware_fault(self) -> str:
+        """The newest frame's arm fault text ("" when healthy or nothing received)."""
+        observation = self._drain_latest()
+        return "" if observation is None else observation.hardware_fault
 
     def poll_operator_event(self) -> str | None:
         """Return one new edge-triggered hardware event, never a stale replay."""
@@ -662,6 +693,13 @@ class _ObservationReader:
                         value=np.asarray(wire_obs.action_eef, dtype=np.float32),
                     )
                 )
+            for key, value in (wire_obs.extra_state or {}).items():
+                # Not aligned (the aligner reads only its required fields): saved raw.
+                batch.vectors.setdefault(f"{EXTRA_STATE_PREFIX}{key}", []).append(
+                    CollectionRawSample(
+                        timestamp=wire_obs.t, value=np.asarray(value, dtype=np.float32)
+                    )
+                )
             return batch
 
         return RawCollectionSnapshot(timestamp=timestamp, decode_raw=decode_raw)
@@ -762,6 +800,10 @@ class ZmqTransport(TransportBridge):
     def hil_status(self) -> HilStatus:
         """Return the latest HIL capability reported by the execution node."""
         return self._qpos_reader.hil_status()
+
+    def hardware_fault(self) -> str:
+        """Why an enabled arm cannot follow commands, as reported by the node."""
+        return self._qpos_reader.hardware_fault()
 
     def poll_operator_event(self) -> str | None:
         """Poll the dedicated qpos/status reader for a hardware button edge."""

@@ -176,6 +176,7 @@ def test_status_exposes_lightweight_client_input_source_health():
         "motion_started": False,
         "published_actions": 0,
         "last_fault": "",
+        "feedback_correction_rad": 0.0,
         "source_error": "",
     }
 
@@ -236,6 +237,8 @@ def test_config_exposes_client_teleop_identity_for_console_bootstrap():
     assert serialized["collection"]["teleop"] == {
         "control_source": "client",
         "client_type": "vr_webxr",
+        "safety": {},
+        "workspaces": {},
     }
     assert serialized["collection"]["controls"]["mode"] == "vr"
     assert serialized["collection"]["controls"]["bindings"]["record_cancel"] == {

@@ -1,0 +1,112 @@
+"""Robodojo collection data (2026-11-05): fps 25, the charger task, gripper calibration,
+raw joint currents and measured gripper per hardware frame, operator annotations."""
+
+import collections
+import types
+
+import numpy as np
+import pytest
+
+from core.app.console.server import collection_annotation_path, collection_annotation_record
+from core.config import load_config
+from core.recorder.collection import CollectionEpisodeWriter
+from core.recorder.episode import hardware_sidecar_path
+from core.types import CollectionRawBatch, CollectionRawSample
+from core.registry import ROBOT_REGISTRY
+from tests.comms.test_wire import _build_collection_reader
+from tests.hardware.test_arx_x5_robot import _build_robot
+from tests.teleop_client.test_robodojo_station import REAL_CFG
+from transport.zmq import (
+    EXTRA_STATE_PREFIX,
+    WireObservation,
+    pack_observation,
+    unpack_observation,
+)
+
+TASK = "Plug the charger into the power strip."
+
+
+@pytest.mark.parametrize("path", ["configs/02_collection/arx_x5_vr.py", str(REAL_CFG)])
+def test_collection_records_at_25_fps_with_the_charger_task(path) -> None:
+    config = load_config(path)
+    assert config.collection.storage.fps == 25
+    prompts = [entry[0] for entries in config.collection.tasks.values() for entry in entries]
+    assert prompts == [TASK]
+
+
+def test_robot_reports_currents_and_the_measured_gripper_of_the_last_read(monkeypatch) -> None:
+    robot, arms = _build_robot(monkeypatch)
+    robot.read_state()  # connects the fake arms
+    arms[0].positions = np.asarray([0, 0, 0, 0, 0, 0, 3.25])  # 7th: measured gripper (SDK)
+    arms[0].currents = np.asarray([0.1, -4.2, 0.3, 0.0, 0.0, 0.0])
+    robot.read_state()
+    extra = robot.extra_state()
+    np.testing.assert_allclose(extra["left_arm.gripper_pos_sdk"], [3.25])
+    np.testing.assert_allclose(extra["left_arm.joint_current"], arms[0].currents, atol=1e-6)
+    assert "right_arm.gripper_pos_sdk" not in extra  # the fake right arm returns 6 values
+    assert "gripper_sdk=3.25" in robot.hardware_status()["left_arm"]
+
+    def failing():
+        raise OSError("CAN read failed")
+
+    arms[0].get_joint_currents = failing
+    robot.read_state()
+    assert "left_arm.joint_current" not in robot.extra_state()  # never a stale value
+
+
+def test_extra_state_roundtrips_and_reaches_the_raw_collection_batch() -> None:
+    robot = ROBOT_REGISTRY.build("agilex_piper")
+    state = {group.name: np.zeros(group.dof, dtype=np.float32) for group in robot.actuator_groups}
+    extra = {"left_arm.joint_current": np.arange(6, dtype=np.float32)}
+    obs = WireObservation(t=1.5, images={}, state=state, extra_state=extra)
+    back = unpack_observation(pack_observation(obs))
+    np.testing.assert_array_equal(back.extra_state["left_arm.joint_current"], np.arange(6))
+    assert unpack_observation(pack_observation(WireObservation(t=1, images={}, state=state))).extra_state is None
+
+    reader = _build_collection_reader(robot, [pack_observation(obs)], preserve_collection_backlog=True)
+    reader._raw_collection_queue = collections.deque()
+    reader._collection_journal_dir = None
+    batch = reader.acquire_collection_raw().decode_raw()
+    samples = batch.vectors[f"{EXTRA_STATE_PREFIX}left_arm.joint_current"]
+    assert samples[0].timestamp == 1.5
+    np.testing.assert_array_equal(samples[0].value, np.arange(6))
+
+
+def test_hardware_rows_cover_the_aligned_episode_one_row_per_frame() -> None:
+    batch = CollectionRawBatch()
+    for t in (0.5, 1.0, 1.5, 2.5):
+        batch.vectors.setdefault(f"{EXTRA_STATE_PREFIX}left_arm.joint_current", []).append(
+            CollectionRawSample(t, np.full(6, t, dtype=np.float32))
+        )
+    batch.vectors[f"{EXTRA_STATE_PREFIX}left_arm.gripper_pos_sdk"] = [
+        CollectionRawSample(1.0, np.asarray([4.0], dtype=np.float32))
+    ]
+    batch.vectors["state_qpos:left_arm"] = [CollectionRawSample(1.0, np.zeros(7))]
+    writer = types.SimpleNamespace(
+        _raw_batch=batch, _alignment_report=types.SimpleNamespace(grid_start=1.0, grid_end=2.0)
+    )
+    rows = CollectionEpisodeWriter._hardware_rows(writer)
+    assert rows["capture_time"] == [1.0, 1.5]
+    assert rows["left_arm.joint_current"] == [[1.0] * 6, [1.5] * 6]
+    assert rows["left_arm.gripper_pos_sdk"] == [[4.0], None]
+    assert "state_qpos:left_arm" not in rows
+    writer._raw_batch = CollectionRawBatch()
+    assert CollectionEpisodeWriter._hardware_rows(writer) is None
+    assert hardware_sidecar_path("/d", 7).as_posix() == "/d/meta/hardware/episode_000007.parquet"
+
+
+def test_annotation_record_validates_and_names_its_file() -> None:
+    good = {"episode": "3", "stage_id": "2", "success": True, "giver": " lzk "}
+    record, error = collection_annotation_record(good)
+    assert not error
+    assert record == {"episode_index": 3, "stage_id": 2, "success": True, "giver": "lzk"}
+    for bad, message in (
+        ({**good, "episode": "x"}, "episode"),
+        ({**good, "episode": "-1"}, "episode"),
+        ({**good, "stage_id": "a"}, "stage_id"),
+        ({**good, "stage_id": True}, "stage_id"),
+        ({**good, "success": "true"}, "success"),
+        ({**good, "giver": "  "}, "giver"),
+    ):
+        assert message in collection_annotation_record(bad)[1]
+    assert collection_annotation_path("/d", 3).as_posix() == "/d/meta/annotations/episode_000003.json"

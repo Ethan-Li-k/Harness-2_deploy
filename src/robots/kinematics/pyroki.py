@@ -288,6 +288,27 @@ class PyrokiSingleArm:
         base_pos = np.asarray(target.translation(), dtype=np.float64)
         return base_wxyz, base_pos
 
+    def link_matrices(self, arm_qpos: Sequence[float], link_names: Sequence[str]) -> np.ndarray:
+        """Poses of ``link_names`` for arm joints [n_arm] (or a batch [b, n_arm]), as
+        [k, 4, 4] (or [b, k, 4, 4]) homogeneous matrices in the reference (+mount)
+        frame, like ``fk_arm``. Each batch size compiles the FK once."""
+        v = np.asarray(arm_qpos, dtype=np.float64)
+        if v.ndim not in (1, 2) or v.shape[-1] != self._n_arm:
+            raise IkError(f"Expected {self._n_arm}D arm joints (or a batch), got {v.shape}")
+        batch = v.reshape(-1, self._n_arm)
+        full = np.repeat(self._full_seed[None], len(batch), axis=0)
+        full[:, self._arm_cols] = batch
+        fk = np.asarray(self._robot.forward_kinematics(jnp.array(full)), dtype=np.float64)
+        names = list(self._robot.links.names)
+        picked = fk[:, [names.index(name) for name in link_names]]  # [b, k, 7] wxyz_xyz
+        matrices = _wxyz_xyz_matrices(picked.reshape(-1, 7)).reshape(*picked.shape[:2], 4, 4)
+        if self._ref_idx is not None:
+            reference = _wxyz_xyz_matrices(fk[:, int(self._ref_idx)])
+            matrices = np.linalg.inv(reference)[:, None] @ matrices
+        if self._mount is not None:
+            matrices = np.asarray(self._mount.as_matrix(), dtype=np.float64) @ matrices
+        return matrices[0] if v.ndim == 1 else matrices
+
     def fk_arm(self, qpos: Sequence[float]) -> np.ndarray:
         """Arm qpos (n_arm joints + 1 gripper) -> 8D EEF [x,y,z, qw,qx,qy,qz, grip]."""
         v = np.asarray(qpos, dtype=np.float64)
@@ -382,6 +403,26 @@ class PyrokiSingleArm:
             (time.perf_counter() - t_start) * 1e3,
         )
         return sol[:, self._arm_cols]
+
+
+def _wxyz_xyz_matrices(poses: np.ndarray) -> np.ndarray:
+    """[k, 7] (qw, qx, qy, qz, x, y, z) -> [k, 4, 4] homogeneous matrices."""
+    w, x, y, z = (poses[:, i] for i in range(4))
+    norm = np.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    out = np.zeros((poses.shape[0], 4, 4), dtype=np.float64)
+    out[:, 0, 0] = 1 - 2 * (y * y + z * z)
+    out[:, 0, 1] = 2 * (x * y - w * z)
+    out[:, 0, 2] = 2 * (x * z + w * y)
+    out[:, 1, 0] = 2 * (x * y + w * z)
+    out[:, 1, 1] = 1 - 2 * (x * x + z * z)
+    out[:, 1, 2] = 2 * (y * z - w * x)
+    out[:, 2, 0] = 2 * (x * z - w * y)
+    out[:, 2, 1] = 2 * (y * z + w * x)
+    out[:, 2, 2] = 1 - 2 * (x * x + y * y)
+    out[:, :3, 3] = poses[:, 4:7]
+    out[:, 3, 3] = 1.0
+    return out
 
 
 class PyrokiDualArm(DualArmChunkSolver):
@@ -482,6 +523,7 @@ def pyroki_arms(
     fixed_joints: dict[str, float] | None = None,
     default_reference_frame: str | None = None,
     supported_reference_frames: tuple[str, ...] = (),
+    solver_options: dict[str, Any] | None = None,
     **kwargs: Any,
 ) -> DualArmChunkSolver | SingleArmChunkSolver:
     """Build a shared-PyRoki solver from a declarative arm spec (1 arm -> single, 2 -> dual).
@@ -499,6 +541,8 @@ def pyroki_arms(
             active only when ``supported_reference_frames`` is non-empty.
         supported_reference_frames: when non-empty, the runtime ``reference_frame`` kwarg
             overrides each arm's declared frame (validated against this set).
+        solver_options: extra ``PyrokiSingleArm`` arguments for every arm (e.g. cost
+            weights such as ``reg_weight``).
         **kwargs: runtime solver params forwarded to the orchestrator — ``dt``,
             ``initial_qpos_groups``, and a popped ``reference_frame``/``frame_name``.
 
@@ -525,6 +569,7 @@ def pyroki_arms(
             arm_cfg["eef_link"],
             reference_frame=resolve_frame(arm_cfg.get("reference_frame")),
             fixed_joints=fixed,
+            **(solver_options or {}),
         )
 
     if len(arms) == 2:

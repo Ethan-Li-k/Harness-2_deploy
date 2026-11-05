@@ -290,6 +290,22 @@
           </div>
         </div>
 
+        <div class="panel" id="collect-panel-annotation">
+          <div class="panel-h"><span class="step-badge">5</span>EPISODE 标注 <span class="n" id="collect-annotation-episode">—</span></div>
+          <div class="card">
+            <div class="kv"><span class="k">stage_id</span><input class="review-note" id="collect-annotation-stage" type="number" min="0" step="1" value="0" style="width:100%"></div>
+            <div class="kv"><span class="k">success</span>
+              <select class="choice-select" id="collect-annotation-success" style="width:100%">
+                <option value="true">成功 true</option>
+                <option value="false">失败 false</option>
+              </select>
+            </div>
+            <div class="kv"><span class="k">giver</span><input class="review-note" id="collect-annotation-giver" type="text" placeholder="操作员" style="width:100%"></div>
+            <button class="btn full" id="b-collect-annotation-save" style="margin-top:6px">保存标注 JSON</button>
+            <div class="qc-status" id="collect-annotation-status">每条 episode 结束后填写；默认标注最新保存的 episode，点选队列中的 episode 可改标其他条。</div>
+          </div>
+        </div>
+
         <div class="panel" id="collect-panel-export">
           <div class="panel-h"><span class="step-badge">5</span>QUALITY EXPORT <span class="n" id="collect-quality-progress-label">0%</span></div>
           <div class="card">

@@ -49,11 +49,19 @@ GRIPPER_CLOSE_POS = 0.0
 TABLE_Z_M = -0.010  # table top in base_link (10 mm below the base)
 TIP_OFFSET_M = 0.13  # fingertip to link6 origin along the gripper axis
 
-# (kind, serial, rotate_180)
+# (kind, serial, rotate_180). Wrist cameras since 2026-11-05: left RealSense D435,
+# right D435i, both mounted upright (the D405s they replaced: 218622274805, 230322277171).
 CAMERAS: dict[str, tuple[str, str, bool]] = {
     "cam_high": ("orbbec", "CP28563000VV", False),
-    "cam_left_wrist": ("realsense", "218622274805", False),
-    "cam_right_wrist": ("realsense", "230322277171", True),
+    "cam_left_wrist": ("realsense", "261922074923", False),
+    "cam_right_wrist": ("realsense", "243522074886", False),
+}
+# (model, USB vendor id, USB product id). A RealSense USB serial string is not its
+# device serial, so the preflight tells the two wrist cameras apart by product id.
+CAMERA_MODELS: dict[str, tuple[str, str, str]] = {
+    "cam_high": ("Orbbec Gemini 335L", "2bc5", "0804"),
+    "cam_left_wrist": ("RealSense D435", "8086", "0b07"),
+    "cam_right_wrist": ("RealSense D435i", "8086", "0b3a"),
 }
 
 

@@ -119,6 +119,27 @@ class DualArmChunkSolver:
                 result.append(np.concatenate([left, right]))
         return np.asarray(result, dtype=np.float32)
 
+    def link_matrices(
+        self, qpos: np.ndarray, link_names: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-arm [k, 4, 4] poses of ``link_names`` (each arm's reference frame)."""
+        q = np.asarray(qpos, dtype=np.float64).reshape(-1)
+        if q.shape[0] < 2 * self._arm_width:
+            raise IkError(f"Expected qpos of >= {2 * self._arm_width} values, got {q.shape}")
+        return (self.arm_link_matrices(0, q, link_names), self.arm_link_matrices(1, q, link_names))
+
+    def arm_link_matrices(
+        self, arm_index: int, qpos: np.ndarray, link_names: Sequence[str]
+    ) -> np.ndarray:
+        """[k, 4, 4] poses of ``link_names`` for one arm (0 left, 1 right) of a full qpos,
+        or [b, k, 4, 4] for a batch of full qpos [b, n]."""
+        q = np.asarray(qpos, dtype=np.float64)
+        if q.ndim not in (1, 2) or q.shape[-1] < 2 * self._arm_width:
+            raise IkError(f"Expected qpos of >= {2 * self._arm_width} values, got {q.shape}")
+        solver = (self._left_solver, self._right_solver)[arm_index]
+        start = arm_index * self._arm_width
+        return solver.link_matrices(q[..., start : start + self._joint_dof], link_names)
+
     def reset(
         self,
         initial_qpos_groups: Sequence[Sequence[float]] | None = None,

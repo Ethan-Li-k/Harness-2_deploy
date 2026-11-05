@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from yourdfpy import URDF
 
+from core.app.handlers import teleop
 from core.config import load_config
 from robots.safety import smooth_reset_trajectory, validate_joint_positions
 from robots.zoo.arx_x5 import ArxX5, station
@@ -22,8 +23,7 @@ ROBODOJO_CONFIG = Path.home() / "Robodojo" / "physrsi_real" / "config.json"
 GROUPS = ("left_arm", "right_arm")
 # Upstream EVA mapping: XR -z forward, +x right, +y up -> workstation x fwd, y left, z up.
 UPSTREAM_WS_FROM_XR = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-R4_BOX_MIN = np.array([0.065, -0.1005, 0.1365])
-R4_BOX_MAX = np.array([0.1977, 0.0995, 0.2565])
+FAST_CFG = REPO / "robodojo" / "configs" / "x5_vr_fast.py"
 
 
 def _model(robot: ArxX5) -> URDF:
@@ -109,56 +109,105 @@ def test_vr_rotation_maps_operator_directions_to_workstation(cfg_path):
 
 
 @pytest.mark.parametrize("cfg_path", [REAL_CFG, FAKE_CFG])
-def test_workspace_is_r4_box_rotated_by_home_j1_and_contains_home(cfg_path):
+def test_workspace_is_a_reach_box_in_front_of_each_base_and_contains_home(cfg_path):
     cfg = load_config(cfg_path)
     robot = ArxX5()
     model = _model(robot)
-    corners = np.array(
-        [[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], dtype=float
-    )
-    corners = R4_BOX_MIN + corners * (R4_BOX_MAX - R4_BOX_MIN)
     for group in GROUPS:
         lo, hi = _box(cfg, group)
-        rotated = corners @ station.rot_z(np.deg2rad(station.HOME_Q_DEG[group][0])).T
-        np.testing.assert_allclose(lo, rotated.min(axis=0), atol=1e-12)
-        np.testing.assert_allclose(hi, rotated.max(axis=0), atol=1e-12)
+        corners = np.array([[a, b, c] for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2])])
+        relative = corners @ _ws_from_base(group).T  # workstation axes, at the base
+        inward = -1.0 if group == "left_arm" else 1.0
+        np.testing.assert_allclose(relative.min(axis=0)[[0, 2]], [0.03, 0.05], atol=1e-12)
+        np.testing.assert_allclose(relative.max(axis=0)[[0, 2]], [0.50, 0.45], atol=1e-12)
+        np.testing.assert_allclose(np.sort(relative[:, 1] * inward)[[0, -1]], [-0.30, 0.30], atol=1e-12)
+        # Inward up to the midline between the bases, never past it.
+        station_y = station.BASE_XYZ_M[group][1] + relative[:, 1]
+        assert np.all(station_y * -inward >= -1e-12), group
         home_xyz = _link6(model, robot, station.home_qpos(group))[:3, 3]
         assert np.all(home_xyz > lo + 0.01) and np.all(home_xyz < hi - 0.01), (group, home_xyz)
 
 
-def test_workspaces_keep_fingertips_apart_and_above_the_table():
-    cfg = load_config(REAL_CFG)
-    ws_boxes = {}
+def test_clearance_matches_physrsi_safety_and_home_is_clear():
+    from core.app.handlers.clearance import StationClearance
+
+    teleop_cfg = load_config(REAL_CFG).collection.teleop
+    clearance = teleop_cfg.safety.clearance
+    floor = teleop_cfg.client.tool_floor
+    table_clearance = 0.010  # physrsi_real safety.table_clearance_m
+    assert clearance.tool.length_m == floor.length_m == station.TIP_OFFSET_M
+    assert clearance.min_z_m == floor.min_z_m == pytest.approx(station.TABLE_Z_M + table_clearance)
+    assert clearance.min_arm_distance_m == pytest.approx(0.10)
+    for key in ("axis", "finger_axis", "half_span_m"):
+        assert list(np.ravel(clearance.tool[key])) == list(np.ravel(floor[key])), key
+    # Fingers: URDF joint7 origin y 0.0249 plus 0.044 travel.
+    assert clearance.tool.half_span_m >= 0.0249 + 0.044
+    assert clearance.links == ["link2", "link3", "link4", "link5", "link6"]
     for group in GROUPS:
-        lo, hi = _box(cfg, group)
-        corners = np.array([[a, b, c] for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2])])
-        ws = np.asarray(station.BASE_XYZ_M[group]) + corners @ _ws_from_base(group).T
-        ws_boxes[group] = (ws.min(axis=0), ws.max(axis=0))
-        # A fingertip pointing straight down stays above the table plus clearance.
-        assert lo[2] - station.TIP_OFFSET_M >= station.TABLE_Z_M + 0.010 - 1e-9
-    gap_y = ws_boxes["left_arm"][0][1] - ws_boxes["right_arm"][1][1]
-    assert gap_y - 2 * station.TIP_OFFSET_M >= 0.10  # physrsi_real min_arm_distance_m
+        arm = clearance.arms[group]
+        assert list(arm.base_xyz_m) == list(station.BASE_XYZ_M[group])
+        assert arm.base_yaw_deg == station.BASE_YAW_DEG[group]
+    if ROBODOJO_CONFIG.exists():
+        safety = json.loads(ROBODOJO_CONFIG.read_text())["safety"]
+        assert clearance.tool.length_m == safety["tip_offset_m"]
+        assert clearance.min_z_m == pytest.approx(safety["table_z_m"] + safety["table_clearance_m"])
+        assert clearance.min_arm_distance_m == safety["min_arm_distance_m"]
+    robot = ArxX5()
+    check = StationClearance.from_config(clearance, GROUPS)
+    solver = robot.build_kinematics(
+        dt=1 / 30, initial_qpos_groups=[[*station.home_qpos(g), 0.0] for g in GROUPS]
+    )
+    left, right = check.points(solver, np.asarray(robot.initial_qpos, dtype=np.float64))
+    assert min(left[:, 2].min(), right[:, 2].min()) >= check.min_z_m + 0.05
+    assert np.linalg.norm(left[:, None] - right[None], axis=-1).min() >= 0.30
 
 
 # Simulation only (user, 2026-11-04): the fake stack may relax how fast teleop moves and
-# how loosely it accepts IK; HOME reset, feedback tolerance and the joint margin stay real.
-SIM_RELAXED = {"max_qpos_step", "max_position_error_m", "max_orientation_error_rad",
-               "ik_limit_tolerance_rad"}
+# how loosely it accepts IK; HOME reset, feedback tolerance, clearance and the joint
+# margin stay real.
+SIM_RELAXED = {
+    "max_qpos_step",
+    "max_command_lead_rad",
+    "max_position_error_m",
+    "max_orientation_error_rad",
+}
 
 
-def test_commissioning_step_limits():
+def test_real_teleop_limits():
     safety = load_config(REAL_CFG).collection.teleop.safety
-    assert safety.max_qpos_step <= 0.01 + 1e-12
+    # PhysRSI moves a real arm at most 0.05 rad per joint per step as well.
+    assert safety.max_qpos_step <= 0.05 + 1e-12
     assert safety.reset_max_velocity_rad_s <= 0.15 + 1e-12
-    assert safety.max_position_error_m <= 0.03 + 1e-12
-    assert safety.max_orientation_error_rad <= 0.20 + 1e-12
-    assert safety.ik_limit_tolerance_rad <= 0.02 + 1e-12
+    assert safety.max_position_error_m <= 0.05 + 1e-12
+    assert safety.max_orientation_error_rad <= 0.35 + 1e-12
+    assert safety.command_limit_margin_rad == pytest.approx(5 * np.pi / 180, abs=1e-6)
+    assert safety.clearance.min_arm_distance_m > 0
+    fast = load_config(FAST_CFG).collection.teleop.safety
+    assert fast.max_qpos_step == pytest.approx(0.08)
+    assert fast.max_qpos_step <= 0.1  # CLAUDE.md: a single joint step on the real arm
+    speed_keys = {"max_qpos_step", "max_command_lead_rad"}
+    assert {k: v for k, v in fast.items() if k not in speed_keys} == {
+        k: v for k, v in safety.items() if k not in speed_keys
+    }
+    # The lead bounds how hard a blocked joint pushes: 2026-11-05 the right J1 reached its
+    # 27 Nm limit at 0.22 rad (~123 Nm/rad) and the SDK's stall protection locked the arm.
+    assert safety.max_command_lead_rad == pytest.approx(0.12)
+    assert fast.max_command_lead_rad == pytest.approx(0.16)
+    for limits in (safety, fast):
+        # J1 push of a kept target (lead + hold slack) at least 15% under its limit.
+        held = limits.max_command_lead_rad + teleop._HOLD_LEAD_SLACK_RAD
+        assert held * 123.0 <= 0.85 * 27.0
+        assert limits.max_command_lead_rad >= limits.max_qpos_step  # one full step allowed
+        # Codex round 12: a lead below the margin can leave limit_toward_measured with an
+        # empty range for a joint that sagged out of reach of its last command.
+        assert limits.max_command_lead_rad >= limits.command_limit_margin_rad
     fake = load_config(FAKE_CFG).collection.teleop.safety
     assert set(fake) == set(safety)
     assert {k: v for k, v in fake.items() if k not in SIM_RELAXED} == {
         k: v for k, v in safety.items() if k not in SIM_RELAXED
     }
-    assert safety.command_limit_margin_rad == pytest.approx(5 * np.pi / 180, abs=1e-6)
+    real_client = load_config(REAL_CFG).collection.teleop.client
+    assert real_client.position_scale == 1.0  # follow the hand 1:1
 
 
 def test_reset_from_a_teleop_pose_to_home_is_bounded_and_holds_grippers():
@@ -214,7 +263,9 @@ def test_configured_feedback_tolerance_teleop_behavior(monkeypatch, feedback, ac
     assert runtime.transport.qpos[0] == pytest.approx(feedback)
 
 
-def test_station_cameras_orbbec_high_and_d405_wrists():
+def test_station_cameras_orbbec_high_and_realsense_wrists():
+    """Since 2026-11-05: left wrist D435 261922074923, right wrist D435i 243522074886,
+    both upright (the D405s they replaced had the right one mounted upside down)."""
     from examples.hardware.arx_x5 import camera
 
     specs = camera.default_robodojo_camera_specs(resolution=(640, 480), fps=30, timeout_ms=1000)
@@ -222,13 +273,16 @@ def test_station_cameras_orbbec_high_and_d405_wrists():
     assert [spec.image_key for spec in specs] == list(camera.ARX_X5_CAMERA_KEYS)
     assert isinstance(by_key["cam_high"], camera.OrbbecCameraSpec)
     assert by_key["cam_high"].serial == "CP28563000VV"
-    for key, serial in (("cam_left_wrist", "218622274805"), ("cam_right_wrist", "230322277171")):
+    for key, serial in (("cam_left_wrist", "261922074923"), ("cam_right_wrist", "243522074886")):
         spec = by_key[key]
         assert isinstance(spec, camera.RealSenseCameraSpec)
         assert spec.serial == serial
         assert spec.native_resolution == (848, 480) and spec.resolution == (640, 480)
         assert spec.color_profile is None
-    assert by_key["cam_right_wrist"].rotate_180 and not by_key["cam_left_wrist"].rotate_180
+        assert not spec.rotate_180
+    assert set(station.CAMERA_MODELS) == set(station.CAMERAS)
+    assert station.CAMERA_MODELS["cam_left_wrist"][1:] == ("8086", "0b07")  # D435
+    assert station.CAMERA_MODELS["cam_right_wrist"][1:] == ("8086", "0b3a")  # D435i
     image = np.zeros((480, 848, 3), np.uint8)
     image[0, 0] = 255
     out = camera._finish_image(image, (640, 480), True)

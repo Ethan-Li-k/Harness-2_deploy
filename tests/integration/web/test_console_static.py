@@ -433,7 +433,8 @@ def test_manual_scene_transforms_keep_per_mesh_easing():
 def test_collect_scene_poll_uses_normal_cadence_during_recording():
     html = console_source()
 
-    assert "const COLLECT_SCENE_POLL_MS = 80;" in html
+    assert "const COLLECT_SCENE_POLL_MS = 33;" in html
+    assert "loop(pollScene, 33);" in html
     assert "function scenePollMinIntervalMs()" in html
     assert "S.STATUS.collect.collecting" in html
     assert "now - lastScenePollAt < minInterval" in html

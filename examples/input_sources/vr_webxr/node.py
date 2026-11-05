@@ -923,6 +923,10 @@ class WebXrNode:
             if self._authorized(path):
                 return None
             return HTTPStatus.UNAUTHORIZED, [("Content-Type", "text/plain")], b"Unauthorized\n"
+        if route == "/auth":  # robodojo/preflight.py: is this the running node's token?
+            if self._authorized(path):
+                return HTTPStatus.NO_CONTENT, [("Cache-Control", "no-store")], b""
+            return HTTPStatus.UNAUTHORIZED, [("Content-Type", "text/plain")], b"Unauthorized\n"
         resources = {
             "/": (STATIC_ROOT / "index.html", "text/html; charset=utf-8"),
             "/app.js": (STATIC_ROOT / "app.js", "text/javascript; charset=utf-8"),
@@ -941,6 +945,10 @@ class WebXrNode:
 
     async def _handle_socket(self, socket: WebSocketServerProtocol) -> None:
         if self._socket is not None:
+            logger.info(
+                "WebXR rejected a second headset remote=%s: another headset is connected "
+                "(session=%s)", socket.remote_address, self._session_id,
+            )
             await socket.close(code=1013, reason="another headset is connected")
             return
         self._socket = socket

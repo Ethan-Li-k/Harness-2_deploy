@@ -588,3 +588,24 @@ def test_remote_webxr_without_tls_emits_secure_context_warning(caplog) -> None:
         bridge.close()
 
     assert "HTTPS/WSS" in caplog.text
+
+
+def test_auth_route_checks_the_token_without_opening_a_headset_session() -> None:
+    """robodojo/preflight.py asks /auth whether robodojo/run/vr_token is this node's:
+    '/' serves the page whatever the token, so it cannot tell."""
+    import asyncio
+    from http import HTTPStatus
+
+    node = object.__new__(WebXrNode)
+    node.token = "good-token"
+    node._socket = None
+
+    def ask(path):
+        return asyncio.run(node._process_request(path, None))
+
+    assert ask("/auth?token=good-token")[0] == HTTPStatus.NO_CONTENT
+    assert ask("/auth?token=bad")[0] == HTTPStatus.UNAUTHORIZED
+    assert ask("/auth")[0] == HTTPStatus.UNAUTHORIZED
+    assert ask("/ws?token=bad")[0] == HTTPStatus.UNAUTHORIZED
+    assert ask("/ws?token=good-token") is None  # the WebSocket handshake goes on
+    assert node._socket is None

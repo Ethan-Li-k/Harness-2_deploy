@@ -4,6 +4,41 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
+// Software WebGL (llvmpipe / SwiftShader, e.g. a desktop without a working GPU
+// driver) renders on the CPU: 4x MSAA at 2x pixel ratio with a frame every vsync
+// kept Firefox at ~3.3 cores on the Robodojo PC and made the live arm view lag
+// (2026-11-04). There, render without MSAA at 1x and at most ~30 fps (the teleop
+// rate). Both canvases also render only when something changed.
+function detectSoftwareGL() {
+  try {
+    const probe = document.createElement("canvas");
+    const gl = probe.getContext("webgl2") || probe.getContext("webgl");
+    if (!gl) return false;
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
+    const lose = gl.getExtension("WEBGL_lose_context");
+    if (lose) lose.loseContext();
+    return /llvmpipe|softpipe|lavapipe|swiftshader|software/i.test(name);
+  } catch {
+    return false;
+  }
+}
+const SOFTWARE_GL = detectSoftwareGL();
+const SOFTWARE_FRAME_MS = 1000 / 30 - 4;   // vsync jitter: still every 2nd 60 Hz frame
+
+function createRenderer(canvas) {
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: !SOFTWARE_GL });
+  renderer.setPixelRatio(SOFTWARE_GL ? 1 : Math.min(window.devicePixelRatio, 2));
+  return renderer;
+}
+
+// Render-on-demand gate shared by both canvases: skip hidden canvases and, on
+// software GL, frames closer than SOFTWARE_FRAME_MS to the previous one.
+function frameDue(canvas, lastRenderAt, now) {
+  if (!canvas.clientWidth || !canvas.clientHeight) return false;
+  return !SOFTWARE_GL || now - lastRenderAt >= SOFTWARE_FRAME_MS;
+}
+
 // Self-rendered URDF canvas — mirrors viser's "geometry once + transform stream":
 // load each geometry payload once into a mesh per arm, then each frame apply the
 // backend's 4x4 world matrices (computed by yourdfpy) straight onto the meshes.
@@ -21,8 +56,7 @@ const Scene3D = (() => {
   let ghostVisible = false;
 
   function init() {
-    renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer = createRenderer(canvas);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
@@ -37,6 +71,7 @@ const Scene3D = (() => {
     controls.target.set(0, 0, 0.2);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
+    controls.addEventListener("change", invalidate);
 
     // Hemisphere fill (sky/ground) for soft ambient gradient + a strong key and a
     // gentle rim, so the grey arm reads as shaped metal instead of a flat silhouette.
@@ -64,41 +99,75 @@ const Scene3D = (() => {
     renderer.setSize(r.width, r.height, false);
     camera.aspect = r.width / Math.max(r.height, 1);
     camera.updateProjectionMatrix();
+    invalidate();
   }
 
   // Smoothing time constant (seconds). Each render frame the meshes ease toward
-  // the latest polled pose by alpha = 1 - exp(-dt/TAU), so sparse 120ms scene
-  // updates become continuous 60fps motion. Smaller = snappier, larger = floatier.
-  const SMOOTH_TAU = 0.06;
+  // the latest polled pose by alpha = 1 - exp(-dt/TAU), so ~30 Hz scene updates
+  // become continuous motion. The view trails the arm by about TAU, so keep it
+  // near one poll period (0.06 s with the old 80 ms poll looked ~0.2 s late).
+  const SMOOTH_TAU = 0.03;
+  // Eased meshes this close to their target snap onto it and stop requesting frames.
+  const SETTLED_POSITION_SQ = 1e-10;   // (0.01 mm)^2
+  const SETTLED_QUAT_DOT = 1 - 1e-9;   // ~0.005 deg (targets are normalized)
   let _lastFrame = performance.now();
+  let _lastRender = -Infinity;
+  let dirty = true;
 
+  function invalidate() { dirty = true; }
+
+  function settled(mesh, u) {
+    return mesh.position.distanceToSquared(u.tPos) < SETTLED_POSITION_SQ
+      && Math.abs(mesh.quaternion.dot(u.tQuat)) > SETTLED_QUAT_DOT
+      && mesh.scale.distanceToSquared(u.tScale) < SETTLED_POSITION_SQ;
+  }
+
+  // Returns whether any mesh still has to move.
   function easeLayer(layer, alpha) {
+    let moving = false;
     for (const arm of armNames) {
       const armMeshes = layer[arm]; if (!armMeshes) continue;
       for (const name in armMeshes) {
         const mesh = armMeshes[name];
         const u = mesh.userData;
-        if (!u.tPos) continue;
+        if (!u.tPos || u.settled) continue;
         mesh.position.lerp(u.tPos, alpha);
         mesh.quaternion.slerp(u.tQuat, alpha);
         mesh.scale.copy(u.tScale);
+        mesh.quaternion.normalize();
+        if (settled(mesh, u)) {
+          // Snapping still moves the mesh a hair: draw that last frame too.
+          mesh.position.copy(u.tPos);
+          mesh.quaternion.copy(u.tQuat);
+          u.settled = true;
+          invalidate();
+        } else {
+          moving = true;
+        }
         mesh.matrix.compose(mesh.position, mesh.quaternion, mesh.scale);
         mesh.matrixWorldNeedsUpdate = true;
       }
     }
+    return moving;
   }
 
   function animate() {
     requestAnimationFrame(animate);
     const now = performance.now();
+    if (!frameDue(canvas, _lastRender, now)) return;
     const dt = Math.min((now - _lastFrame) / 1000, 0.1);
     _lastFrame = now;
+    let moving = false;
     if (ready) {
       const alpha = 1 - Math.exp(-dt / SMOOTH_TAU);
-      easeLayer(meshes, alpha);
-      if (ghostVisible) easeLayer(ghostMeshes, alpha);
+      moving = easeLayer(meshes, alpha);
+      if (ghostVisible) moving = easeLayer(ghostMeshes, alpha) || moving;
     }
-    controls.update();
+    // update() returns true while damping still moves the camera.
+    if (controls.update()) moving = true;
+    if (!dirty && !moving) return;
+    dirty = false;
+    _lastRender = now;
     renderer.render(scene, camera);
   }
 
@@ -182,6 +251,7 @@ const Scene3D = (() => {
       }
     }
     ready = true;
+    invalidate();
     document.getElementById("canvas-empty").style.display = "none";
   }
 
@@ -220,6 +290,15 @@ const Scene3D = (() => {
     return u;
   }
 
+  // After a new target is written: wake the eased mesh only if the target moved,
+  // so a still arm polled at 30 Hz does not keep re-rendering.
+  function retarget(mesh, u) {
+    if (!settled(mesh, u)) {
+      u.settled = false;
+      invalidate();
+    }
+  }
+
   function seedMeshTarget(mesh, u) {
     if (!u.seeded) {
       // First sample: jump straight there so we don't ease in from the origin.
@@ -229,21 +308,25 @@ const Scene3D = (() => {
       mesh.matrix.compose(mesh.position, mesh.quaternion, mesh.scale);
       mesh.matrixWorldNeedsUpdate = true;
       u.seeded = true;
+      invalidate();
     }
   }
 
   function setMeshTarget(mesh, immediate = false) {
     const u = ensureMeshTarget(mesh);
     _m4.decompose(u.tPos, u.tQuat, u.tScale);
+    u.tQuat.normalize();   // float32 transforms decompose to slightly non-unit quaternions
     if (immediate) {
       mesh.position.copy(u.tPos);
       mesh.quaternion.copy(u.tQuat);
       mesh.scale.copy(u.tScale);
       mesh.matrix.compose(mesh.position, mesh.quaternion, mesh.scale);
       mesh.matrixWorldNeedsUpdate = true;
+      invalidate();
     } else {
       seedMeshTarget(mesh, u);
     }
+    retarget(mesh, u);
   }
 
   function setMeshInterpolatedTarget(mesh, floats, o0, o1, a, immediate = false) {
@@ -253,7 +336,10 @@ const Scene3D = (() => {
     _m4.decompose(_p0, _q0, _s0);
     _m4Next.decompose(_p1, _q1, _s1);
     u.tPos.copy(_p0).lerp(_p1, a);
+    _q0.normalize();
+    _q1.normalize();
     u.tQuat.copy(_q0).slerp(_q1, a);
+    u.tQuat.normalize();
     u.tScale.copy(_s0).lerp(_s1, a);
     if (immediate) {
       mesh.position.copy(u.tPos);
@@ -261,9 +347,11 @@ const Scene3D = (() => {
       mesh.scale.copy(u.tScale);
       mesh.matrix.compose(mesh.position, mesh.quaternion, mesh.scale);
       mesh.matrixWorldNeedsUpdate = true;
+      invalidate();
     } else {
       seedMeshTarget(mesh, u);
     }
+    retarget(mesh, u);
   }
 
   function applyLayer(layer, arms) {
@@ -342,6 +430,7 @@ const Scene3D = (() => {
     camera.far = dist * 200;
     camera.updateProjectionMatrix();
     controls.update();
+    invalidate();
   }
 
   // Poll handler: applies the latest per-mesh world transforms onto the solid arms.
@@ -361,6 +450,7 @@ const Scene3D = (() => {
   }
 
   function setGhostVisible(on) {
+    if (on !== ghostVisible) invalidate();
     ghostVisible = on;
     for (const arm of armNames) {
       const g = ghostMeshes[arm]; if (!g) continue;
@@ -406,15 +496,17 @@ const ReplayScene = (() => {
   const _rp0 = new THREE.Vector3(), _rp1 = new THREE.Vector3();
   const _rq0 = new THREE.Quaternion(), _rq1 = new THREE.Quaternion();
   const _rs0 = new THREE.Vector3(), _rs1 = new THREE.Vector3();
+  let dirty = true;
+  let lastRender = -Infinity;
   function init() {
     canvas = document.getElementById("rt-gl");
-    renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer = createRenderer(canvas);
     scene = new THREE.Scene(); scene.background = new THREE.Color(0xffffff);
     camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
     camera.up.set(0, 0, 1); camera.position.set(0.9, -0.9, 0.7);
     controls = new OrbitControls(camera, renderer.domElement);
     controls.target.set(0, 0, 0.2); controls.enableDamping = true; controls.dampingFactor = 0.08;
+    controls.addEventListener("change", () => { dirty = true; });
     scene.add(new THREE.AmbientLight(0xffffff, 0.65));
     const k = new THREE.DirectionalLight(0xffffff, 1.1); k.position.set(1, -1, 2); scene.add(k);
     const f = new THREE.DirectionalLight(0xffffff, 0.4); f.position.set(-1, 1, 1); scene.add(f);
@@ -428,8 +520,18 @@ const ReplayScene = (() => {
     const r = canvas.parentElement.getBoundingClientRect();
     renderer.setSize(r.width, r.height, false);
     camera.aspect = r.width / Math.max(r.height, 1); camera.updateProjectionMatrix();
+    dirty = true;
   }
-  function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); }
+  function loop() {
+    requestAnimationFrame(loop);
+    const now = performance.now();
+    if (!frameDue(canvas, lastRender, now)) return;
+    const moving = controls.update();
+    if (!dirty && !moving) return;
+    dirty = false;
+    lastRender = now;
+    renderer.render(scene, camera);
+  }
   function decodeMesh(buffer) {
     const v = new DataView(buffer);
     const magic = Array.from({ length: 8 }, (_, i) => String.fromCharCode(v.getUint8(i))).join("");
@@ -475,7 +577,7 @@ const ReplayScene = (() => {
         mesh.matrixAutoUpdate = false; meshes[arm][m.name] = mesh; scene.add(mesh);
       }
     }
-    ready = true; loading = false; requestAnimationFrame(resize);
+    ready = true; loading = false; dirty = true; requestAnimationFrame(resize);
     return true;
   }
   const _m4 = new THREE.Matrix4();
@@ -502,6 +604,7 @@ const ReplayScene = (() => {
         mesh.matrixWorldNeedsUpdate = true;
       }
     }
+    dirty = true;
   }
 
   function transformKey(episodeIndex, model) {
@@ -616,6 +719,7 @@ const ReplayScene = (() => {
       }
       mesh.matrixWorldNeedsUpdate = true;
     }
+    dirty = true;
     return true;
   }
 

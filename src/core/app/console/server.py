@@ -2868,6 +2868,33 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
             return None
         return dataset_dir
 
+    def _post_collect_annotation(self, body: dict) -> None:
+        """Operator annotation of one saved collection episode (COLLECT has no
+        stage/success/giver fields): written as its own JSON file,
+        ``<dataset>/meta/annotations/episode_XXXXXX.json``, overwritten on resubmit."""
+        dataset_dir = self._active_collection_dataset(body)
+        if dataset_dir is None:
+            return
+        record, error = collection_annotation_record(body)
+        if error:
+            self._send_json(400, {"ok": False, "error": error})
+            return
+        episode = record["episode_index"]
+        if not (dataset_dir / "data" / "chunk-000" / f"episode_{episode:06d}.parquet").exists():
+            self._send_json(409, {"ok": False, "error": "collection episode is not saved"})
+            return
+        record["task"] = str(body.get("task", ""))
+        record["dataset"] = str(body.get("dataset", "")).strip()
+        record["annotated_at"] = _dt.datetime.now().isoformat(timespec="seconds")
+        path = collection_annotation_path(dataset_dir, episode)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        self._send_json(
+            200, {"ok": True, "episode": episode, "path": str(path.relative_to(dataset_dir))}
+        )
+
     def _requested_dataset_format(self, body: dict) -> str | None:
         dataset_format = body.get("dataset_format")
         if not isinstance(dataset_format, str) or not dataset_format:
@@ -3133,6 +3160,7 @@ _POST_ROUTES = {
     "/api/inspect_dataset": ConsoleRequestHandler._post_inspect_dataset,
     "/api/qc_mark": ConsoleRequestHandler._post_qc_mark,
     "/api/collect_qc_mark": ConsoleRequestHandler._post_collect_qc_mark,
+    "/api/collect_annotation": ConsoleRequestHandler._post_collect_annotation,
     "/api/collect_quality_export": ConsoleRequestHandler._post_collect_quality_export,
     "/api/collect_quality_upload": ConsoleRequestHandler._post_collect_quality_upload,
     "/api/annotate": ConsoleRequestHandler._post_annotate,
@@ -3156,6 +3184,44 @@ _POST_ROUTES = {
     "/api/eval_start": ConsoleRequestHandler._eval_start,
     "/api/score": ConsoleRequestHandler._eval_score,
 }
+
+
+def collection_annotation_path(dataset_dir: Path, episode_index: int) -> Path:
+    return Path(dataset_dir) / "meta" / "annotations" / f"episode_{int(episode_index):06d}.json"
+
+
+def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
+    """Validate an annotation request: episode (int >= 0), stage_id (int), success
+    (bool), giver (non-empty text), optional note. Returns (record, error)."""
+    try:
+        episode = int(str(body.get("episode", "")).strip())
+    except ValueError:
+        return {}, "episode must be an integer"
+    if episode < 0:
+        return {}, "episode must be >= 0"
+    stage = body.get("stage_id")
+    if isinstance(stage, bool):
+        return {}, "stage_id must be an integer"
+    try:
+        stage_id = int(str(stage).strip())
+    except ValueError:
+        return {}, "stage_id must be an integer"
+    success = body.get("success")
+    if not isinstance(success, bool):
+        return {}, "success must be true or false"
+    giver = str(body.get("giver", "") or "").strip()
+    if not giver:
+        return {}, "giver is required"
+    record: dict[str, Any] = {
+        "episode_index": episode,
+        "stage_id": stage_id,
+        "success": success,
+        "giver": giver,
+    }
+    note = str(body.get("note", "") or "").strip()
+    if note:
+        record["note"] = note
+    return record, ""
 
 
 def build_console_context(

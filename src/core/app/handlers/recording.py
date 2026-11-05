@@ -1098,6 +1098,7 @@ def rollback_rollout_intervention(
         consume_motion_interrupt,
         poll_motion_commands,
         publish_action,
+        refuse_real_motion_on_fault,
     )
     from core.app.handlers.imaging import build_linear_trajectory
 
@@ -1115,9 +1116,13 @@ def rollback_rollout_intervention(
             consume_motion_interrupt(session, SessionStatus.READY)
             session.last_error = "Intervention rollback interrupted"
             return False
-        if runtime.transport.has_sim_publishers():
+        if refuse_real_motion_on_fault(runtime, session, "Intervention rollback"):
+            return False
+        if not publish_action(runtime, action, target="real"):
+            refuse_real_motion_on_fault(runtime, session, "Intervention rollback")
+            return False
+        if runtime.transport.has_sim_publishers():  # mirrors only what the arm got
             publish_action(runtime, action, target="sim")
-        publish_action(runtime, action, target="real")
         session.sim_preview_qpos = np.asarray(action, dtype=np.float32).copy()
         rate.sleep()
     return True

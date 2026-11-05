@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from teleop_client.base import TeleopClient
+from teleop_client.base import TeleopClient, ToolFloor
 from teleop_client.vr.client import VrTeleopClient
 from teleop_client.vr.retarget import WORKSPACE_MODES
 
@@ -43,6 +43,11 @@ def _positive(value: object, field: str) -> float:
     if parsed <= 0.0:
         raise ValueError(f"{field} must be positive")
     return parsed
+
+
+def _tool_floor(value: object, field: str) -> dict[str, object] | None:
+    floor = ToolFloor.from_config(value, field)
+    return None if floor is None else dataclasses.asdict(floor)
 
 
 def _filter_alpha(value: object, field: str) -> float:
@@ -148,6 +153,7 @@ def _parse_client_config(
     shared_workspace_mode = config.get("workspace_mode", "reject")
     # clamp mode: how far outside the box an engagement may anchor (then starts on it).
     shared_anchor_tolerance = config.get("workspace_anchor_tolerance_m", 0.0)
+    shared_tool_floor = config.get("tool_floor")
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -181,6 +187,9 @@ def _parse_client_config(
                 "workspace": _workspace(raw.get("workspace"), f"{field}.workspace"),
                 "workspace_mode": _workspace_mode(
                     raw.get("workspace_mode", shared_workspace_mode), f"{field}.workspace_mode"
+                ),
+                "tool_floor": _tool_floor(
+                    raw.get("tool_floor", shared_tool_floor), f"{field}.tool_floor"
                 ),
                 "workspace_anchor_tolerance_m": _non_negative(
                     raw.get("workspace_anchor_tolerance_m", shared_anchor_tolerance),

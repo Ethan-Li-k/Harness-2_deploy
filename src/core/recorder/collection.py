@@ -521,6 +521,7 @@ class CollectionEpisodeWriter:
         columns_packed = time.perf_counter()
 
         job.global_index = global_index
+        job.collection_hardware = self._hardware_rows()
         job.collection_columns = columns
         job.collection_episode_row = row
         job.videos = videos
@@ -536,6 +537,39 @@ class CollectionEpisodeWriter:
             (columns_packed - video_prepared) * 1000.0,
             (columns_packed - started) * 1000.0,
         )
+
+    def _hardware_rows(self) -> dict[str, list[Any]] | None:
+        """Raw ``extra_state`` readings within the aligned episode, one row per hardware
+        frame (``capture_time`` matches the data table's ``capture_time`` clock). Joint
+        velocity is not measured by the X5 SDK: derive it from qpos differences."""
+        from transport.zmq import EXTRA_STATE_PREFIX
+
+        series = {
+            key[len(EXTRA_STATE_PREFIX) :]: samples
+            for key, samples in self._raw_batch.vectors.items()
+            if key.startswith(EXTRA_STATE_PREFIX) and samples
+        }
+        if not series:
+            return None
+        report = self._alignment_report
+        start = None if report is None else report.grid_start
+        end = None if report is None else report.grid_end
+        by_time: dict[float, dict[str, list[float]]] = {}
+        for name, samples in series.items():
+            for sample in samples:
+                t = float(sample.timestamp)
+                if (start is not None and t < start) or (end is not None and t > end):
+                    continue
+                by_time.setdefault(t, {})[name] = (
+                    np.asarray(sample.value, dtype=np.float32).reshape(-1).tolist()
+                )
+        if not by_time:
+            return None
+        times = sorted(by_time)
+        rows: dict[str, list[Any]] = {"capture_time": times}
+        for name in sorted(series):
+            rows[name] = [by_time[t].get(name) for t in times]
+        return rows
 
     def _alignment_failure_detail(self) -> str:
         issues = []

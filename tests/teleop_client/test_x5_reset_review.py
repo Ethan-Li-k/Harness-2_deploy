@@ -25,6 +25,7 @@ def reset_fixture(monkeypatch):
     actions=[]
     def publish(_config, _runtime, action):
         actions.append(np.asarray(action).copy())
+        return True  # published (False: dropped by the hardware-fault interlock)
     monkeypatch.setattr(control, 'publish_real_action_with_preview', publish)
     for name in ['end_episode','reset_session_progress','reset_infer_strategy','reset_ik_solver']:
         monkeypatch.setattr(control,name,lambda *_: None)

@@ -38,6 +38,11 @@ class ArxX5(Robot):
 
     URDF = Path(__file__).resolve().parent / "assets" / "X5A" / "urdf" / "X5A.urdf"
     ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
+    # Six joints for a six-DoF pose: there is no null space for the rest cost to act
+    # in, so the PyRoki default (1.0 vs. pos 50 / ori 10) traded tracking for staying
+    # near the seed pose: ~2 cm / 6 deg off target per rad away from it (2026-11-04
+    # Robodojo teleop "does not follow"). Keep it only as a tiny regularizer.
+    IK_SOLVER_OPTIONS = {"reg_weight": 0.01}
     JOINT_NAMES = (*ARM_JOINTS, "gripper")
     # Robodojo software zero (station.HOME_Q_DEG): folded pose with J1 = +/-90 deg so
     # both arms face the workstation front. HOME preserves live grippers separately.
@@ -110,5 +115,6 @@ class ArxX5(Robot):
         return pyroki_arms(
             self.URDF,
             [{"joints": self.ARM_JOINTS, "eef_link": "link6", "reference_frame": "base_link"}] * 2,
+            solver_options=self.IK_SOLVER_OPTIONS,
             **kwargs,
         )

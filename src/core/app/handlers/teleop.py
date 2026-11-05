@@ -5,8 +5,9 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import numpy as np
 
@@ -14,6 +15,7 @@ from core.app.collection_capture import stop_collection_capture
 from core.app.state import OutputTarget, RuntimeState, SessionMode, SessionState, SessionStatus
 from core.config import ConfigDict
 from robots.safety import (validate_joint_positions, bounded_feedback, project_teleop_command,
+                           limit_toward_measured, clip_to_limits,
     DEFAULT_TELEOP_MAX_QPOS_STEP, DEFAULT_FEEDBACK_TOLERANCE_RAD)
 from teleop_client import build_client
 from teleop_client.base import (
@@ -26,10 +28,24 @@ from teleop_client.base import (
     TeleopResultKind,
 )
 
+from core.app.handlers.clearance import StationClearance
+
 logger = logging.getLogger(__name__)
 
-# Teleop faults can repeat at the control rate; log at most one per interval.
+# Teleop faults can repeat at the control rate: log each kind of fault at most once
+# per interval. The kind is the message with its numeric values (decimal, exponent,
+# hex addresses) masked and whitespace dropped (numpy array padding), plus the
+# exception types, so a changing IK error value is one kind; digits inside names such
+# as joint5 are kept. Whatever still varies per tick is capped by a budget of
+# warnings per interval across all kinds: faults over budget are aggregated and
+# logged as one summary line (every kind with its count) once the interval ends.
 _FAULT_LOG_INTERVAL_S = 1.0
+_FAULT_LOG_BUDGET = 5
+_FAULT_KINDS_MAX = 64
+_FAULT_NUMBER = re.compile(
+    r"(?<![A-Za-z_\d])[-+]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)"
+)
+_WHITESPACE = re.compile(r"\s+")
 
 TELEOP_CONTROL_SOURCE_TRANSPORT = "transport"
 TELEOP_CONTROL_SOURCE_CLIENT = "client"
@@ -65,12 +81,48 @@ class TeleopExecutionState:
     command_limit_margin_rad: float = 0.0
     max_position_error_m: float = 0.08
     max_orientation_error_rad: float = 0.35
+    # Independent of the client: table height and arm-to-arm distance of every command.
+    clearance: StationClearance | None = None
+    # How far a joint command may run ahead of the measured joint (0 = unbounded): an
+    # arm that trails (or is blocked) does not build up a growing command error.
+    max_command_lead_rad: float = 0.0
+    # Once-per-second follow summary in the log: is the arm limited by the step cap,
+    # the lead cap, or its own lag? (See _note_follow.)
+    follow_window_start: float = float("-inf")
+    follow_ticks: int = 0
+    follow_step_capped: int = 0
+    follow_lead_capped: int = 0
+    follow_max_lead_rad: float = 0.0
+    follow_max_lead_joint: int = 0
+    follow_max_tick_ms: float = 0.0
+    follow_tick_step_capped: bool = False
+    follow_tick_lead_capped: bool = False
+    # Per arm: stopped at its measured pose; takes no new command until the operator
+    # engages it again. Set only once the stop is published (``_publish_action``).
+    halted: list[bool] = dataclasses.field(default_factory=list)
+    arm_engaged: list[bool] = dataclasses.field(default_factory=list)
+    # Why every arm was stopped: nothing is published until ARM goes off and on.
+    halted_all: str = ""
+    # A hardware fault was reported in this activation: like ``halted_all``, but only
+    # activation/deactivation clear it (``_sync_stop_state`` does not), so a stop that
+    # published nothing still holds after the fault clears.
+    fault_latched: str = ""
+    # The fault stop has not been published yet (no feedback, a publish error): retried.
+    fault_stop_pending: bool = False
+    # What the last ``_gate_command`` asks for, if its vector gets published.
+    gate_halts: list[bool] = dataclasses.field(default_factory=list)
+    gate_halted_all: str = ""
     gripper_min: float = 0.0
     gripper_max: float = 1.0
     # Arms held last tick because their target was out of reach; the next poll asks
     # the client to re-anchor them (TeleopContext.rebase_arms).
     rebase_arms: tuple[bool, ...] = ()
-    fault_logged_at: float | None = None
+    fault_logged_at: dict[str, float] = dataclasses.field(default_factory=dict)
+    fault_window_start: float = float("-inf")
+    fault_window_logged: int = 0
+    # Over-budget faults of the current window: kind -> (latest text, count).
+    faults_pending: dict[str, tuple[str, int]] = dataclasses.field(default_factory=dict)
+    faults_pending_dropped: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -117,7 +169,13 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
         command_limit_margin_rad=float(safety.get("command_limit_margin_rad", 0.0)),
         max_position_error_m=float(safety.get("max_position_error_m", 0.08)),
         max_orientation_error_rad=float(safety.get("max_orientation_error_rad", 0.35)),
+        clearance=StationClearance.from_config(
+            safety.get("clearance"), tuple(group.name for group in runtime.robot.arm_groups)
+        ),
+        max_command_lead_rad=float(safety.get("max_command_lead_rad", 0.0)),
     )
+    if not np.isfinite(state.max_command_lead_rad) or state.max_command_lead_rad < 0:
+        raise ValueError("max_command_lead_rad must be finite and non-negative")
     for name in ("max_qpos_step", "max_position_error_m", "max_orientation_error_rad"):
         value = getattr(state, name)
         if not np.isfinite(value) or value <= 0:
@@ -243,6 +301,16 @@ def prewarm_teleop_ik(config: ConfigDict, runtime: RuntimeState) -> bool:
         tracked_eef = forward_canonical_eef(config, runtime, solved_qpos).reshape(-1)[:expected_eef]
         if tracked_eef.shape != (expected_eef,) or not np.all(np.isfinite(tracked_eef)):
             raise TeleopExecutionError("teleop IK prewarm returned invalid FK")
+        if state.clearance is not None:  # its batched FK compiles once too
+            from core.app.handlers.io import ensure_ik_solver
+
+            state.clearance.violations(
+                ensure_ik_solver(config, runtime),
+                seed_qpos,
+                seed_qpos,
+                _arm_joint_indices(runtime),
+                previous=seed_qpos,
+            )
     except Exception as error:
         logger.warning("Teleop IK prewarm deferred: %s", error)
         return False
@@ -315,6 +383,8 @@ def activate_teleop(config: ConfigDict, runtime: RuntimeState, session: SessionS
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.fault_latched = ""
+    state.fault_stop_pending = False
     state.rebase_arms = ()
     state.last_fault = ""
     runtime.collection_teleop_active = True
@@ -333,6 +403,8 @@ def reset_teleop(runtime: RuntimeState, *, require_neutral: bool = False) -> Non
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.fault_latched = ""
+    state.fault_stop_pending = False
     state.rebase_arms = ()
     state.last_fault = ""
     client = getattr(runtime, "teleop_client", None)
@@ -355,6 +427,8 @@ def _cleanup_teleop(
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.fault_latched = ""
+    state.fault_stop_pending = False
     state.rebase_arms = ()
     client = getattr(runtime, "teleop_client", None)
     errors: list[Exception] = []
@@ -505,6 +579,14 @@ def _apply_grippers(
     return result
 
 
+_FOLLOW_CAPPED_RAD = 1e-4
+_FOLLOW_LOG_INTERVAL_S = 1.0
+# Encoder noise: a re-checked hold moving a target by less than this is not published.
+_HOLD_DEADBAND_RAD = 0.005
+# An arm decelerating at the lead may read a little past it without being blocked.
+_HOLD_LEAD_SLACK_RAD = 0.02
+
+
 def _freeze_inactive_arm_joints(
     runtime: RuntimeState,
     action: np.ndarray,
@@ -533,14 +615,104 @@ def _arm_names(runtime: RuntimeState) -> tuple[str, ...]:
     return tuple(group.name for group in runtime.robot.arm_groups)
 
 
-def _report_fault(state: TeleopExecutionState, message: str, now: float) -> None:
-    """Record a teleop fault for the status API and log it, rate-limited."""
+def _error_types(error: BaseException) -> str:
+    """Name the exception and its causes, e.g. TeleopExecutionError<-ValueError.
+
+    Follows ``__cause__``, or the implicit ``__context__`` unless suppressed."""
+    names: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen and len(names) < 4:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        if current.__cause__ is not None:
+            current = current.__cause__
+        else:
+            current = None if current.__suppress_context__ else current.__context__
+    return "<-".join(names)
+
+
+def _describe_error(error: BaseException) -> str:
+    """Text for a fault; never raises (a broken __str__ must not stop the loop)."""
+    for describe in (str, repr):
+        try:
+            text = describe(error)
+        except Exception:
+            continue
+        if text:
+            return text
+    return f"<unprintable {type(error).__name__}>"
+
+
+def _flush_fault_window(state: TeleopExecutionState, now: float) -> None:
+    """Start a new log window once the interval has passed, first logging one summary
+    of the faults aggregated over budget in the old window. Called every active tick."""
+    if now - state.fault_window_start < _FAULT_LOG_INTERVAL_S:
+        return
+    pending, dropped = state.faults_pending, state.faults_pending_dropped
+    # Advance the window first: a failing logger must not stall the control loop.
+    state.faults_pending = {}
+    state.faults_pending_dropped = 0
+    state.fault_window_start = now
+    state.fault_window_logged = 0
+    if not pending and not dropped:
+        return
+    for kind in pending:
+        _mark_fault_logged(state, kind, now)
+    summary = "; ".join(f"{text} (x{count})" for text, count in pending.values())
+    if dropped:
+        summary += f"; {dropped} more of other kinds"
+    try:
+        logger.warning("Teleop faults over the log budget: %s", summary)
+    except Exception:
+        pass
+
+
+def _mark_fault_logged(state: TeleopExecutionState, kind: str, now: float) -> None:
+    logged = state.fault_logged_at
+    if kind not in logged and len(logged) >= _FAULT_KINDS_MAX:
+        # Evict expired kinds only, so a recent kind keeps its throttle; if all are
+        # recent, the oldest goes.
+        for stale in [k for k, t in logged.items() if now - t >= _FAULT_LOG_INTERVAL_S]:
+            del logged[stale]
+        if len(logged) >= _FAULT_KINDS_MAX:
+            del logged[min(logged, key=logged.__getitem__)]
+    logged[kind] = now
+
+
+def _report_fault(
+    state: TeleopExecutionState,
+    message: str,
+    now: float,
+    *,
+    label: str = "Teleop",
+    error_type: str = "",
+) -> None:
+    """Record a teleop fault for the status API and log it, rate-limited per kind."""
     state.last_fault = message
+    _flush_fault_window(state, now)
     if not message:
         return
-    if state.fault_logged_at is None or now - state.fault_logged_at >= _FAULT_LOG_INTERVAL_S:
-        logger.warning("Teleop: %s", message)
-        state.fault_logged_at = now
+    masked = _WHITESPACE.sub("", _FAULT_NUMBER.sub("#", message))
+    kind = f"{label} [{error_type}]: {masked}"
+    logged_at = state.fault_logged_at.get(kind)
+    if logged_at is not None and now - logged_at < _FAULT_LOG_INTERVAL_S:
+        return
+    if state.fault_window_logged >= _FAULT_LOG_BUDGET:
+        pending = state.faults_pending
+        if kind in pending:
+            pending[kind] = (f"{label}: {message}", pending[kind][1] + 1)
+        elif len(pending) < _FAULT_KINDS_MAX:
+            pending[kind] = (f"{label}: {message}", 1)
+        else:
+            state.faults_pending_dropped += 1
+        return
+    _mark_fault_logged(state, kind, now)
+    state.fault_window_logged += 1
+    try:
+        logger.warning("%s: %s", label, message)
+    except Exception:
+        pass  # a broken log handler must never cost a published action
 
 
 def _solve_eef_command(
@@ -549,14 +721,17 @@ def _solve_eef_command(
     state: TeleopExecutionState,
     command: CanonicalEefCommand,
     current_qpos: np.ndarray,
+    raw_qpos: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, str]:
     """Return (qpos to publish or None, why some active arm is held).
 
     Each arm is checked on its own: an arm whose IK solution is out of reach (joint
     overshoot past the tolerance, or a projected pose too far from the target) keeps
     its last command while the other arm still moves. Held arms are flagged in
-    ``state.rebase_arms`` so the client re-anchors them on the next tick.
+    ``state.rebase_arms`` so the client re-anchors them on the next tick. The final
+    vector, held arms included, then goes through ``_gate_command``.
     """
+    raw_qpos = current_qpos if raw_qpos is None else raw_qpos
     target = np.asarray(command.value, dtype=np.float32).reshape(-1)
     names = _arm_names(runtime)
     expected = 8 * len(names)
@@ -566,10 +741,22 @@ def _solve_eef_command(
         )
     if command.active_arms and len(command.active_arms) != len(names):
         raise TeleopExecutionError("teleop active-arm mask has invalid length")
-    active = command.active_arms or tuple(True for _ in names)
+    engaged = tuple(bool(on) for on in (command.active_arms or tuple(True for _ in names)))
+    _sync_stop_state(state, len(names))
+    for index, on in enumerate(engaged):
+        if on and not state.arm_engaged[index]:
+            state.halted[index] = False  # the operator engaged it again
+    state.arm_engaged = list(engaged)
+    # Held arms get re-anchored, so a stopped arm does not jump when it resumes.
+    active = tuple(on and not state.halted[i] for i, on in enumerate(engaged))
     previous = current_qpos if state.last_safe_qpos is None else state.last_safe_qpos
     if not any(active):
-        return _apply_grippers(runtime, state, previous, target), ""
+        idle = _apply_grippers(runtime, state, previous, target)
+        action, _, notes, _ = _gate_command(
+            config, runtime, state, idle, previous, raw_qpos, current_qpos, [False] * len(names)
+        )
+        state.rebase_arms = engaged if any(engaged) else ()
+        return action, "; ".join(notes)
     try:
         solved = solve_canonical_eef(config, runtime, target, seed_qpos=current_qpos)
     except Exception as error:
@@ -590,6 +777,8 @@ def _solve_eef_command(
                 solver_tolerance=state.ik_limit_tolerance_rad,
                 margin=state.command_limit_margin_rad,
                 groups=(name,),
+                reference=previous,
+                measured=raw_qpos,
             ).astype(np.float32)
         except ValueError as error:
             moving[arm_index] = False
@@ -618,14 +807,371 @@ def _solve_eef_command(
             elif orientation_error > state.max_orientation_error_rad:
                 moving[arm_index] = False
                 holds.append(f"{name} held: IK orientation error {orientation_error:.4f} rad")
-    held = tuple(bool(a) and not m for a, m in zip(active, moving, strict=True))
+    if any(moving):
+        solved = _freeze_inactive_arm_joints(runtime, solved, previous, tuple(moving))
+        candidate = _limit_qpos(runtime, state, solved, previous)
+        state.follow_tick_step_capped = _joints_differ(runtime, solved, candidate)
+    else:
+        candidate = np.asarray(previous, dtype=np.float32).copy()
+    action, moving, notes, must_publish = _gate_command(
+        config, runtime, state, candidate, previous, raw_qpos, current_qpos, moving
+    )
+    holds.extend(notes)
+    held = tuple(on and not m for on, m in zip(engaged, moving, strict=True))
     state.rebase_arms = held if any(held) else ()
     note = "; ".join(holds)
-    if not any(moving):
-        return None, note
-    solved = _freeze_inactive_arm_joints(runtime, solved, previous, tuple(moving))
-    limited = _limit_qpos(runtime, state, solved, previous)
-    return _freeze_inactive_arm_joints(runtime, limited, previous, tuple(moving)), note
+    if not any(moving) and not must_publish and not _hold_changed(runtime, action, previous):
+        return None, note  # nothing to change: the arms keep their last command
+    return action, note
+
+
+def _joints_differ(runtime: RuntimeState, first: np.ndarray, second: np.ndarray) -> bool:
+    """Whether any arm joint (not gripper) differs by more than roundoff."""
+    gaps = np.abs(np.asarray(first, dtype=np.float64) - np.asarray(second, dtype=np.float64))
+    gaps[list(runtime.robot.gripper_indices)] = 0.0
+    return bool(np.any(gaps > _FOLLOW_CAPPED_RAD))
+
+
+def _hold_changed(runtime: RuntimeState, action: np.ndarray, previous: np.ndarray) -> bool:
+    """Whether a re-checked hold moves a joint target by more than feedback noise, so
+    that arms at rest are not sent a stream of noise-sized corrections."""
+    gaps = np.abs(np.asarray(action, dtype=np.float64) - np.asarray(previous, dtype=np.float64))
+    gaps[list(runtime.robot.gripper_indices)] = 0.0
+    return bool(np.any(gaps > _HOLD_DEADBAND_RAD))
+
+
+def _recheck_hold(
+    config: ConfigDict,
+    runtime: RuntimeState,
+    state: TeleopExecutionState,
+    raw_qpos: np.ndarray,
+    bounded_qpos: np.ndarray,
+    now: float,
+    still_active: Callable[[], bool] | None,
+) -> PublishedTeleopAction | None:
+    """A tick without a new command (idle, rejected or lost input): the SDK keeps driving
+    the arms to the last command, so re-check it against the new feedback (see
+    ``_gate_command``) and publish a correction if needed."""
+    previous = state.last_safe_qpos
+    if previous is None or state.halted_all or state.fault_latched:
+        return None
+    # A fresh reading for a stop: raw_qpos may predate the poll (Codex 17).
+    faulted, stop = _stop_on_hardware_fault(runtime, state, now, still_active)
+    if faulted:
+        return stop
+    action, _, notes, must_publish = _gate_command(
+        config,
+        runtime,
+        state,
+        previous,
+        previous,
+        raw_qpos,
+        bounded_qpos,
+        [False] * len(runtime.robot.arm_groups),
+    )
+    if notes:
+        _report_fault(state, "; ".join(notes), now)
+    if not must_publish and not _hold_changed(runtime, action, previous):
+        return None
+    if not state.active or (still_active is not None and not still_active()):
+        return None
+    faulted, stop = _stop_on_hardware_fault(runtime, state, now, still_active)
+    if faulted:
+        return stop
+    validate_joint_positions(runtime.robot, action)
+    _publish_action(runtime, state, action)
+    return PublishedTeleopAction(qpos=action)
+
+
+def _hardware_fault(runtime: RuntimeState) -> str:
+    """Why an enabled arm cannot follow commands, as the hardware node reports it."""
+    query = getattr(runtime.transport, "hardware_fault", None)
+    value = query() if callable(query) else ""
+    return value if isinstance(value, str) else ""  # transports report text (mocks do not)
+
+
+def _stop_on_hardware_fault(
+    runtime: RuntimeState,
+    state: TeleopExecutionState,
+    now: float,
+    still_active: Callable[[], bool] | None,
+) -> tuple[bool, PublishedTeleopAction | None]:
+    """An arm the node reports as not following (2026-11-05: the SDK's stall protection
+    locked the right arm in damping and EVA kept commanding it for 80 s) gets nothing
+    from teleop, and the other arms must not be steered around it: stop every arm where
+    it is, once, then publish nothing until ARM goes off and on. Returns (inhibited, the
+    published stop). Checked before feedback validation, which a sagging arm may fail,
+    and again right before every publish (a fault may arrive during the poll or IK).
+
+    Two states (Codex 17): ``fault_latched`` inhibits all teleop motion from the first
+    report on, even if the report then clears; ``fault_stop_pending`` stays set until
+    the stop was really published, so a stop that could not go out (no feedback, a
+    publish error, teleop briefly inactive) is retried on the next call.
+
+    The stop asks no arm to move: each arm's target is its joints read after the fault
+    query (which drains newer observations). An arm read outside its
+    limits by more than feedback noise (a faulted arm sagging) cannot get that, and a
+    target at the limit would ask for motion: it keeps its last target, which already
+    passed the gate, if the fault is still reported. With no last target, or once the
+    report has cleared, nothing is published at all."""
+    fault = _hardware_fault(runtime)
+    if fault and not state.fault_latched:
+        _sync_stop_state(state, len(runtime.robot.arm_groups))
+        why = f"hardware reports {fault} (an SDK fault clears only when the hardware node restarts)"
+        state.fault_latched = why
+        state.fault_stop_pending = not state.halted_all  # an all-arm stop already went out
+        _report_fault(state, f"all arms stopped, turn ARM off and on to resume: {why}", now)
+    if not state.fault_latched:
+        return False, None
+    state.condition = TeleopExecutionCondition.REJECTED
+    if not state.fault_stop_pending:
+        return True, None
+    if not state.active or (still_active is not None and not still_active()):
+        return True, None
+    try:
+        qpos = _current_qpos(runtime)
+    except Exception:
+        return True, None  # no feedback to stop at now: retried on the next call
+    why = state.fault_latched
+    raw = np.asarray(qpos, dtype=np.float32)
+    command = clip_to_limits(runtime.robot, raw).astype(np.float32)
+    last = state.last_safe_qpos
+    names = [group.name for group in runtime.robot.actuator_groups]
+    for name, joints in zip(names, _arm_joint_indices(runtime), strict=True):
+        if float(np.max(np.abs(command[joints] - raw[joints]))) > state.feedback_tolerance_rad + 1e-6:
+            # Its last target is safe only for an arm reported faulted in this very
+            # report (the SDK refuses it): a retry after the report cleared (Codex 18) or
+            # another arm (Codex 19) could be driven back to an old pose. Then, as with
+            # no last target, nothing is published.
+            if last is None or not _reports_arm(fault, name):
+                state.halted_all = why
+                state.fault_stop_pending = False
+                return True, None
+            command[joints] = last[joints]
+    grippers = list(runtime.robot.gripper_indices)
+    command[grippers] = (raw if last is None else last)[grippers]
+    validate_joint_positions(runtime.robot, command)
+    state.gate_halts = [False] * len(runtime.robot.arm_groups)
+    state.gate_halted_all = why
+    _publish_action(runtime, state, command)
+    state.fault_stop_pending = False
+    return True, PublishedTeleopAction(qpos=command)
+
+
+def _reports_arm(fault: str, name: str) -> bool:
+    """Whether the node's report (``name=state; ...``, node.py ``arm_fault``) names it."""
+    return any(entry.strip().startswith(f"{name}=") for entry in fault.split("; "))
+
+
+def _sync_stop_state(state: TeleopExecutionState, arm_count: int) -> None:
+    """Stops last until the next activation or reset, which clear ``last_safe_qpos``."""
+    if state.last_safe_qpos is None or len(state.halted) != arm_count:
+        state.halted = [False] * arm_count
+        state.arm_engaged = [False] * arm_count
+        state.halted_all = ""
+        state.gate_halts = [False] * arm_count
+        state.gate_halted_all = ""
+
+
+def _publish_action(runtime: RuntimeState, state: TeleopExecutionState, action: np.ndarray) -> None:
+    """Publish one gated action. What the gate decided counts only once this succeeds."""
+    try:
+        runtime.transport.publish_action(action, target=OutputTarget.REAL.value)
+    except Exception as error:
+        raise TeleopExecutionError(f"teleop action publish failed: {error}") from error
+    state.last_safe_qpos = action.copy()
+    state.published_actions += 1
+    state.halted = [a or b for a, b in zip(state.halted, state.gate_halts, strict=True)]
+    state.halted_all = state.gate_halted_all or state.halted_all
+
+
+def _gate_command(
+    config: ConfigDict,
+    runtime: RuntimeState,
+    state: TeleopExecutionState,
+    action: np.ndarray,
+    previous: np.ndarray,
+    raw_qpos: np.ndarray,
+    bounded_qpos: np.ndarray,
+    moving: Sequence[bool],
+) -> tuple[np.ndarray, list[bool], list[str], bool]:
+    """Final check of the exact vector to publish, every arm (held ones too).
+
+    The invariant: every arm is asked along a path that passed the clearance check, or
+    asked not to move. One exception, with nothing safer to do: a joint reading past its
+    URDF limit stops at the limit, as a target past it is never published. That is at
+    most ``feedback_tolerance_rad`` (more raises in ``bounded_feedback``), which must stay
+    within feedback noise. Each arm ends on the first of these; grippers keep their target:
+
+    1. New command (moving arms): clipped toward the measured arm, never deeper into the
+       joint margin band than measured and never more than the lead from it, then
+       checked as a new command along its whole path.
+    2. Keep the last command: the SDK is already driving to it, so it gets the holding
+       check. If the margin band moves it by more than feedback noise it is a new target
+       and gets the new-command check. Never lead-clipped: an arm further than the lead
+       from it (blocked, or moved by something else) goes to 3.
+    3. Stop where the arm is measured: no motion is asked for. Following a sinking arm
+       down would remove the force holding it up, so an arm gets one stop per engagement:
+       it then keeps that target and takes no new command until the operator engages it
+       again (a long press off and on).
+    4. A stopped arm whose target is refused again has nothing left to try: every arm
+       stops where it is, and nothing more is published until ARM goes off and on.
+
+    So a target only ever changes by a checked command or by a stop, and the number of
+    stops is bounded by what the operator does. Nothing here can walk a target down.
+
+    Command-to-command jumps: every joint ends within ``max_qpos_step`` of its previous
+    command, or between that command and the measured joint. So a target may jump by
+    more than the step only toward where the arm really is.
+
+    Returns (vector, moving, notes, whether it must be published however small).
+    """
+    names = _arm_names(runtime)
+    arms = _arm_joint_indices(runtime)
+    _sync_stop_state(state, len(arms))
+    halted = state.halted
+    moving = [bool(is_moving) and not halted[i] for i, is_moving in enumerate(moving)]
+    notes = [
+        f"{names[i]} is stopped: long-press its grip off and on to resume"
+        for i in range(len(arms))
+        if halted[i]
+    ]
+    lead = state.max_command_lead_rad
+    margin = state.command_limit_margin_rad
+    raw = np.asarray(raw_qpos, dtype=np.float64)
+    last = np.asarray(previous, dtype=np.float32)
+    command = limit_toward_measured(
+        runtime.robot, action, raw, margin=margin, lead=lead, reference=last
+    ).astype(np.float32)
+    in_band = limit_toward_measured(runtime.robot, last, raw, margin=margin).astype(np.float32)
+    stopped = np.asarray(bounded_qpos, dtype=np.float32)
+    if lead > 0:
+        ahead = np.abs(np.asarray(action, dtype=np.float64) - raw)
+        ahead[list(runtime.robot.gripper_indices)] = 0.0
+        state.follow_tick_lead_capped = bool(np.any(ahead > lead + _FOLLOW_CAPPED_RAD))
+    fixed: list[int] = []
+    holding: list[int] = []
+    halts = [False] * len(arms)
+    halted_all = ""
+
+    def stop(index: int, why: str) -> None:
+        nonlocal halted_all
+        if halted[index]:
+            halted_all = halted_all or f"{names[index]} cannot keep its stop: {why}"
+            return
+        fixed.append(index)
+        if index in holding:
+            holding.remove(index)
+        command[arms[index]] = stopped[arms[index]]
+        halts[index] = True
+        notes.append(f"{names[index]} stopped where it is: {why}")
+
+    def keep(index: int) -> None:
+        joints = arms[index]
+        change = float(np.max(np.abs(in_band[joints] - last[joints])))
+        unchanged = halted[index] or change <= _HOLD_DEADBAND_RAD
+        command[joints] = last[joints] if unchanged else in_band[joints]
+        gap = float(np.max(np.abs(command[joints].astype(np.float64) - raw[joints])))
+        if lead > 0 and gap > lead + _HOLD_LEAD_SLACK_RAD:
+            stop(index, f"{gap:.3f} rad from its last command")
+        elif unchanged:
+            holding.append(index)
+
+    try:
+        for index in range(len(arms)):
+            if not moving[index]:
+                keep(index)
+        if state.clearance is not None:
+            from core.app.handlers.io import ensure_ik_solver
+
+            solver = ensure_ik_solver(config, runtime)
+            for _ in range(2 * len(arms) + 1):
+                if halted_all:
+                    break
+                found = state.clearance.violations(
+                    solver, command, raw, arms, fixed=fixed, holding=holding, previous=last
+                )
+                if not found:
+                    break
+                for index, message in found:
+                    if moving[index]:
+                        moving[index] = False
+                        notes.append(f"{names[index]} held: {message}")
+                        keep(index)
+                    else:
+                        stop(index, message)
+            else:
+                raise TeleopExecutionError("teleop clearance check did not settle")
+    except TeleopExecutionError:
+        raise
+    except Exception as error:
+        raise TeleopExecutionError(f"teleop clearance check failed: {error}") from error
+    if halted_all:
+        for joints in arms:
+            command[joints] = stopped[joints]
+        grippers = list(runtime.robot.gripper_indices)
+        command[grippers] = last[grippers]
+        moving = [False] * len(arms)
+        notes = [f"all arms stopped, turn ARM off and on to resume: {halted_all}"]
+    state.gate_halts = halts
+    state.gate_halted_all = halted_all
+    return command, moving, notes, bool(halted_all) or any(halts)
+
+
+def _note_follow(
+    runtime: RuntimeState,
+    state: TeleopExecutionState,
+    action: np.ndarray,
+    raw_qpos: np.ndarray,
+    now: float,
+    tick_ms: float,
+) -> None:
+    """Log once per second what limits the arm: how many ticks hit the joint step cap
+    or the lead cap, the largest command-to-measured gap (the arm's own lag) and the
+    slowest tick. Never raises: this is diagnostics on the control path."""
+    try:
+        state.follow_ticks += 1
+        state.follow_step_capped += state.follow_tick_step_capped
+        state.follow_lead_capped += state.follow_tick_lead_capped
+        state.follow_max_tick_ms = max(state.follow_max_tick_ms, tick_ms)
+        gaps = np.abs(np.asarray(action, dtype=np.float64) - raw_qpos)
+        gaps[list(runtime.robot.gripper_indices)] = 0.0
+        if float(gaps.max()) > state.follow_max_lead_rad:
+            state.follow_max_lead_rad = float(gaps.max())
+            state.follow_max_lead_joint = int(gaps.argmax())
+        if now - state.follow_window_start < _FOLLOW_LOG_INTERVAL_S:
+            return
+        names = [
+            f"{group.name}.{joint}"
+            for group in runtime.robot.actuator_groups
+            for joint in group.joint_names
+        ]
+        logger.info(
+            "Teleop follow: ticks=%d step_capped=%d lead_capped=%d max_lead=%.3f rad (%s) "
+            "max_tick=%.1f ms",
+            state.follow_ticks,
+            state.follow_step_capped,
+            state.follow_lead_capped,
+            state.follow_max_lead_rad,
+            names[state.follow_max_lead_joint],
+            state.follow_max_tick_ms,
+        )
+        state.follow_window_start = now
+        state.follow_ticks = state.follow_step_capped = state.follow_lead_capped = 0
+        state.follow_max_lead_rad = state.follow_max_tick_ms = 0.0
+    except Exception:
+        pass
+
+
+def _arm_joint_indices(runtime: RuntimeState) -> list[np.ndarray]:
+    """Per arm group, its joint indices in the full qpos (gripper excluded)."""
+    out, offset = [], 0
+    for group in runtime.robot.actuator_groups:
+        indices = np.arange(offset, offset + group.dof)
+        if group.gripper_index is not None:
+            out.append(np.delete(indices, group.gripper_index))
+        offset += group.dof
+    return out
 
 
 def _step_active_teleop(
@@ -637,6 +1183,26 @@ def _step_active_teleop(
     *,
     still_active: Callable[[], bool] | None = None,
 ) -> PublishedTeleopAction | None:
+    tick_started = time.monotonic()
+    state.follow_tick_step_capped = state.follow_tick_lead_capped = False
+    _sync_stop_state(state, len(runtime.robot.arm_groups))
+    if state.halted_all or state.fault_latched:
+        _, stop = _stop_on_hardware_fault(runtime, state, current_time, still_active)
+        if stop is not None:  # a pending fault stop went out now
+            return stop
+        state.condition = TeleopExecutionCondition.REJECTED
+        _report_fault(
+            state,
+            "all arms stopped, turn ARM off and on to resume: "
+            f"{state.halted_all or state.fault_latched}",
+            current_time,
+        )
+        return None
+    # Fault first: its query drains newer observations, so a stop reads joints after it
+    # (Codex 19: a reading taken before could send a healthy joint back).
+    faulted, stop = _stop_on_hardware_fault(runtime, state, current_time, still_active)
+    if faulted:
+        return stop
     raw_qpos = _current_qpos(runtime)
     current_qpos = bounded_feedback(runtime.robot, raw_qpos, state.feedback_tolerance_rad)
     state.feedback_correction_rad = float(np.max(np.abs(current_qpos - raw_qpos)))
@@ -649,43 +1215,65 @@ def _step_active_teleop(
     except Exception as error:
         raise TeleopExecutionError(f"teleop FK failed: {error}") from error
     try:
-        rebase_arms = state.rebase_arms
-        state.rebase_arms = ()
+        # Pending re-anchors stay pending until a poll returns a command: only then
+        # has the client run every arm's retargeter (a rejected, idle or stale poll
+        # may stop before the flagged arm).
         result = client.poll(
             TeleopContext(
                 measured_qpos=raw_qpos.copy(),
                 measured_eef=measured_eef,
                 now=current_time,
-                rebase_arms=rebase_arms,
+                rebase_arms=state.rebase_arms,
             )
         )
     except TeleopClientError as error:
         state.last_fault = str(error)
         state.condition = TeleopExecutionCondition.IDLE
-        return None
+        return _recheck_hold(
+            config, runtime, state, raw_qpos, current_qpos, current_time, still_active
+        )
     except Exception as error:
         raise TeleopExecutionError(f"teleop client failed: {error}") from error
     if result.kind is TeleopResultKind.REJECTED:
         state.condition = TeleopExecutionCondition.REJECTED
         _report_fault(state, result.message, current_time)
-        return None
+        return _recheck_hold(
+            config, runtime, state, raw_qpos, current_qpos, current_time, still_active
+        )
     if result.kind is TeleopResultKind.IDLE:
         state.condition = TeleopExecutionCondition.IDLE
         state.last_fault = ""
-        return None
+        return _recheck_hold(
+            config, runtime, state, raw_qpos, current_qpos, current_time, still_active
+        )
     if result.kind is not TeleopResultKind.COMMAND or result.command is None:
         raise TeleopExecutionError(f"unsupported teleop result kind: {result.kind!r}")
+    state.rebase_arms = ()
     command = result.command
     hold_note = ""
     if isinstance(command, CanonicalEefCommand):
-        action, hold_note = _solve_eef_command(config, runtime, state, command, current_qpos)
+        action, hold_note = _solve_eef_command(
+            config, runtime, state, command, current_qpos, raw_qpos
+        )
         if action is None:
             state.condition = TeleopExecutionCondition.REJECTED
             _report_fault(state, hold_note, current_time)
             return None
     elif isinstance(command, QposCommand):
         previous = current_qpos if state.last_safe_qpos is None else state.last_safe_qpos
-        action = _limit_qpos(runtime, state, command.value, previous)
+        limited = _limit_qpos(runtime, state, command.value, previous)
+        state.follow_tick_step_capped = _joints_differ(runtime, command.value, limited)
+        action, _, notes, _ = _gate_command(
+            config,
+            runtime,
+            state,
+            limited,
+            previous,
+            raw_qpos,
+            current_qpos,
+            [True] * len(runtime.robot.arm_groups),
+        )
+        hold_note = "; ".join(notes)
     else:
         raise TeleopExecutionError(f"unsupported teleop command: {type(command).__name__}")
     if not state.active or (still_active is not None and not still_active()):
@@ -698,16 +1286,17 @@ def _step_active_teleop(
             raise TeleopExecutionError(f"teleop input validation failed: {error}") from error
         if not result_is_current:
             raise TeleopExecutionError("teleop input changed before publish")
+    faulted, stop = _stop_on_hardware_fault(runtime, state, current_time, still_active)
+    if faulted:
+        return stop
     validate_joint_positions(runtime.robot, action)
-    try:
-        runtime.transport.publish_action(action, target=OutputTarget.REAL.value)
-    except Exception as error:
-        raise TeleopExecutionError(f"teleop action publish failed: {error}") from error
-    state.last_safe_qpos = action.copy()
+    _publish_action(runtime, state, action)
     state.condition = TeleopExecutionCondition.COMMANDING
     state.motion_started = True
-    state.published_actions += 1
     _report_fault(state, hold_note, current_time)
+    _note_follow(
+        runtime, state, action, raw_qpos, current_time, (time.monotonic() - tick_started) * 1e3
+    )
     return PublishedTeleopAction(qpos=action)
 
 
@@ -765,6 +1354,8 @@ def activate_rollout_teleop(
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.fault_latched = ""
+    state.fault_stop_pending = False
     state.rebase_arms = ()
     state.last_fault = ""
     session.last_error = ""
@@ -781,6 +1372,8 @@ def deactivate_rollout_teleop(runtime: RuntimeState) -> None:
     state.condition = TeleopExecutionCondition.IDLE
     state.motion_started = False
     state.last_safe_qpos = None
+    state.fault_latched = ""
+    state.fault_stop_pending = False
     state.rebase_arms = ()
     state.last_fault = ""
 
@@ -825,6 +1418,7 @@ def _step_client_teleop(
         return None
     current_time = time.monotonic() if now is None else float(now)
     try:
+        _flush_fault_window(state, current_time)
         return _step_active_teleop(
             config,
             runtime,
@@ -835,9 +1429,29 @@ def _step_client_teleop(
         )
     except Exception as error:
         state.condition = TeleopExecutionCondition.REJECTED
-        state.last_fault = str(error)
-        logger.warning("Dropped %s tick: %s", dropped_label, error)
-        return None
+        try:
+            _report_fault(
+                state,
+                _describe_error(error),
+                current_time,
+                label=f"Dropped {dropped_label} tick",
+                error_type=_error_types(error),
+            )
+        except Exception:
+            # Diagnostics must never stop the control loop (e.g. a raising log handler).
+            state.last_fault = f"Dropped {dropped_label} tick (fault report failed)"
+        # The dropped tick published nothing, so the last command still stands.
+        try:
+            faulted, stop = _stop_on_hardware_fault(runtime, state, current_time, still_active)
+            if faulted:
+                return stop
+            raw_qpos = _current_qpos(runtime)
+            bounded_qpos = bounded_feedback(runtime.robot, raw_qpos, state.feedback_tolerance_rad)
+            return _recheck_hold(
+                config, runtime, state, raw_qpos, bounded_qpos, current_time, still_active
+            )
+        except Exception:
+            return None
 
 
 def drain_teleop_events(runtime: RuntimeState) -> tuple[TeleopOperatorEvent, ...]:

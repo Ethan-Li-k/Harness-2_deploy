@@ -29,8 +29,11 @@ def test_robodojo_launcher_uses_station_settings() -> None:
     script = ROBODOJO.read_text()
     for flag in (
         "--arm-type 0",
-        "--gripper-open-pos 4.0",
-        "--gripper-close-pos 0.0",
+        '--gripper-open-pos "$GRIPPER_OPEN_POS"',
+        '--gripper-close-pos "$GRIPPER_CLOSE_POS"',
+        'GRIPPER_OPEN_POS="${GRIPPER_OPEN_POS:-4.0}"',
+        'GRIPPER_CLOSE_POS="${GRIPPER_CLOSE_POS:-0.0}"',
+        "need 0 <= close < open <= 5",
         "--left-can-port can1",
         "--right-can-port can3",
         "--rate 30",

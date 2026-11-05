@@ -45,3 +45,28 @@ def test_margin_keeps_commands_5deg_inside_limits_but_never_excludes_home() -> N
     np.testing.assert_allclose(
         project_teleop_command(robot, home, solver_tolerance=0.02, margin=5 * DEG), home
     )
+
+
+def test_a_joint_in_the_margin_band_may_stay_or_leave_but_never_go_deeper() -> None:
+    """Codex round 6: the HOME exemption let teleop put J2/J3 back at ~1 deg forever.
+    With the current command as reference (PhysRSI's rule) the band only ratchets out."""
+    robot = ArxX5()
+    home = _home()
+
+    def project(q, reference):
+        return project_teleop_command(
+            robot, q, solver_tolerance=0.02, margin=5 * DEG, reference=reference
+        )
+
+    deeper = home.copy()
+    deeper[1] = 0.1 * DEG  # left J2: HOME rests at 0.2 deg
+    assert project(deeper, home)[1] == pytest.approx(home[1])  # stays, not deeper
+    out_of_band = home.copy()
+    out_of_band[1] = 3.0 * DEG
+    back = home.copy()
+    back[1] = 1.0 * DEG
+    assert project(back, out_of_band)[1] == pytest.approx(3.0 * DEG)
+    left_band = home.copy()
+    left_band[1] = 6.0 * DEG
+    assert project(back, left_band)[1] == pytest.approx(5.0 * DEG)
+    np.testing.assert_allclose(project(home, home), home)

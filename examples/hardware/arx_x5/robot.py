@@ -168,6 +168,9 @@ class ArxX5DualArm:
         self._last_gripper_command: dict[str, float] = {}
         self._last_safety_warning_time: dict[str, float] = {}
         self._last_joint_currents: dict[str, np.ndarray] = {}
+        # Raw readings of the last read_state() only (a failed read leaves its key out
+        # rather than repeating an old value): see extra_state().
+        self._frame_extra: dict[str, np.ndarray] = {}
         publish_rate_hz = float(getattr(config, "publish_rate_hz", 30.0))
         if not np.isfinite(publish_rate_hz) or publish_rate_hz <= 0:
             raise ValueError(f"Invalid ARX X5 publish rate: {publish_rate_hz}")
@@ -329,6 +332,11 @@ class ArxX5DualArm:
         if arm_qpos.shape != (ARM_DOF,) or not np.all(np.isfinite(arm_qpos)):
             self._warn_safety(group_name, f"invalid feedback qpos ignored: {arm_qpos}")
             return cached
+        # get_joint_positions() returns 7 values; the 7th is the measured gripper (SDK units).
+        if positions.shape[0] > ARM_DOF and np.isfinite(positions[ARM_DOF]):
+            self._frame_extra[f"{group_name}.gripper_pos_sdk"] = positions[ARM_DOF : ARM_DOF + 1].astype(
+                np.float32
+            )
         self._read_group_currents(group_name, arm)
         # The seventh EVA state dimension is the normalized gripper position.
         cached = self._cached_group_qpos(group_name)
@@ -344,8 +352,16 @@ class ArxX5DualArm:
             self._warn_safety(group_name, f"invalid joint-current feedback ignored: {currents}")
             return
         self._last_joint_currents[group_name] = currents.copy()
+        self._frame_extra[f"{group_name}.joint_current"] = currents.astype(np.float32)
+
+    def extra_state(self) -> dict[str, np.ndarray]:
+        """Raw readings of the last read_state(): per arm ``joint_current`` (6, A, from
+        get_joint_currents) and ``gripper_pos_sdk`` (1, the measured gripper position,
+        SDK units; 0 closed). Not part of the policy state; collection saves them."""
+        return {key: value.copy() for key, value in self._frame_extra.items()}
 
     def read_state(self) -> dict[str, np.ndarray]:
+        self._frame_extra = {}
         qpos = self._qpos.copy()
         for group_name in GROUP_NAMES:
             offset = self._offset(group_name)
@@ -556,8 +572,11 @@ class ArxX5DualArm:
                     status[group_name] = "online"
                 else:
                     peak_index = int(np.argmax(np.abs(currents)))
+                    gripper = self._frame_extra.get(f"{group_name}.gripper_pos_sdk")
+                    gripper_text = "" if gripper is None else f" gripper_sdk={float(gripper[0]):.2f}"
                     status[group_name] = (
-                        f"online(current_max={abs(currents[peak_index]):.2f}@J{peak_index + 1})"
+                        f"online(current_max={abs(currents[peak_index]):.2f}@J{peak_index + 1}"
+                        f"{gripper_text})"
                     )
             elif group_name in self._offline_until and self._offline_until[group_name] > now:
                 remaining_s = self._offline_until[group_name] - now

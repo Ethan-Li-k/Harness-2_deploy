@@ -7,6 +7,8 @@ import dataclasses
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from teleop_client.base import ToolFloor
+
 
 @dataclasses.dataclass(frozen=True)
 class VrPose:
@@ -123,6 +125,10 @@ class EefLowPassFilter:
         self._previous = filtered.copy()
         return filtered.astype(np.float32)
 
+    def replace(self, value: np.ndarray) -> None:
+        """Make ``value`` the filter state (after the caller corrected its output)."""
+        self._previous = np.asarray(value, dtype=np.float64).copy()
+
 
 class ArmRetargeter:
     """Turn grip-gated XR controller motion into an EEF target.
@@ -132,7 +138,9 @@ class ArmRetargeter:
     scaled, rotated into the arm base). Releasing the grip holds the last target. A
     ``rebase`` re-anchors an engaged arm the same way; the application asks for it
     when the target went out of reach, so the excess is dropped instead of having to
-    be retraced by the hand.
+    be retraced by the hand. A ``tool_floor`` keeps the target high enough that the
+    gripper, at the target orientation, stays above the table; it acts like a box
+    face (the hand motion beyond it is dropped).
     """
 
     def __init__(
@@ -145,6 +153,7 @@ class ArmRetargeter:
         workspace_mode: str = "reject",
         anchor_tolerance_m: float = 0.0,
         eef_filter_alpha: float = 1.0,
+        tool_floor: ToolFloor | None = None,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
         if rotation.shape != (3, 3):
@@ -167,6 +176,7 @@ class ArmRetargeter:
         self._workspace = workspace
         self._workspace_mode = workspace_mode
         self._anchor_tolerance_m = float(anchor_tolerance_m)
+        self._tool_floor = tool_floor
         self._eef_filter = EefLowPassFilter(eef_filter_alpha)
         self._home_eef: np.ndarray | None = None
         self._last_target: np.ndarray | None = None
@@ -309,7 +319,17 @@ class ArmRetargeter:
         home_rotation = Rotation.from_quat(
             [home_wxyz[1], home_wxyz[2], home_wxyz[3], home_wxyz[0]]
         ).as_matrix()
-        qx, qy, qz, qw = Rotation.from_matrix(delta_rotation_base @ home_rotation).as_quat()
+        target_rotation = delta_rotation_base @ home_rotation
+        if self._tool_floor is not None:
+            floor_z = self._tool_floor.min_origin_z(target_rotation)
+            if target_position[2] < floor_z:
+                # Stop on the floor and drop the hand motion below it, like a box face.
+                target_position = target_position.copy()
+                target_position[2] = floor_z
+                self._accumulated_position = self._base_from_xr.T @ (
+                    (target_position - self._home_eef[:3]) / self._position_scale
+                )
+        qx, qy, qz, qw = Rotation.from_matrix(target_rotation).as_quat()
         target_quaternion = np.asarray([qw, qx, qy, qz], dtype=np.float64)
         if self._last_target is not None and np.dot(target_quaternion, self._last_target[3:7]) < 0:
             target_quaternion = -target_quaternion
@@ -317,6 +337,16 @@ class ArmRetargeter:
             [target_position, target_quaternion, np.asarray([gripper], dtype=np.float64)]
         ).astype(np.float32)
         filtered = self._eef_filter.apply(target)
+        if self._tool_floor is not None:
+            # Blending positions and orientations can dip below the floor of the blended
+            # orientation (rotating a gripper down at the table): clamp the output too.
+            w, x, y, z = (float(v) for v in filtered[3:7])
+            rotation = Rotation.from_quat([x, y, z, w]).as_matrix()
+            floor_z = self._tool_floor.min_origin_z(rotation)
+            if filtered[2] < floor_z:
+                filtered = filtered.copy()
+                filtered[2] = floor_z
+                self._eef_filter.replace(filtered)
         self._last_target = filtered.astype(np.float64)
         return ArmRetargetStatus(filtered, latched, active=True)
 

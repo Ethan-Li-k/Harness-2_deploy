@@ -134,6 +134,83 @@ class TeleopStatus:
     source_error: str = ""
 
 
+@dataclasses.dataclass(frozen=True)
+class ToolFloor:
+    """Lowest safe EEF height so the gripper stays above a floor (arm base frame, z up).
+
+    The gripper is modeled as a segment of ``length_m`` from the EEF origin along
+    ``axis`` (EEF frame), with fingers reaching ``half_span_m`` to either side along
+    ``finger_axis``. Its lowest point must stay at or above ``min_z_m``; the EEF origin
+    itself (wrist housing) at or above ``origin_min_z_m``.
+    """
+
+    length_m: float
+    axis: tuple[float, float, float]
+    finger_axis: tuple[float, float, float]
+    half_span_m: float
+    min_z_m: float
+    origin_min_z_m: float
+
+    def __post_init__(self) -> None:
+        for name in ("length_m", "half_span_m", "min_z_m", "origin_min_z_m"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value):
+                raise ValueError(f"tool floor {name} must be finite")
+            object.__setattr__(self, name, value)
+        if self.length_m < 0.0 or self.half_span_m < 0.0:
+            raise ValueError("tool floor length_m and half_span_m must be non-negative")
+        unit = []
+        for name in ("axis", "finger_axis"):
+            vector = np.asarray(getattr(self, name), dtype=np.float64)
+            norm = float(np.linalg.norm(vector)) if vector.shape == (3,) else 0.0
+            if not np.isfinite(norm) or norm < 1e-6:
+                raise ValueError(f"tool floor {name} must be a non-zero 3D vector")
+            unit.append(vector / norm)
+            object.__setattr__(self, name, tuple(float(v) for v in vector / norm))
+        if abs(float(unit[0] @ unit[1])) > 1e-6:
+            raise ValueError("tool floor axis and finger_axis must be perpendicular")
+
+    def min_origin_z(self, base_from_eef: np.ndarray) -> float:
+        """Lowest allowed EEF origin z for this EEF orientation (3x3 rotation)."""
+        row_z = np.asarray(base_from_eef, dtype=np.float64)[2]
+        down = min(0.0, self.length_m * float(row_z @ np.asarray(self.axis)))
+        spread = self.half_span_m * abs(float(row_z @ np.asarray(self.finger_axis)))
+        return max(self.origin_min_z_m, self.min_z_m - down + spread)
+
+    def clearance(self, position: np.ndarray, quaternion_wxyz: np.ndarray) -> float:
+        """How far the EEF origin is above its lowest allowed z (negative = below)."""
+        w, x, y, z = (float(v) for v in np.asarray(quaternion_wxyz, dtype=np.float64))
+        norm = np.sqrt(w * w + x * x + y * y + z * z)
+        if not np.isfinite(norm) or norm < 1e-8:
+            raise ValueError("tool floor quaternion must be finite and non-zero")
+        w, x, y, z = w / norm, x / norm, y / norm, z / norm
+        # Bottom row of the rotation matrix: all min_origin_z needs.
+        row_z = np.asarray(
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]
+        )
+        rotation = np.zeros((3, 3))
+        rotation[2] = row_z
+        return float(np.asarray(position, dtype=np.float64)[2]) - self.min_origin_z(rotation)
+
+    @classmethod
+    def from_config(cls, value: object, field: str) -> ToolFloor | None:
+        if value in (None, {}):
+            return None
+        if not hasattr(value, "get"):
+            raise ValueError(f"{field} must be a mapping")
+        try:
+            return cls(
+                length_m=value.get("length_m"),  # type: ignore[union-attr]
+                axis=tuple(value.get("axis")),  # type: ignore[union-attr,arg-type]
+                finger_axis=tuple(value.get("finger_axis")),  # type: ignore[union-attr,arg-type]
+                half_span_m=value.get("half_span_m"),  # type: ignore[union-attr]
+                min_z_m=value.get("min_z_m"),  # type: ignore[union-attr]
+                origin_min_z_m=value.get("origin_min_z_m"),  # type: ignore[union-attr]
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{field} is invalid: {error}") from error
+
+
 class TeleopClient(Protocol):
     """Lifecycle and polling contract implemented by every in-process client."""
 
@@ -172,4 +249,5 @@ __all__ = [
     "TeleopResult",
     "TeleopResultKind",
     "TeleopStatus",
+    "ToolFloor",
 ]

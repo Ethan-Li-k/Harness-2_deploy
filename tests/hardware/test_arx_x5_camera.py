@@ -27,10 +27,11 @@ def test_default_d405_mapping_uses_stable_serials() -> None:
         timeout_ms=1000,
     )
 
-    # Robodojo: D405s are the two wrist cameras; cam_high is the Orbbec 335L.
+    # Robodojo: the wrist cameras are RealSense (left D435, right D435i since
+    # 2026-11-05); cam_high is the Orbbec 335L.
     assert tuple(spec.image_key for spec in specs) == ("cam_left_wrist", "cam_right_wrist")
-    assert tuple(spec.serial for spec in specs) == ("218622274805", "230322277171")
-    assert tuple(DEFAULT_ARX_X5_D405_CAMERAS.values()) == ("218622274805", "230322277171")
+    assert tuple(spec.serial for spec in specs) == ("261922074923", "243522074886")
+    assert tuple(DEFAULT_ARX_X5_D405_CAMERAS.values()) == ("261922074923", "243522074886")
     assert all(spec.color_profile is not None for spec in specs)
     assert all(spec.color_profile.enable_auto_exposure is False for spec in specs)
     assert [spec.color_profile.exposure for spec in specs] == [14000, 14000]

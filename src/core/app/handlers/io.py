@@ -644,9 +644,18 @@ def _publish_replay_frame(config: ConfigDict, runtime: RuntimeState, session: Se
             publish_action(runtime, action, target=OutputTarget.SIM.value)
             target = OutputTarget.SIM.value
         elif session.mode is SessionMode.REAL:
-            if runtime.transport.has_sim_publishers():
+            from core.app.handlers.control import hardware_fault
+
+            fault = hardware_fault(runtime)
+            if fault:  # stop the replay here: resuming later would skip frames
+                session.last_error = f"Replay stopped: hardware reports {fault}; restart the hardware node"
+                set_status(session, SessionStatus.READY, reason="hardware fault")
+                return False
+            if not publish_action(runtime, action, target=OutputTarget.REAL.value):
+                set_status(session, SessionStatus.READY, reason="hardware fault")
+                return False
+            if runtime.transport.has_sim_publishers():  # mirrors only what the arm got
                 publish_action(runtime, action, target=OutputTarget.SIM.value)
-            publish_action(runtime, action, target=OutputTarget.REAL.value)
             target = OutputTarget.REAL.value
 
     session.step_index += 1

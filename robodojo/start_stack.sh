@@ -6,10 +6,18 @@
 #   bash robodojo/start_stack.sh fake   Fake X5 node + WebXR node + EVA (fake_x5_vr.py)
 #   bash robodojo/start_stack.sh real   WebXR node + EVA (x5_vr.py) for a hardware node that a
 #                                       person already started with robodojo/run_hardware.sh
+#   bash robodojo/start_stack.sh real fast   same, 0.08 rad/tick and 0.16 rad lead (x5_vr_fast.py)
+#
+# Both modes first run robodojo/preflight.py (offline tests, cached per code version); real
+# mode also requires a hardware node that verified both arms at HOME and reports them and
+# the cameras online, and checks that EVA receives its observations. Any failure stops
+# the start with the reason.
 #
 # This script never starts the hardware node, never loads the ARX SDK, never touches CAN.
 set -euo pipefail
 MODE="${1:-fake}"
+SPEED="${2:-}"
+[[ -z "$SPEED" || ( "$MODE" == real && "$SPEED" == fast ) ]] || { echo "Usage: $0 fake|real [fast]" >&2; exit 2; }
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/env.sh"
 cd "$ARX_REPO_DIR"
 umask 077
@@ -26,17 +34,15 @@ case "$MODE" in
   real)
     SERVICES=(webxr eva)
     CONFIG="$ROBODOJO_DIR/configs/x5_vr.py"
+    [[ "$SPEED" == fast ]] && CONFIG="$ROBODOJO_DIR/configs/x5_vr_fast.py"
     FREE_PORTS=(8765 8766 43876 8080)
-    for port in 5555 5556; do
-      listening "$port" || { echo "No hardware node on port $port: a person starts bash robodojo/run_hardware.sh first." >&2; exit 1; }
-    done
     if [[ -f "$ROBODOJO_RUN_DIR/fake.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/fake.pid")" 2>/dev/null; then
       echo "Fake node is running; stop it first: bash robodojo/stop_stack.sh" >&2
       exit 1
     fi
     ;;
   *)
-    echo "Usage: $0 fake|real" >&2
+    echo "Usage: $0 fake|real [fast]" >&2
     exit 2
     ;;
 esac
@@ -56,7 +62,19 @@ for port in "${FREE_PORTS[@]}"; do
   fi
 done
 
-# Fresh WebXR token per start; read by connect_pico.sh. Mode 600 via umask.
+if [[ "$MODE" == real ]]; then
+  python "$ROBODOJO_DIR/preflight.py" stack || exit 1
+  for port in 5555 5556; do
+    listening "$port" || { echo "No hardware node on port $port: a person starts bash robodojo/run_hardware.sh first." >&2; exit 1; }
+  done
+else
+  python "$ROBODOJO_DIR/preflight.py" tests || exit 1
+fi
+
+# Fresh WebXR token per start; read by connect_pico.sh. Mode 600 via umask. Do not keep
+# it across restarts: a PICO tab restored from the last start would then connect too and
+# fight the new tab for the node's single headset slot (2026-11-04: 200+ rejects per
+# start). With a fresh token an old tab only gets a harmless 401.
 python -c 'import secrets; print(secrets.token_urlsafe(24))' >"$ROBODOJO_RUN_DIR/vr_token"
 echo "$MODE" >"$ROBODOJO_RUN_DIR/mode"
 
@@ -97,12 +115,19 @@ for port in 43876 8080; do
       fi
     done
     if (( SECONDS >= deadline )); then
-      echo "Timed out waiting for port $port; services left running, see $ROBODOJO_LOG_DIR/" >&2
+      echo "Timed out waiting for port $port; stopping the services again, see $ROBODOJO_LOG_DIR/" >&2
+      bash "$ROBODOJO_DIR/stop_stack.sh" >/dev/null 2>&1 || true
       exit 1
     fi
     sleep 1
   done
 done
+if [[ "$MODE" == real ]] && ! python "$ROBODOJO_DIR/preflight.py" eva; then
+  echo "Stopping the services again." >&2
+  bash "$ROBODOJO_DIR/stop_stack.sh" >/dev/null 2>&1 || true
+  exit 1
+fi
 printf 'Stack started (%s). EVA: http://127.0.0.1:8080/  Logs: %s\n' "$MODE" "$ROBODOJO_LOG_DIR"
+[[ "$MODE" == real ]] && echo "Next: bash robodojo/connect_pico.sh"
 [[ "$MODE" == fake ]] && echo "Fake mode: no real hardware is used."
 exit 0

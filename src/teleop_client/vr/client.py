@@ -22,6 +22,7 @@ from teleop_client.base import (
     TeleopOperatorEvent,
     TeleopResult,
     TeleopStatus,
+    ToolFloor,
 )
 from teleop_client.vr.retarget import (
     ArmRetargeter,
@@ -286,6 +287,9 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
             anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),
+            tool_floor=ToolFloor.from_config(
+                value.get("tool_floor"), f"arms.{group_name}.tool_floor"
+            ),
             gripper=GripperMapping(
                 mode=str(gripper_raw.get("mode", "binary")),
                 threshold=float(cast(float, gripper_raw.get("threshold", 0.5))),

@@ -1075,7 +1075,8 @@ async function pollLiveSeries() {
 
 let scenePolling = false;
 let lastScenePollAt = 0;
-const COLLECT_SCENE_POLL_MS = 80;
+// ~30 Hz, the teleop control rate: a slower poll shows the arm late (2026-11-04).
+const COLLECT_SCENE_POLL_MS = 33;
 
 function scenePollMinIntervalMs() {
     return S.STATUS && S.STATUS.collect && S.STATUS.collect.collecting

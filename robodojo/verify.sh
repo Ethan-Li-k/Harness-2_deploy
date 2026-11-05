@@ -8,5 +8,12 @@ python -m pytest -q tests/teleop_client \
   tests/hardware/test_arx_x5_robot.py \
   tests/hardware/test_arx_x5_camera.py \
   tests/hardware/test_arx_x5_sdk.py \
+  tests/hardware/test_arx_x5_node.py \
+  tests/hardware/test_arx_x5_startup.py \
+  tests/comms/test_wire.py \
+  tests/hardware/test_robodojo_collection_extras.py \
+  tests/config/test_control_state.py \
+  tests/integration/web/test_console_camera_api.py \
   tests/hardware/test_robodojo_launcher.py \
+  tests/hardware/test_robodojo_preflight.py \
   "$@"

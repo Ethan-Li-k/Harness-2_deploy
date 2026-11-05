@@ -907,6 +907,7 @@ function maybeAutoAdvanceCollectTask(prompt, usableCollected, required, collecti
 
 function renderCollect() {
     if (!$("collect-control-col")) return;
+    renderCollectAnnotation();
     const collect = S.STATUS.collect || {};
     const history = historyFor("collect", collect);
     const enabled = collectEnabled();
@@ -1486,7 +1487,55 @@ function openBatchQc(dir, episode) {
     $("replay-qc-status").textContent = `loading QC episode ${episodeId}…`;
   }
 
+// Operator annotation (stage_id / success / giver): COLLECT has no such fields, so each
+// saved episode gets its own meta/annotations/episode_XXXXXX.json (/api/collect_annotation).
+function annotationEpisode() {
+    if (S.collectReplayEpisode != null) return S.collectReplayEpisode;
+    const history = historyFor("collect", S.STATUS.collect || {});
+    const saved = history.episodes.map(savedEpisodeId).filter((episode) => episode != null);
+    return saved.length ? Math.max(...saved) : null;
+  }
+
+function renderCollectAnnotation() {
+    const label = $("collect-annotation-episode");
+    if (!label) return;
+    const episode = annotationEpisode();
+    label.textContent = episode == null ? "—" : `episode ${episode}`;
+  }
+
+async function saveCollectAnnotation() {
+    const status = $("collect-annotation-status");
+    const episode = annotationEpisode();
+    if (episode == null) {
+      status.textContent = "✗ 还没有已保存的 episode";
+      return;
+    }
+    const giver = ($("collect-annotation-giver").value || "").trim();
+    if (!giver) {
+      status.textContent = "✗ 请填写 giver";
+      return;
+    }
+    status.textContent = "保存中…";
+    const r = await apiPost("/api/collect_annotation", {
+      task: collectTaskValue(),
+      dataset: collectSetValue(),
+      episode: String(episode),
+      stage_id: $("collect-annotation-stage").value,
+      success: $("collect-annotation-success").value === "true",
+      giver,
+    });
+    status.textContent = r.ok
+      ? `✓ episode ${episode} 已写入 ${r.path}`
+      : `✗ ${r.error || "保存失败"}`;
+  }
+
+function installCollectAnnotation() {
+    const button = $("b-collect-annotation-save");
+    if (button) button.onclick = saveCollectAnnotation;
+  }
+
 export {
+  renderCollectAnnotation, installCollectAnnotation, saveCollectAnnotation,
   collectConfigured, collectEnabled, dotClass, renderCollect,
   renderRolloutSave, returnReviewToLive, savedEpisodeId, startCollectFromTab,
   clearReviewPlayback, loadAnnotation, reviewActiveInCurrentTab, reviewEpisode,

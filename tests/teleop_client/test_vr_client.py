@@ -278,6 +278,13 @@ def test_generic_factory_applies_validated_per_arm_override() -> None:
         ("workspace", {"min": [0, 0, 0], "max": [0, 1, 1]}, "workspace"),
         ("gripper", {"threshold": 1.5}, "gripper.threshold"),
         ("workspace_anchor_tolerance_m", -0.01, "workspace_anchor_tolerance_m"),
+        (
+            "tool_floor",
+            {"length_m": 0.13, "axis": [1, 0, 0], "finger_axis": [1, 0, 0],
+             "half_span_m": 0.07, "min_z_m": 0.0, "origin_min_z_m": 0.05},
+            "tool_floor",
+        ),
+        ("tool_floor", {"length_m": 0.13}, "tool_floor"),
     ],
 )
 def test_vr_validator_rejects_invalid_per_arm_override(field, value, match) -> None:

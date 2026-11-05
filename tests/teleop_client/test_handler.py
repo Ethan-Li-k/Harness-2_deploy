@@ -1106,3 +1106,764 @@ def test_teleop_faults_are_logged_at_most_once_per_second(monkeypatch, caplog) -
             assert not teleop.step_teleop(_config(), runtime, _session(), now=now)
     messages = [r.getMessage() for r in caplog.records if "anchor outside" in r.getMessage()]
     assert messages == ["Teleop: VR anchor outside workspace"] * 2
+
+
+def test_a_pending_rebase_survives_rejected_and_stale_polls(monkeypatch) -> None:
+    """Codex review: a hold's re-anchor request was lost if the next poll did not
+    reach the flagged arm (untracked controller, refused anchor, stale input)."""
+    target = np.asarray(
+        [0.4, 0.1, 0.3, 1, 0, 0, 0, 0.8, 0.5, -0.1, 0.2, 1, 0, 0, 0, 0.2],
+        dtype=np.float32,
+    )
+    unreachable = target.copy()
+    unreachable[8] += 0.1
+    command = TeleopResult.from_command(CanonicalEefCommand(target, (True, True)))
+    client = _RecordingClient(
+        [
+            command,
+            TeleopResult.rejected("VR right controller is not tracked"),
+            TeleopClientError("VR input frame stale for 300 ms"),
+            command,
+        ]
+    )
+    runtime = _runtime(client)
+    forward_values = iter((target, unreachable, target, target, target, target))
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: next(forward_values))
+    monkeypatch.setattr(
+        teleop,
+        "solve_canonical_eef",
+        lambda *_args, **_kwargs: np.asarray([0.05, 0.8, 0.05, 0.2], dtype=np.float32),
+    )
+
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert not teleop.step_teleop(_config(), runtime, _session(), now=1.1)
+    assert not teleop.step_teleop(_config(), runtime, _session(), now=1.2)
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.3)
+    assert [c.rebase_arms for c in client.contexts] == [
+        (),
+        (False, True),
+        (False, True),
+        (False, True),
+    ]
+    assert runtime.teleop_execution.rebase_arms == ()
+
+
+def test_repeated_tick_exceptions_are_logged_at_most_once_per_second(
+    monkeypatch, caplog
+) -> None:
+    client = _Client([TeleopResult.from_command(QposCommand(np.zeros(4)))] * 3)
+    runtime = _runtime(client)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+
+    def fail_publish(*_args, **_kwargs):
+        raise RuntimeError("transport unavailable")
+
+    monkeypatch.setattr(runtime.transport, "publish_action", fail_publish)
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        for now in (1.0, 1.5, 2.1):
+            assert not teleop.step_teleop(_config(), runtime, _session(), now=now)
+    dropped = [r.getMessage() for r in caplog.records if "transport unavailable" in r.getMessage()]
+    assert len(dropped) == 2
+    assert all(message.startswith("Dropped teleop tick: ") for message in dropped)
+    assert "transport unavailable" in runtime.teleop_execution.last_fault
+
+
+def test_fault_log_throttle_is_per_kind_so_a_new_failure_is_never_hidden(
+    monkeypatch, caplog
+) -> None:
+    """Codex review round 2: a shared throttle let a hold warning hide a publish failure."""
+    client = _Client(
+        [
+            TeleopResult.rejected("right_arm held: IK position error 0.0453 m"),
+            TeleopResult.rejected("right_arm held: IK position error 0.0471 m"),
+            TeleopResult.from_command(QposCommand(np.zeros(4))),
+        ]
+    )
+    runtime = _runtime(client)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+
+    def fail_publish(*_args, **_kwargs):
+        raise RuntimeError("transport unavailable")
+
+    monkeypatch.setattr(runtime.transport, "publish_action", fail_publish)
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        for now in (1.0, 1.05, 1.1):
+            assert not teleop.step_teleop(_config(), runtime, _session(), now=now)
+    messages = [r.getMessage() for r in caplog.records if r.name == teleop.logger.name]
+    # The same kind (only the error value changed) is throttled; the new failure is not.
+    assert messages == [
+        "Teleop: right_arm held: IK position error 0.0453 m",
+        "Dropped teleop tick: teleop action publish failed: transport unavailable",
+    ]
+
+
+def test_fault_kinds_keep_joint_names_exception_types_and_empty_messages(
+    monkeypatch, caplog
+) -> None:
+    """Codex review round 3: joint1/joint2, ValueError/RuntimeError and a bare exception
+    must not be merged into one throttled kind (or dropped)."""
+    state = teleop.TeleopExecutionState()
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        teleop._report_fault(state, "left_arm held: IK limit: left_arm.joint1=1.6 outside", 1.0)
+        teleop._report_fault(state, "left_arm held: IK limit: left_arm.joint2=1.7 outside", 1.1)
+        teleop._report_fault(state, "left_arm held: IK limit: left_arm.joint2=1.8 outside", 1.2)
+    assert [r.getMessage() for r in caplog.records] == [
+        "Teleop: left_arm held: IK limit: left_arm.joint1=1.6 outside",
+        "Teleop: left_arm held: IK limit: left_arm.joint2=1.7 outside",
+    ]
+
+    client = _Client([TeleopResult.from_command(QposCommand(np.zeros(4)))] * 4)
+    runtime = _runtime(client)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+    errors = iter((ValueError("bad input"), RuntimeError("bad input"), ValueError("bad input")))
+
+    def fail_publish(*_args, **_kwargs):
+        raise next(errors)
+
+    monkeypatch.setattr(runtime.transport, "publish_action", fail_publish)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        for now in (2.0, 2.05, 2.1):
+            assert not teleop.step_teleop(_config(), runtime, _session(), now=now)
+
+        def bare_failure(*_args, **_kwargs):
+            raise AssertionError()
+
+        monkeypatch.setattr(teleop, "validate_joint_positions", bare_failure)
+        assert not teleop.step_teleop(_config(), runtime, _session(), now=2.15)
+    # The wrapped ValueError and RuntimeError are separate kinds (the third tick repeats
+    # the first and is throttled); the bare AssertionError is logged by its repr.
+    assert [r.getMessage() for r in caplog.records if r.name == teleop.logger.name] == [
+        "Dropped teleop tick: teleop action publish failed: bad input",
+        "Dropped teleop tick: teleop action publish failed: bad input",
+        "Dropped teleop tick: AssertionError()",
+    ]
+    assert runtime.teleop_execution.last_fault == "AssertionError()"
+
+
+def _kind_count(messages: list[tuple[str, str, float]]) -> int:
+    """Log each (message, error_type, now) and count the warnings it produced."""
+    state = teleop.TeleopExecutionState()
+    logged = []
+    original = teleop.logger.warning
+    teleop.logger.warning = lambda *args: logged.append(args)
+    try:
+        for message, error_type, now in messages:
+            teleop._report_fault(state, message, now, error_type=error_type)
+    finally:
+        teleop.logger.warning = original
+    return len(logged)
+
+
+def test_fault_kinds_ignore_addresses_and_array_padding() -> None:
+    """Codex review round 4: a hex address or numpy padding must not make every
+    repeat of one failure a new kind."""
+    assert _kind_count(
+        [
+            ("teleop IK failed: solver <Solver object at 0x7f3a2b10> diverged", "", 1.0),
+            ("teleop IK failed: solver <Solver object at 0x7f3a2c58> diverged", "", 1.03),
+        ]
+    ) == 1
+    first, second = (str(np.array([0.01, value] * 7)) for value in (0.02, 0.02001))
+    assert first.replace(" ", "") != second.replace(" ", "")  # padding really differs
+    assert _kind_count([(f"bad qpos {first}", "", 1.0), (f"bad qpos {second}", "", 1.03)]) == 1
+    # numpy prints whole floats as "1." and repr(np.float64) as "np.float64(1.0)".
+    assert _kind_count([("err [1. 0.]", "", 1.0), ("err [1.5 0.]", "", 1.03)]) == 1
+
+
+def test_fault_kinds_follow_the_implicit_exception_context() -> None:
+    def raised(context: Exception) -> BaseException:
+        try:
+            try:
+                raise context
+            except Exception:
+                raise RuntimeError("transport unavailable")
+        except RuntimeError as error:
+            return error
+
+    value, os_error = raised(ValueError("x")), raised(OSError("y"))
+    assert teleop._error_types(value) == "RuntimeError<-ValueError"
+    assert teleop._error_types(os_error) == "RuntimeError<-OSError"
+    suppressed = RuntimeError("explicit")
+    suppressed.__context__, suppressed.__suppress_context__ = ValueError(), True
+    assert teleop._error_types(suppressed) == "RuntimeError"
+    cyclic = RuntimeError("a")
+    cyclic.__context__ = ValueError("b")
+    cyclic.__context__.__context__ = cyclic
+    assert teleop._error_types(cyclic) == "RuntimeError<-ValueError"
+
+
+def test_an_exception_whose_str_raises_does_not_escape_the_tick(monkeypatch, caplog) -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise TypeError("no str")
+
+        def __repr__(self) -> str:
+            raise TypeError("no repr")
+
+    client = _Client([TeleopResult.from_command(QposCommand(np.zeros(4)))])
+    runtime = _runtime(client)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+
+    def unprintable(*_args, **_kwargs):
+        raise Unprintable()
+
+    monkeypatch.setattr(teleop, "validate_joint_positions", unprintable)
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        assert not teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert runtime.teleop_execution.last_fault == "<unprintable Unprintable>"
+    assert [r.getMessage() for r in caplog.records] == [
+        "Dropped teleop tick: <unprintable Unprintable>"
+    ]
+
+
+def test_fault_warnings_have_an_overall_budget_and_summarize_the_excess(caplog) -> None:
+    """Whatever the kind key misses, a per-tick changing message cannot flood the log;
+    over-budget faults (Codex round 5: even one competing with the flood every tick)
+    are summarized with their counts once the window ends."""
+    state = teleop.TeleopExecutionState()
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        for window in range(3):
+            for tick in range(30):  # 30 Hz: 5 unstable kinds, then one real fault
+                now = 1.0 + window + tick / 30
+                if tick < 5:
+                    teleop._report_fault(state, f"unstable tok{window}x{tick}", now)
+                else:
+                    teleop._report_fault(state, "transport unavailable", now)
+        teleop._flush_fault_window(state, 4.0)
+    messages = [r.getMessage() for r in caplog.records]
+    summaries = [m for m in messages if m.startswith("Teleop faults over the log budget")]
+    # The summary at 2.0 counts as logging the fault, so its own 1 s throttle skips
+    # window 2; window 3's repeats are summarized at 4.0. Never more than budget + 1
+    # lines per window.
+    assert summaries == [
+        "Teleop faults over the log budget: Teleop: transport unavailable (x25)",
+        "Teleop faults over the log budget: Teleop: transport unavailable (x25)",
+    ]
+    assert len(messages) == 3 * teleop._FAULT_LOG_BUDGET + 2
+
+
+def test_a_one_tick_fault_over_budget_is_summarized_after_recovery(
+    monkeypatch, caplog
+) -> None:
+    state = teleop.TeleopExecutionState()
+    for tick in range(teleop._FAULT_LOG_BUDGET):
+        teleop._report_fault(state, f"unstable tok{tick}", 1.0 + tick / 30)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        teleop._report_fault(state, "right_arm held: IK position error 0.05 m", 1.2)
+        assert caplog.records == []
+        # Recovered: the next ticks publish normally; the window still ends.
+        client = _Client([TeleopResult.from_command(QposCommand(np.zeros(4)))])
+        runtime = _runtime(client)
+        runtime.teleop_execution.fault_logged_at = state.fault_logged_at
+        runtime.teleop_execution.fault_window_start = state.fault_window_start
+        runtime.teleop_execution.fault_window_logged = state.fault_window_logged
+        runtime.teleop_execution.faults_pending = state.faults_pending
+        monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+        assert teleop.step_teleop(_config(), runtime, _session(), now=2.1)
+    assert [r.getMessage() for r in caplog.records] == [
+        "Teleop faults over the log budget: "
+        "Teleop: right_arm held: IK position error 0.05 m (x1)"
+    ]
+
+
+def test_a_failing_fault_report_never_escapes_the_tick(monkeypatch) -> None:
+    """Codex round 5: a raising log handler (or __cause__ property) must not stop the
+    control loop."""
+    client = _Client([TeleopResult.from_command(QposCommand(np.zeros(4)))])
+    runtime = _runtime(client)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+
+    def fail_publish(*_args, **_kwargs):
+        raise RuntimeError("transport unavailable")
+
+    def broken_log(*_args, **_kwargs):
+        raise OSError("log disk full")
+
+    monkeypatch.setattr(runtime.transport, "publish_action", fail_publish)
+    monkeypatch.setattr(teleop.logger, "warning", broken_log)
+    assert not teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    # Round 7: logging itself never raises any more, so the real fault is kept.
+    assert "transport unavailable" in runtime.teleop_execution.last_fault
+    assert runtime.teleop_execution.condition is teleop.TeleopExecutionCondition.REJECTED
+
+
+def test_a_full_kind_table_keeps_recent_kinds_throttled(caplog) -> None:
+    """Codex round 5: reaching the kind cap must not reset a recent kind's throttle."""
+    state = teleop.TeleopExecutionState()
+    for index in range(teleop._FAULT_KINDS_MAX - 1):
+        teleop._mark_fault_logged(state, f"old kind {index}", 0.0)
+    with caplog.at_level("WARNING", logger=teleop.logger.name):
+        teleop._report_fault(state, "recent fault", 16.1)
+        for index in range(3):
+            teleop._report_fault(state, f"new kind tok{index}", 16.2 + index / 30)
+        teleop._report_fault(state, "recent fault", 17.0)
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages.count("Teleop: recent fault") == 1
+    assert len(state.fault_logged_at) <= teleop._FAULT_KINDS_MAX
+
+
+def test_a_failing_summary_log_does_not_stall_the_control_loop(monkeypatch) -> None:
+    """Codex round 6: the window must advance even if logging the summary raises."""
+    client = _Client([TeleopResult.from_command(QposCommand(np.zeros(4)))] * 3)
+    runtime = _runtime(client)
+    state = runtime.teleop_execution
+    state.faults_pending = {"kind": ("Teleop: something", 3)}
+    state.fault_window_start = 0.0
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+
+    def broken_log(*_args, **_kwargs):
+        raise OSError("log disk full")
+
+    monkeypatch.setattr(teleop.logger, "warning", broken_log)
+    published = [teleop.step_teleop(_config(), runtime, _session(), now=t) for t in (2.0, 2.1, 2.2)]
+    assert all(result is not None for result in published)
+    assert state.faults_pending == {}
+
+
+def test_commands_never_run_more_than_the_lead_ahead_of_the_measured_arm() -> None:
+    from robots.safety import limit_toward_measured
+
+    runtime = _runtime(_Client([]))
+    runtime.robot.joint_position_limits = _unit_limits(runtime)
+    grippers = list(runtime.robot.gripper_indices)
+    measured = np.zeros(runtime.robot.total_action_dim, dtype=np.float32)
+    command = np.full_like(measured, 0.4)
+    out = limit_toward_measured(runtime.robot, command, measured, lead=0.15)
+    joints = [i for i in range(out.size) if i not in grippers]
+    np.testing.assert_allclose(out[joints], 0.15)
+    np.testing.assert_allclose(out[grippers], 0.4)  # grippers are not arm joints
+
+
+def _unit_limits(runtime):
+    return {
+        group.name: {name: (0.0, 1.0) for name in group.joint_names}
+        for group in runtime.robot.actuator_groups
+    }
+
+
+def _gate_case(monkeypatch, *, previous, measured, solved, active=(True, False), fk_offset=None):
+    """One EEF tick on the 2 x (1 joint + gripper) test robot with [0, 1] limits."""
+    target = np.asarray([0, 0, 0, 1, 0, 0, 0, 0.5] * 2, dtype=np.float32)
+    client = _Client([TeleopResult.from_command(CanonicalEefCommand(target, active))])
+    runtime = _runtime(client)
+    runtime.robot.joint_position_limits = _unit_limits(runtime)
+    runtime.transport.qpos = np.asarray(measured, dtype=np.float32)
+    state = runtime.teleop_execution
+    state.last_safe_qpos = np.asarray(previous, dtype=np.float32)
+    tracked = target.copy()
+    if fk_offset is not None:
+        tracked[: fk_offset.size] += fk_offset
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: tracked.copy())
+    monkeypatch.setattr(
+        teleop, "solve_canonical_eef", lambda *_a, **_k: np.asarray(solved, dtype=np.float32)
+    )
+    return runtime, state
+
+
+def test_a_held_arm_too_far_from_its_last_command_stops_where_it_is(monkeypatch) -> None:
+    """Codex rounds 7 and 9: a held arm's last command 0.25 rad from the arm is past the
+    0.15 rad lead. Clipping it would be a new, unchecked target: the arm stops instead."""
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.0, 0.5, 0.40, 0.5], measured=[0.0, 0.5, 0.15, 0.5],
+        solved=[0.05, 0.5, 0.9, 0.5],
+    )
+    state.max_command_lead_rad = 0.15
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.05, 0.5, 0.15, 0.5], atol=1e-6)
+    assert "right_arm stopped where it is" in state.last_fault
+
+
+def test_a_joint_never_ends_deeper_in_the_margin_band_than_measured(monkeypatch) -> None:
+    """Codex round 7: previous 0.02, measured 0.06, IK 0.01 published 0.02, deeper
+    into the 5 deg band at the 0 limit than the joint really is."""
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.02, 0.5, 0.5, 0.5], measured=[0.06, 0.5, 0.5, 0.5],
+        solved=[0.01, 0.5, 0.5, 0.5],
+    )
+    state.command_limit_margin_rad = 0.0872665
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert runtime.transport.published[0][1][0] == pytest.approx(0.06)
+
+
+class _StubClearance:
+    """Arm i is unsafe whenever its joint command is above ``bad_above[i]``."""
+
+    def __init__(self, bad_above):
+        self.bad_above = bad_above
+        self.calls = []
+
+    def violations(
+        self, _solver, command, measured, arm_joints, fixed=(), holding=(), previous=None
+    ):
+        self.calls.append(np.asarray(command).copy())
+        return [
+            (i, "too low")
+            for i, joints in enumerate(arm_joints)
+            if i not in fixed and float(np.max(command[joints])) > self.bad_above[i]
+        ]
+
+
+def test_a_held_arm_whose_last_command_turned_unsafe_stops_where_it_is(monkeypatch) -> None:
+    """Codex round 7: the held (or idle) arm's last command was re-published without a
+    check; an earlier recovery command can be unsafe against newer feedback."""
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.0, 0.5, 0.40, 0.5], measured=[0.0, 0.5, 0.20, 0.5],
+        solved=[0.05, 0.5, 0.9, 0.5],
+    )
+    state.clearance = _StubClearance([1.0, 0.35])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.05, 0.5, 0.20, 0.5], atol=1e-6)
+    assert "right_arm stopped where it is: too low" in state.last_fault
+
+
+def test_a_moving_arm_falls_back_to_its_last_command_then_to_a_stop(monkeypatch) -> None:
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    # The new command (0.5) is unsafe, the last one (0.3) is fine: held there.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.30, 0.5, 0.5, 0.5], measured=[0.25, 0.5, 0.5, 0.5],
+        solved=[0.9, 0.5, 0.5, 0.5],
+    )
+    state.clearance = _StubClearance([0.35, 1.0])
+    # Held exactly at its last command: nothing new to publish, the client re-anchors.
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is None
+    assert runtime.transport.published == []
+    np.testing.assert_allclose(state.clearance.calls[-1], [0.30, 0.5, 0.5, 0.5], atol=1e-6)
+    assert state.rebase_arms == (True, False)
+    # Both unsafe: it stops at the measured joint, and the client re-anchors it.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.40, 0.5, 0.5, 0.5], measured=[0.25, 0.5, 0.5, 0.5],
+        solved=[0.9, 0.5, 0.5, 0.5],
+    )
+    state.clearance = _StubClearance([0.35, 1.0])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.25, 0.5, 0.5, 0.5], atol=1e-6)
+    assert state.rebase_arms == (True, False)
+
+
+def test_when_every_arm_is_held_an_unsafe_last_command_is_still_replaced(monkeypatch) -> None:
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    # The only active arm misses its target by 1 m (held), and its last command is unsafe.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.40, 0.5, 0.5, 0.5], measured=[0.25, 0.5, 0.5, 0.5],
+        solved=[0.45, 0.5, 0.5, 0.5], fk_offset=np.asarray([1.0, 0, 0]),
+    )
+    state.clearance = _StubClearance([0.35, 1.0])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.25, 0.5, 0.5, 0.5], atol=1e-6)
+    # Nothing unsafe and nothing moving: nothing new is published.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.30, 0.5, 0.5, 0.5], measured=[0.25, 0.5, 0.5, 0.5],
+        solved=[0.45, 0.5, 0.5, 0.5], fk_offset=np.asarray([1.0, 0, 0]),
+    )
+    state.clearance = _StubClearance([0.35, 1.0])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is None
+    assert runtime.transport.published == []
+
+
+def test_the_follow_summary_says_what_limits_the_arm(monkeypatch, caplog) -> None:
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.40, 0.5, 0.5, 0.5], measured=[0.25, 0.5, 0.5, 0.5],
+        solved=[0.9, 0.5, 0.5, 0.5],
+    )
+    state.max_command_lead_rad = 0.20
+    with caplog.at_level("INFO", logger=teleop.logger.name):
+        assert teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    lines = [r.getMessage() for r in caplog.records if "Teleop follow" in r.getMessage()]
+    assert len(lines) == 1
+    # Step cap: 0.40 -> 0.50. Lead cap: 0.25 + 0.20 = 0.45, which is what was published.
+    assert "ticks=1 step_capped=1 lead_capped=1 max_lead=0.200 rad (left_arm.l0)" in lines[0]
+    assert state.follow_ticks == 0
+
+
+def _idle_case(monkeypatch, result, previous, measured):
+    client = _Client([result])
+    runtime = _runtime(client)
+    runtime.robot.joint_position_limits = _unit_limits(runtime)
+    runtime.transport.qpos = np.asarray(measured, dtype=np.float32)
+    state = runtime.teleop_execution
+    state.last_safe_qpos = np.asarray(previous, dtype=np.float32)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    return runtime, state
+
+
+_NO_COMMAND = {
+    "idle": lambda: TeleopResult.idle(),
+    "rejected": lambda: TeleopResult.rejected("input is stale"),
+    "lost": lambda: TeleopClientError("WebXR frame lost"),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_NO_COMMAND))
+def test_ticks_without_a_command_still_check_the_held_command(monkeypatch, kind) -> None:
+    """Codex round 8: idle, rejected and lost-input ticks returned without any check,
+    while the SDK kept driving the arm to the last command."""
+    runtime, state = _idle_case(
+        monkeypatch, _NO_COMMAND[kind](), [0.40, 0.5, 0.5, 0.5], [0.20, 0.5, 0.5, 0.5]
+    )
+
+    class _Clearance(_StubClearance):
+        def deeper(self, *_args):
+            return False
+
+    state.clearance = _Clearance([0.35, 1.0])
+    published = teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert published is not None
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.20, 0.5, 0.5, 0.5], atol=1e-6)
+    assert "left_arm stopped where it is: too low" in state.last_fault
+    np.testing.assert_allclose(state.last_safe_qpos, [0.20, 0.5, 0.5, 0.5], atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", sorted(_NO_COMMAND))
+def test_a_safe_hold_publishes_nothing_and_ignores_encoder_noise(monkeypatch, kind) -> None:
+    runtime, state = _idle_case(
+        monkeypatch, _NO_COMMAND[kind](), [0.40, 0.5, 0.5, 0.5], [0.401, 0.5, 0.5, 0.5]
+    )
+    state.max_command_lead_rad = 0.30
+    state.clearance = _StubClearance([1.0, 1.0])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is None
+    assert runtime.transport.published == []
+
+
+def test_a_hold_never_moves_an_arm_toward_a_far_away_last_command(monkeypatch) -> None:
+    """Blocked, or moved by something else: it stops at the measured joint, not 0.30 rad
+    toward the old target as the lead clip alone would."""
+    runtime, state = _idle_case(
+        monkeypatch, TeleopResult.idle(), [0.90, 0.5, 0.5, 0.5], [0.20, 0.5, 0.5, 0.5]
+    )
+    state.max_command_lead_rad = 0.30
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is not None
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.20, 0.5, 0.5, 0.5], atol=1e-6)
+    assert "left_arm stopped where it is" in state.last_fault
+
+
+def test_a_hold_before_any_command_publishes_nothing(monkeypatch) -> None:
+    runtime, state = _idle_case(
+        monkeypatch, TeleopResult.idle(), [0.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5]
+    )
+    state.last_safe_qpos = None
+    state.clearance = _StubClearance([0.0, 0.0])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is None
+    assert runtime.transport.published == []
+
+
+def test_a_dropped_tick_still_checks_the_held_command(monkeypatch) -> None:
+    runtime, state = _idle_case(
+        monkeypatch, RuntimeError("client bug"), [0.90, 0.5, 0.5, 0.5], [0.20, 0.5, 0.5, 0.5]
+    )
+    state.max_command_lead_rad = 0.30
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is not None
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.20, 0.5, 0.5, 0.5], atol=1e-6)
+
+
+def test_a_stop_is_published_however_small_it_is(monkeypatch) -> None:
+    """Codex round 9: the arm rose 0.004 rad out of the band, the last command was refused
+    and the stop chosen, but the noise deadband dropped it, and the SDK kept driving down."""
+    for result in (TeleopResult.idle(), TeleopResult.rejected("stale")):
+        runtime, state = _idle_case(
+            monkeypatch, result, [0.40, 0.5, 0.5, 0.5], [0.397, 0.5, 0.5, 0.5]
+        )
+        state.clearance = _StubClearance([0.398, 1.0])
+        assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is not None
+        np.testing.assert_allclose(
+            runtime.transport.published[0][1], [0.397, 0.5, 0.5, 0.5], atol=1e-6
+        )
+    # The same through the all-arms-held EEF path.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.40, 0.5, 0.5, 0.5], measured=[0.397, 0.5, 0.5, 0.5],
+        solved=[0.45, 0.5, 0.5, 0.5], fk_offset=np.asarray([1.0, 0, 0]),
+    )
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    state.clearance = _StubClearance([0.398, 1.0])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is not None
+    np.testing.assert_allclose(runtime.transport.published[0][1], [0.397, 0.5, 0.5, 0.5], atol=1e-6)
+
+
+def _stop_case(monkeypatch, results, solved):
+    """A left arm stopped at 0.3 by a clearance check refusing targets above 0.35."""
+    import core.app.handlers.io as io
+
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.5, 0.5, 0.5, 0.5], measured=[0.3, 0.5, 0.5, 0.5], solved=solved
+    )
+    runtime.teleop_client = _Client(results)
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    state.clearance = _StubClearance([0.35, 1.0])
+    return runtime, state
+
+
+def _eef_result(active):
+    target = np.asarray([0, 0, 0, 1, 0, 0, 0, 0.5] * 2, dtype=np.float32)
+    return TeleopResult.from_command(CanonicalEefCommand(target, active))
+
+
+def _left_targets(runtime):
+    return [float(action[0]) for _, action in runtime.transport.published]
+
+
+def test_a_stopped_arm_takes_no_command_until_the_operator_engages_it_again(monkeypatch) -> None:
+    """Codex round 10: each accepted command re-armed the stop, so stops alternating with
+    tiny accepted commands walked the target down. Only a new engagement re-arms it."""
+    on, off = (True, False), (False, False)
+    runtime, state = _stop_case(
+        monkeypatch, [_eef_result(a) for a in (on, on, on, off, off, on)], [0.32, 0.5, 0.5, 0.5]
+    )
+    for i in range(3):
+        teleop.step_teleop(_config(), runtime, _session(), now=1.0 + i / 30)
+    assert state.halted == [True, False]
+    assert _left_targets(runtime) == pytest.approx([0.3] * 3)  # stopped; commands ignored
+    assert state.rebase_arms == (True, False) and "left_arm is stopped" in state.last_fault
+    # Releasing alone does not re-arm it; the rising edge of the next engagement does.
+    teleop.step_teleop(_config(), runtime, _session(), now=1.2)
+    teleop.step_teleop(_config(), runtime, _session(), now=1.3)
+    assert state.halted == [True, False]
+    assert _left_targets(runtime)[-1] == pytest.approx(0.3)
+    teleop.step_teleop(_config(), runtime, _session(), now=1.4)
+    assert state.halted == [False, False]
+    assert _left_targets(runtime)[-1] == pytest.approx(0.32)
+
+
+def test_a_stopped_arm_refused_again_stops_everything_until_arm_is_cycled(monkeypatch) -> None:
+    """Codex round 10: a latched arm kept a refused target, exempt from the check. With
+    no other way out left, every arm stops and nothing more is published."""
+    runtime, state = _stop_case(monkeypatch, [_eef_result((True, False))], [0.32, 0.5, 0.5, 0.5])
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is not None
+    assert state.halted == [True, False] and not state.halted_all
+    runtime.transport.qpos = np.asarray([0.31, 0.5, 0.48, 0.5], dtype=np.float32)
+    state.clearance.bad_above = [0.25, 1.0]  # the kept 0.3 is refused now
+    runtime.teleop_client = _Client([TeleopResult.idle()] * 3)
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.1) is not None
+    np.testing.assert_allclose(
+        runtime.transport.published[-1][1], [0.31, 0.5, 0.48, 0.5], atol=1e-6
+    )
+    assert "all arms stopped" in state.halted_all + state.last_fault
+    count = len(runtime.transport.published)
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.2) is None
+    assert len(runtime.transport.published) == count and "turn ARM off" in state.last_fault
+    # Nor through the path that re-checks a hold after a dropped tick.
+    here = np.asarray([0.31, 0.5, 0.48, 0.5], dtype=np.float32)
+    assert teleop._recheck_hold(_config(), runtime, state, here, here, 1.25, None) is None
+    assert len(runtime.transport.published) == count
+    # Turning ARM off and on clears it.
+    teleop.reset_teleop(runtime)
+    teleop._sync_stop_state(state, 2)
+    assert state.halted == [False, False] and not state.halted_all
+
+
+def test_a_stop_that_was_never_published_is_not_used_up(monkeypatch) -> None:
+    """Codex round 10: the stop was recorded before validation and publication, so a
+    failed publish left the arm with a used stop that never reached the robot."""
+    runtime, state = _stop_case(
+        monkeypatch, [_eef_result((True, False)), _eef_result((True, False))], [0.32, 0.5, 0.5, 0.5]
+    )
+    publish = runtime.transport.publish_action
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("bus down")
+
+    runtime.transport.publish_action = fail
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.0) is None
+    assert state.halted == [False, False]
+    runtime.transport.publish_action = publish
+    assert teleop.step_teleop(_config(), runtime, _session(), now=1.1) is not None
+    assert _left_targets(runtime)[-1] == pytest.approx(0.3)
+    assert state.halted == [True, False]
+
+
+def test_a_sagging_joint_cannot_walk_a_qpos_target_into_the_margin_band(monkeypatch) -> None:
+    """Codex round 11: the Qpos path had no last-command baseline for the margin band.
+    Feedback 1 mrad below the last target, a request for 0: 0.08 walked to 0 in 80 ticks."""
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.08, 0.5, 0.5, 0.5], measured=[0.079, 0.5, 0.5, 0.5],
+        solved=[0.08, 0.5, 0.5, 0.5],
+    )
+    state.command_limit_margin_rad = 0.0872665
+    request = np.asarray([0.0, 0.5, 0.5, 0.5], dtype=np.float32)
+    for k in range(80):
+        runtime.teleop_client = _Client([TeleopResult.from_command(QposCommand(request))])
+        teleop.step_teleop(_config(), runtime, _session(), now=1.0 + k / 30)
+        target = runtime.transport.published[-1][1].copy()
+        assert target[0] >= 0.08 - 1e-6, (k, target[0])
+        target[0] -= 0.001
+        runtime.transport.qpos = target
+    # A joint really above the band still takes it, down to the band's edge.
+    runtime.transport.qpos = np.asarray([0.3, 0.5, 0.5, 0.5], dtype=np.float32)
+    state.last_safe_qpos = np.asarray([0.3, 0.5, 0.5, 0.5], dtype=np.float32)
+    state.max_qpos_step = 0.5
+    runtime.teleop_client = _Client([TeleopResult.from_command(QposCommand(request))])
+    teleop.step_teleop(_config(), runtime, _session(), now=9.0)
+    assert runtime.transport.published[-1][1][0] == pytest.approx(0.0872665)
+
+
+def _flags(state):
+    return state.follow_tick_step_capped, state.follow_tick_lead_capped
+
+
+def test_follow_flags_name_the_limit_that_acted(monkeypatch) -> None:
+    """Codex round 8: a clearance fallback read as lead_capped with the lead disabled,
+    an all-held tick as step_capped, and Qpos commands inherited stale flags."""
+    import core.app.handlers.io as io
+
+    monkeypatch.setattr(io, "ensure_ik_solver", lambda *_args: object())
+    # Clearance fallback, no lead configured: neither flag from the fallback itself.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.30, 0.5, 0.5, 0.5], measured=[0.25, 0.5, 0.5, 0.5],
+        solved=[0.32, 0.5, 0.5, 0.5],
+    )
+    state.clearance = _StubClearance([0.31, 1.0])
+    teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert _flags(state) == (False, False)
+    # All arms held by the IK check: the step clip never ran.
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.30, 0.5, 0.5, 0.5], measured=[0.30, 0.5, 0.5, 0.5],
+        solved=[0.9, 0.5, 0.5, 0.5], fk_offset=np.asarray([1.0, 0, 0]),
+    )
+    teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert _flags(state) == (False, False)
+    # Qpos command: stale flags are cleared, and a real step clip is seen.
+    client = _Client(
+        [
+            TeleopResult.from_command(QposCommand(np.asarray([0.0, 0.5, 0.0, 0.5]))),
+            TeleopResult.from_command(QposCommand(np.asarray([0.9, 0.5, 0.0, 0.5]))),
+        ]
+    )
+    runtime = _runtime(client)
+    state = runtime.teleop_execution
+    runtime.transport.qpos = np.zeros(4, dtype=np.float32)
+    monkeypatch.setattr(teleop, "forward_canonical_eef", lambda *_args: np.zeros(16))
+    state.follow_tick_step_capped = state.follow_tick_lead_capped = True
+    teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert _flags(state) == (False, False)
+    teleop.step_teleop(_config(), runtime, _session(), now=1.1)
+    assert _flags(state) == (True, False)
+
+
+def test_a_raising_log_handler_never_loses_a_published_action(monkeypatch) -> None:
+    """Codex round 7: with one arm held, the post-publish fault log raised, and the
+    tick reported nothing although the action had gone out."""
+    runtime, state = _gate_case(
+        monkeypatch, previous=[0.0, 0.5, 0.5, 0.5], measured=[0.0, 0.5, 0.5, 0.5],
+        solved=[0.05, 0.5, 0.5, 0.5], active=(True, True),
+        fk_offset=np.asarray([0, 0, 0, 0, 0, 0, 0, 0, 1.0, 0, 0]),
+    )
+
+    def broken_log(*_args, **_kwargs):
+        raise OSError("log disk full")
+
+    monkeypatch.setattr(teleop.logger, "warning", broken_log)
+    published = teleop.step_teleop(_config(), runtime, _session(), now=1.0)
+    assert published is not None and len(runtime.transport.published) == 1
+    assert "right_arm held" in state.last_fault

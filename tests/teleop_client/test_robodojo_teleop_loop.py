@@ -111,18 +111,26 @@ def _tip_ws(config, runtime, group):
     return station.base_from_workstation(group).T @ eef[index * 8 : index * 8 + 3]
 
 
-def _run(config, runtime, hand, seconds, script):
-    """Step teleop at 30 Hz, calling script(fraction) first; return ticks that moved nothing."""
+def _run(config, runtime, hand, seconds, script, moving_until=1.0):
+    """Step teleop at 30 Hz, calling script(fraction) first.
+
+    Returns (ticks that moved nothing while the hand still moved, i.e. up to
+    ``moving_until``; ticks that held an arm as out of reach). Once the hand stops,
+    an arm that has caught up rightly stops too.
+    """
     state = runtime.teleop_execution
     ticks = int(seconds * RATE)
-    idle = 0
+    idle = held = 0
     for k in range(1, ticks + 1):
         script(k / ticks)
         before = runtime.transport.q.copy()
         published = teleop._step_active_teleop(config, runtime, state, hand, k / RATE)
-        if published is None or np.allclose(runtime.transport.q, before):
+        stalled = published is None or np.allclose(runtime.transport.q, before)
+        if stalled and k / ticks <= moving_until:
             idle += 1
-    return idle
+        if state.rebase_arms:
+            held += 1
+    return idle, held
 
 
 def _move(config, runtime, hand, side, delta_ws, seconds, settle=1.5):
@@ -152,9 +160,9 @@ def test_arm_follows_from_home_and_recovers_after_leaving_the_box(loop, side) ->
         up, drops_up = _move(config, runtime, hand, side, [0, 0, 0.06], 1.5)
     finally:
         logging.disable(logging.NOTSET)
-    # 10 cm of hand at position_scale 0.5 -> about 5 cm of fingertip, forward.
-    assert forward[0] > 0.035 and abs(forward[1]) < 0.01
-    # Pushing 30 cm down (far past the box floor) then lifting 6 cm moves the arm up at once.
+    # 10 cm of hand -> 10 cm of link6 forward (1:1).
+    assert forward[0] > 0.09 and abs(forward[1]) < 0.01
+    # Pushing 30 cm down (far past the tool floor) then lifting 6 cm moves the arm up at once.
     assert up[2] > 0.015
     assert drops_forward == drops_down == drops_up == []
 
@@ -170,7 +178,7 @@ def test_new_long_press_restarts_after_an_over_rotated_wrist(any_loop, side) -> 
         def twist(fraction):
             hand.rotation[side] = Rotation.from_euler("y", 150 * fraction, degrees=True)
 
-        twisting_idle = _run(config, runtime, hand, 3.0, twist)
+        twisting_idle, twisting_held = _run(config, runtime, hand, 3.0, twist)
         _run(config, runtime, hand, 1.0, lambda _f: None)
         # Release, relax the wrist back, long-press again.
         hand.engaged[side] = False
@@ -187,12 +195,16 @@ def test_new_long_press_restarts_after_an_over_rotated_wrist(any_loop, side) -> 
             step = UPSTREAM_WS_FROM_XR.T @ np.asarray([0.10 * min(fraction * 1.25, 1.0), 0, 0])
             hand.position[side] = start_hand + step
 
-        forward_idle = _run(config, runtime, hand, 2.5, forward)
+        forward_idle, forward_held = _run(config, runtime, hand, 2.5, forward, moving_until=0.8)
     finally:
         logging.disable(logging.NOTSET)
     moved = _tip_ws(config, runtime, group) - start_tip
-    # The arm kept following while twisting (unreachable ticks hold one arm, briefly).
+    # The twist really went out of reach (the arm was held and re-anchored), yet the
+    # arm kept following.
+    assert twisting_held >= 1
     assert twisting_idle <= 5
-    # After the new long press it follows the hand at once: 10 cm -> about 5 cm forward.
-    assert forward_idle == 0
-    assert moved[0] > 0.035
+    # After the new long press it follows the hand at once: 10 cm of hand -> almost
+    # 10 cm forward (the twisted wrist still sits in its 5 deg limit band, so the best
+    # reachable pose falls a little short).
+    assert forward_idle == 0 and forward_held == 0
+    assert moved[0] > 0.08

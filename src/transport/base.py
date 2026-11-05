@@ -215,6 +215,10 @@ class TransportBridge(abc.ABC):
         """Return the backend's current HIL capability and activation state."""
         return HilStatus(supported=False, error="Transport does not support HIL")
 
+    def hardware_fault(self) -> str:
+        """Why an enabled arm cannot follow commands; "" when healthy or not reported."""
+        return ""
+
     def poll_operator_event(self) -> str | None:
         """Return one edge-triggered hardware operator event, if supported."""
         return None

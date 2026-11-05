@@ -1,7 +1,8 @@
-"""Colour-camera cache for the ARX X5 hardware node (RealSense D405 + Orbbec).
+"""Colour-camera cache for the ARX X5 hardware node (RealSense + Orbbec).
 
 Robodojo cameras come from ``robots.zoo.arx_x5.station.CAMERAS``: an Orbbec Gemini
-335L for ``cam_high`` and two D405 wrist cameras. Images are published as BGR.
+335L for ``cam_high`` and two RealSense wrist cameras (left D435, right D435i since
+2026-11-05; D405s before, hence the ``D405`` names below). Images are published as BGR.
 """
 
 from __future__ import annotations
@@ -33,7 +34,9 @@ DEFAULT_ARX_X5_ORBBEC_CAMERAS: dict[str, str] = {
 ROTATE_180_CAMERAS: frozenset[str] = frozenset(
     key for key, (_, _, rotate) in station.CAMERAS.items() if rotate
 )
-# The Robodojo D405s deliver no colour frames in 640x480; 848x480 works (2026-10-30).
+# The old Robodojo D405s delivered no colour frames in 640x480; 848x480 worked
+# (2026-10-30). The D435/D435i deliver both (checked 2026-11-05); 848x480 is kept so
+# the published image keeps the same full, resized view.
 DEFAULT_D405_NATIVE_RESOLUTION: tuple[int, int] = (848, 480)
 DEFAULT_ARX_X5_D405_PROFILE_PATH = Path(__file__).with_name("d405_profile.yaml")
 

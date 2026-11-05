@@ -46,7 +46,9 @@ def validate_joint_positions(robot, qpos) -> None:
             raise ValueError(f"Joint limit: {name} outside [{lower}, {upper}] rad")
 
 
-def project_teleop_command(robot, qpos, *, solver_tolerance=0.0, margin=0.0, groups=None):
+def project_teleop_command(
+    robot, qpos, *, solver_tolerance=0.0, margin=0.0, groups=None, reference=None, measured=None
+):
     """Clip an IK solution into the teleop command range.
 
     The IK treats joint limits as a soft (augmented-Lagrangian) constraint, so a
@@ -54,9 +56,13 @@ def project_teleop_command(robot, qpos, *, solver_tolerance=0.0, margin=0.0, gro
     pose needs the joint past its limit. Overshoot past the URDF limits of at most
     ``solver_tolerance`` is projected back; more raises, and the teleop handler then
     holds that arm. Either way the caller still checks the projected pose by FK. The
-    command range is the URDF range shrunk by ``margin`` on each side,
-    widened only as far as needed to contain HOME (``robot.initial_qpos``: a folded
-    rest pose may sit inside the margin), and every solution is clipped into it.
+    command range is the URDF range shrunk by ``margin`` on each side, and every
+    solution is clipped into it. A joint already inside that margin band (a folded
+    rest pose such as HOME may sit there) may stay or move out but never deeper
+    (PhysRSI's rule): the range is widened only up to the shallower of ``reference``
+    (the arm's last command, so measurement noise or sag cannot ratchet it deeper) and
+    ``measured`` (where the joint really is). Without either, the range is widened to
+    contain HOME (``robot.initial_qpos``).
     ``groups`` (actuator group names) limits the check and the clipping to those
     groups, so one arm's overshoot can be handled without touching the other arm.
     """
@@ -67,7 +73,9 @@ def project_teleop_command(robot, qpos, *, solver_tolerance=0.0, margin=0.0, gro
     if not np.isfinite(margin) or not 0 <= margin <= 0.5:
         raise ValueError("command limit margin must be finite and within [0, 0.5] rad")
     value = _vector(robot, qpos)
-    home = _vector(robot, robot.initial_qpos) if margin > 0 else None
+    anchors = [_vector(robot, a) for a in (reference, measured) if a is not None]
+    if not anchors and margin > 0:
+        anchors = [_vector(robot, robot.initial_qpos)]
     selected = None if groups is None else {str(group) for group in groups}
     for group, index, name, lower, upper in _group_bounds(robot):
         if selected is not None and group not in selected:
@@ -77,11 +85,53 @@ def project_teleop_command(robot, qpos, *, solver_tolerance=0.0, margin=0.0, gro
                 f"IK limit: {name}={value[index]:.5f} outside [{lower}, {upper}] rad "
                 f"by more than {tolerance} rad"
             )
-        low, high = lower, upper
-        if home is not None:
-            low = min(lower + margin, home[index])
-            high = max(upper - margin, home[index])
+        low, high = lower + margin, upper - margin
+        if anchors:
+            low = min(low, max(lower, max(anchor[index] for anchor in anchors)))
+            high = max(high, min(upper, min(anchor[index] for anchor in anchors)))
         value[index] = np.clip(value[index], low, high)
+    return value
+
+
+def limit_toward_measured(robot, qpos, measured, *, margin=0.0, lead=0.0, reference=None):
+    """Final per-joint bounds of a teleop command, relative to the measured joints.
+
+    - Margin band (PhysRSI): a joint may not end deeper inside the ``margin`` band at
+      either URDF limit than it is measured now, nor than ``reference`` (the last
+      command) if given, so that a sagging joint cannot walk a target into the band.
+    - Lead (``lead`` > 0): a joint command stays within ``lead`` rad of the measured
+      joint, so a trailing arm is never asked to cover more than that at once.
+    The clip only ever moves a command toward the measured joint or the reference.
+    Grippers are untouched.
+    """
+    margin, lead = float(margin), float(lead)
+    if not np.isfinite(margin) or not 0 <= margin <= 0.5:
+        raise ValueError("command limit margin must be finite and within [0, 0.5] rad")
+    if not np.isfinite(lead) or lead < 0:
+        raise ValueError("command lead must be finite and >= 0 rad")
+    value = _vector(robot, qpos)
+    now = _vector(robot, measured)
+    anchor = now if reference is None else _vector(robot, reference)
+    for index, _name, lower, upper in _bounds(robot):
+        here = float(np.clip(now[index], lower, upper))
+        last = float(np.clip(anchor[index], lower, upper))
+        low = min(lower + margin, max(here, last))
+        high = max(upper - margin, min(here, last))
+        if lead > 0:
+            low, high = max(low, here - lead), min(high, here + lead)
+        value[index] = np.clip(value[index], low, high)
+    return value
+
+
+def clip_to_limits(robot, qpos):
+    """Arm joints clipped into their limits however far outside (grippers untouched).
+
+    Only for stopping an arm that no longer follows commands (a hardware fault), where
+    raising like ``bounded_feedback`` would leave the other arms unstopped.
+    """
+    value = _vector(robot, qpos)
+    for index, _name, lower, upper in _bounds(robot):
+        value[index] = np.clip(value[index], lower, upper)
     return value
 
 

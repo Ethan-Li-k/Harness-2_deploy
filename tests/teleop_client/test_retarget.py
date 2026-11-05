@@ -341,3 +341,85 @@ def test_unknown_workspace_mode_is_refused() -> None:
             gripper=GripperMapping(mode="binary", threshold=0.5),
             workspace_mode="wrap",
         )
+
+
+_FLOOR = dict(
+    length_m=0.13,
+    axis=(1.0, 0.0, 0.0),
+    finger_axis=(0.0, 1.0, 0.0),
+    half_span_m=0.07,
+    min_z_m=0.0,
+    origin_min_z_m=0.05,
+)
+
+
+def test_tool_floor_depends_on_where_the_gripper_points() -> None:
+    from teleop_client.base import ToolFloor
+
+    floor = ToolFloor(**_FLOOR)
+    level = np.eye(3)  # gripper along base +x, fingers along y (horizontal)
+    down = Rotation.from_euler("y", 90, degrees=True).as_matrix()  # +x -> -z
+    rolled = Rotation.from_euler("x", 90, degrees=True).as_matrix()  # fingers vertical
+    assert floor.min_origin_z(level) == pytest.approx(0.05)
+    assert floor.min_origin_z(down) == pytest.approx(0.13)
+    assert floor.min_origin_z(rolled) == pytest.approx(0.07)
+    assert floor.min_origin_z(Rotation.from_euler("y", -90, degrees=True).as_matrix()) == pytest.approx(0.05)
+    qx, qy, qz, qw = Rotation.from_matrix(down).as_quat()
+    assert floor.clearance(np.asarray([0, 0, 0.20]), np.asarray([qw, qx, qy, qz])) == pytest.approx(0.07)
+    with pytest.raises(ValueError, match="perpendicular"):
+        ToolFloor(**{**_FLOOR, "finger_axis": (1.0, 0.0, 0.0)})
+    with pytest.raises(ValueError, match="tool_floor is invalid"):
+        ToolFloor.from_config({**_FLOOR, "length_m": None}, "tool_floor")
+
+
+def test_tool_floor_stops_the_target_on_the_table_and_lifting_responds_at_once() -> None:
+    from teleop_client.base import ToolFloor
+
+    retarget = ArmRetargeter(
+        base_from_xr_rotation=np.eye(3),
+        position_scale=1.0,
+        gripper=GripperMapping(mode="binary", threshold=0.5),
+        tool_floor=ToolFloor(**_FLOOR),
+    )
+    measured = np.asarray([0.3, 0.0, 0.15, 1.0, 0.0, 0.0, 0.0, 1.0])  # level gripper
+    retarget.update(_controller(), measured)
+    pushed = retarget.update(_controller((0.0, 0.0, -0.40)), measured)
+    assert pushed.target_eef[2] == pytest.approx(0.05)  # level: link6 down to 5 cm
+    lifted = retarget.update(_controller((0.0, 0.0, -0.37)), measured)
+    assert lifted.target_eef[2] == pytest.approx(0.08, abs=1e-6)  # excess dropped
+    # Pointing the gripper down at the same hand height lifts link6 to 13 cm.
+    down = Rotation.from_euler("y", 90, degrees=True).as_quat().astype(np.float32)
+    turned = retarget.update(
+        VrControllerState(
+            hand="left", valid=True, grip_engaged=True,
+            pose=VrPose(np.asarray([0.0, 0.0, -0.37], dtype=np.float32), down),
+        ),
+        measured,
+    )
+    assert turned.target_eef[2] == pytest.approx(0.13, abs=1e-6)
+
+
+def test_the_filtered_target_never_dips_below_the_tool_floor() -> None:
+    """Codex round 6: with alpha 0.6, turning a level gripper down at the table blended a
+    position from the level floor with a near-vertical orientation."""
+    from teleop_client.base import ToolFloor
+
+    floor = ToolFloor(**_FLOOR)
+    retarget = ArmRetargeter(
+        base_from_xr_rotation=np.eye(3),
+        position_scale=1.0,
+        gripper=GripperMapping(mode="binary", threshold=0.5),
+        tool_floor=floor,
+        eef_filter_alpha=0.6,
+    )
+    measured = np.asarray([0.3, 0.0, 0.05, 1.0, 0.0, 0.0, 0.0, 1.0])  # level, on its floor
+    retarget.update(_controller(), measured)
+    for degrees in range(5, 95, 5):
+        quat = Rotation.from_euler("y", degrees, degrees=True).as_quat().astype(np.float32)
+        out = retarget.update(
+            VrControllerState(hand="left", valid=True, grip_engaged=True,
+                              pose=VrPose(np.zeros(3, dtype=np.float32), quat)),
+            measured,
+        ).target_eef
+        w, x, y, z = (float(v) for v in out[3:7])
+        assert out[2] >= floor.min_origin_z(Rotation.from_quat([x, y, z, w]).as_matrix()) - 1e-6

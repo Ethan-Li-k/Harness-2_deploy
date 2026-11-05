@@ -82,6 +82,7 @@ def _release_failed_save_payload(job: SaveJob) -> None:
     """Drop an unrecoverable job's frame buffers while retaining its error summary."""
     job.steps = []
     job.collection_columns = None
+    job.collection_hardware = None
     job.collection_payload = None
     job.raw_episode_payload = None
     job.videos = None
@@ -149,6 +150,9 @@ class SaveJob:
     task_to_index: dict[str, int]
     collection_columns: dict[str, Any] | None = None
     collection_episode_row: dict[str, Any] | None = None
+    # Raw hardware readings (WireObservation.extra_state) at their capture times, one
+    # row per hardware frame: written to meta/hardware/episode_XXXXXX.parquet.
+    collection_hardware: dict[str, list[Any]] | None = None
     collection_payload: Any | None = None
     raw_episode_payload: Any | None = None
     videos: dict[str, list[np.ndarray]] | None = None
@@ -1712,6 +1716,10 @@ class EpisodeLogger:
         path = self._parquet_path(job.episode_index, dataset_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.table(columns), str(path))
+        if job.collection_hardware:
+            hardware_path = hardware_sidecar_path(dataset_dir, job.episode_index)
+            hardware_path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.table(job.collection_hardware), str(hardware_path))
         self._write_videos(job.episode_index, job.videos, job.video_fps, dataset_dir)
         episode_stats = {key: _vector_episode_stats(vals) for key, vals in columns.items()}
         if job.videos:
@@ -2582,6 +2590,11 @@ def _copy_intervention_segment(segment: RolloutInterventionSegment) -> RolloutIn
         resume_policy_frame_index=segment.resume_policy_frame_index,
         invalid_reason=segment.invalid_reason,
     )
+
+
+def hardware_sidecar_path(dataset_dir: Path, episode_index: int) -> Path:
+    """Raw hardware readings of one collection episode (joint currents, measured gripper)."""
+    return Path(dataset_dir) / "meta" / "hardware" / f"episode_{int(episode_index):06d}.parquet"
 
 
 def _vector_episode_stats(values: list[list[float]]) -> dict[str, Any]:

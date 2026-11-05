@@ -295,6 +295,33 @@ def test_zmq_collection_reader_defaults_to_latest_frame():
     np.testing.assert_allclose(frame.action_qpos, np.ones(robot.total_action_dim) * 2)
 
 
+def test_hardware_fault_roundtrips_and_the_reader_keeps_the_newest():
+    """The X5 node reports arms that cannot follow (SDK stall lock, offline joints);
+    EVA stops teleop on it. Old frames without the field mean healthy."""
+    import msgpack_numpy
+
+    robot = ROBOT_REGISTRY.build("agilex_piper")
+    state = {g.name: np.zeros(g.dof, dtype=np.float32) for g in robot.actuator_groups}
+    healthy = WireObservation(t=1.0, images={}, state=state)
+    faulted = WireObservation(t=2.0, images={}, state=state, hardware_fault="right_arm=fault(x)")
+    assert "hardware_fault" not in msgpack_numpy.unpackb(pack_observation(healthy))
+    assert unpack_observation(pack_observation(faulted)).hardware_fault == "right_arm=fault(x)"
+    reader = _build_collection_reader(robot, (), preserve_collection_backlog=False)
+    assert reader.hardware_fault() == ""
+    reader = _build_collection_reader(
+        robot,
+        [pack_observation(healthy), pack_observation(faulted)],
+        preserve_collection_backlog=False,
+    )
+    assert reader.hardware_fault() == "right_arm=fault(x)"
+    assert reader.hardware_fault() == "right_arm=fault(x)"  # held while no new frame
+    later = WireObservation(t=3.0, images={}, state=state)
+    reader2 = _build_collection_reader(
+        robot, [pack_observation(faulted), pack_observation(later)], preserve_collection_backlog=False
+    )
+    assert reader2.hardware_fault() == ""  # the newest frame decides
+
+
 def test_zmq_raw_collection_reader_preserves_fifo_order():
     robot = ROBOT_REGISTRY.build("agilex_piper")
     budget = 64
