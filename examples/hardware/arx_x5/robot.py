@@ -51,6 +51,15 @@ ARX_X5_HOME_TOLERANCE_RAD = float(np.deg2rad(station.HOME_TOLERANCE_DEG))
 # First position command after connecting re-issues the live joints. Never duration=0.
 ARX_X5_HOLD_DURATION_S = 1.0
 ARX_X5_SAFETY_WARNING_INTERVAL_SEC = 2.0
+# Stall yield (2026-11-05: the right J1 was blocked twice and the SDK's stall protection,
+# torque >= ~85% of its limit with ~0 velocity for 0.5 s, locked the arm until the node
+# restarted; the second time at 23.76 Nm with 0.16 rad of command lead). A joint whose
+# command leads it by >= STALL_LEAD while it moves < STALL_MOTION for STALL_WINDOW is
+# blocked: its command is held STALL_HOLD_LEAD ahead (J1 ~7 Nm) until it moves again.
+ARX_X5_STALL_WINDOW_S = 0.25
+ARX_X5_STALL_LEAD_RAD = 0.04
+ARX_X5_STALL_MOTION_RAD = 0.03
+ARX_X5_STALL_HOLD_LEAD_RAD = 0.05
 
 # ARX X5 SDK-V2 physical limits, converted from the documented degree ranges.
 ARX_X5_ARM_JOINT_LIMITS = np.asarray(
@@ -157,6 +166,41 @@ def parse_disabled_groups(group_names: list[str]) -> tuple[str, ...]:
     return tuple(groups)
 
 
+class StallYield:
+    """Per-arm stall yield: see ARX_X5_STALL_*. Pure (no SDK), one per arm."""
+
+    def __init__(
+        self,
+        dof: int = ARM_DOF,
+        *,
+        window_s: float = ARX_X5_STALL_WINDOW_S,
+        lead_rad: float = ARX_X5_STALL_LEAD_RAD,
+        motion_rad: float = ARX_X5_STALL_MOTION_RAD,
+        hold_lead_rad: float = ARX_X5_STALL_HOLD_LEAD_RAD,
+    ) -> None:
+        if not (0 < lead_rad <= hold_lead_rad and motion_rad > 0 and window_s > 0):
+            raise ValueError("stall yield needs 0 < lead <= hold lead, motion > 0, window > 0")
+        self.window_s, self.lead_rad = float(window_s), float(lead_rad)
+        self.motion_rad, self.hold_lead_rad = float(motion_rad), float(hold_lead_rad)
+        self._since = np.zeros(dof)
+        self._q0 = np.zeros(dof)
+        self._sign = np.zeros(dof)
+
+    def filter(self, now: float, measured: np.ndarray, command: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return (command to send, which joints are held back as blocked)."""
+        q = np.asarray(measured, dtype=np.float64)
+        cmd = np.asarray(command, dtype=np.float64).copy()
+        lead = cmd - q
+        sign = np.where(np.abs(lead) >= self.lead_rad, np.sign(lead), 0.0)
+        restart = (sign != self._sign) | (np.abs(q - self._q0) >= self.motion_rad)
+        self._since = np.where(restart, now, self._since)
+        self._q0 = np.where(restart, q, self._q0)
+        self._sign = sign
+        blocked = (sign != 0) & (now - self._since >= self.window_s)
+        cmd[blocked] = q[blocked] + sign[blocked] * self.hold_lead_rad
+        return cmd, blocked
+
+
 class ArxX5DualArm:
     """Dual ARX X5 state reader and command publisher backed by two SingleArm objects."""
 
@@ -171,6 +215,8 @@ class ArxX5DualArm:
         # Raw readings of the last read_state() only (a failed read leaves its key out
         # rather than repeating an old value): see extra_state().
         self._frame_extra: dict[str, np.ndarray] = {}
+        self._measured_arm_q: dict[str, np.ndarray] = {}
+        self._stall_yield = {group_name: StallYield() for group_name in GROUP_NAMES}
         publish_rate_hz = float(getattr(config, "publish_rate_hz", 30.0))
         if not np.isfinite(publish_rate_hz) or publish_rate_hz <= 0:
             raise ValueError(f"Invalid ARX X5 publish rate: {publish_rate_hz}")
@@ -332,6 +378,8 @@ class ArxX5DualArm:
         if arm_qpos.shape != (ARM_DOF,) or not np.all(np.isfinite(arm_qpos)):
             self._warn_safety(group_name, f"invalid feedback qpos ignored: {arm_qpos}")
             return cached
+        with self._lock:
+            self._measured_arm_q[group_name] = arm_qpos.astype(np.float64)
         # get_joint_positions() returns 7 values; the 7th is the measured gripper (SDK units).
         if positions.shape[0] > ARM_DOF and np.isfinite(positions[ARM_DOF]):
             self._frame_extra[f"{group_name}.gripper_pos_sdk"] = positions[ARM_DOF : ARM_DOF + 1].astype(
@@ -482,7 +530,7 @@ class ArxX5DualArm:
             arm = self._connect(group_name)
             if arm is None:
                 continue
-            part = parts[group_name]
+            part = self._yield_blocked_joints(group_name, parts[group_name])
             try:
                 accepted = arm.set_joint_positions(
                     part[:ARM_DOF].astype(np.float64).tolist(),
@@ -501,6 +549,31 @@ class ArxX5DualArm:
 
         with self._lock:
             self._qpos = qpos.copy()
+
+    def _yield_blocked_joints(self, group_name: str, part: np.ndarray) -> np.ndarray:
+        """Hold a blocked joint's command just ahead of it (StallYield)."""
+        with self._lock:
+            measured = self._measured_arm_q.get(group_name)
+        if measured is None:
+            return part
+        command, blocked = self._stall_yield[group_name].filter(
+            time.monotonic(), measured, part[:ARM_DOF]
+        )
+        if not np.any(blocked):
+            return part
+        held, _ = limit_arm_command(command)  # between the joint and its command: in limits
+        out = part.copy()
+        out[:ARM_DOF] = held.astype(np.float32)
+        joints = ", ".join(
+            f"J{i + 1} lead {part[i] - measured[i]:+.3f} rad" for i in np.flatnonzero(blocked)
+        )
+        self._warn_safety(
+            group_name,
+            f"blocked joint ({joints}, no motion for {ARX_X5_STALL_WINDOW_S:.2f} s): command held "
+            f"{ARX_X5_STALL_HOLD_LEAD_RAD:.2f} rad ahead so the SDK stall lock does not trip; "
+            "check what is pushing against the arm",
+        )
+        return out
 
     def _warn_safety(self, group_name: str, message: str) -> None:
         now = time.monotonic()
@@ -613,6 +686,7 @@ class ArxX5DualArm:
 
 __all__ = [
     "ARM_DOF",
+    "StallYield",
     "DEFAULT_ARM_TYPE",
     "DEFAULT_GRIPPER_CLOSE_POS",
     "DEFAULT_GRIPPER_OPEN_POS",

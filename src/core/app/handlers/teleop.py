@@ -14,7 +14,7 @@ import numpy as np
 from core.app.collection_capture import stop_collection_capture
 from core.app.state import OutputTarget, RuntimeState, SessionMode, SessionState, SessionStatus
 from core.config import ConfigDict
-from robots.safety import (validate_joint_positions, bounded_feedback, project_teleop_command,
+from robots.safety import (clip_within_tolerance, validate_joint_positions, bounded_feedback, project_teleop_command,
                            limit_toward_measured, clip_to_limits,
     DEFAULT_TELEOP_MAX_QPOS_STEP, DEFAULT_FEEDBACK_TOLERANCE_RAD)
 from teleop_client import build_client
@@ -548,8 +548,9 @@ def _limit_qpos(
     value = np.asarray(action, dtype=np.float64).reshape(-1).copy()
     if value.shape != previous.shape or not np.all(np.isfinite(value)):
         raise TeleopExecutionError("teleop command has invalid qpos shape or values")
-    validate_joint_positions(runtime.robot, previous)
-    validate_joint_positions(runtime.robot, value)
+    tolerance = state.feedback_tolerance_rad
+    previous = clip_within_tolerance(runtime.robot, previous, tolerance, what="last command")
+    validate_joint_positions(runtime.robot, value)  # what the client / IK asked: strict
     grippers = set(runtime.robot.gripper_indices)
     for index in range(value.size):
         if index in grippers:
@@ -878,7 +879,7 @@ def _recheck_hold(
     faulted, stop = _stop_on_hardware_fault(runtime, state, now, still_active)
     if faulted:
         return stop
-    validate_joint_positions(runtime.robot, action)
+    action = _publishable(runtime, state, action, "held command")
     _publish_action(runtime, state, action)
     return PublishedTeleopAction(qpos=action)
 
@@ -971,6 +972,17 @@ def _sync_stop_state(state: TeleopExecutionState, arm_count: int) -> None:
         state.halted_all = ""
         state.gate_halts = [False] * arm_count
         state.gate_halted_all = ""
+
+
+def _publishable(
+    runtime: RuntimeState, state: TeleopExecutionState, action: np.ndarray, what: str
+) -> np.ndarray:
+    """The exact vector to publish: arm joints within feedback noise of a limit are put
+    on it (see ``clip_within_tolerance``); anything further out raises."""
+    value = clip_within_tolerance(runtime.robot, action, state.feedback_tolerance_rad, what=what)
+    value = np.asarray(value, dtype=np.float32)
+    validate_joint_positions(runtime.robot, value)
+    return value
 
 
 def _publish_action(runtime: RuntimeState, state: TeleopExecutionState, action: np.ndarray) -> None:
@@ -1289,7 +1301,7 @@ def _step_active_teleop(
     faulted, stop = _stop_on_hardware_fault(runtime, state, current_time, still_active)
     if faulted:
         return stop
-    validate_joint_positions(runtime.robot, action)
+    action = _publishable(runtime, state, action, "new command")
     _publish_action(runtime, state, action)
     state.condition = TeleopExecutionCondition.COMMANDING
     state.motion_started = True

@@ -38,12 +38,33 @@ def _bounds(robot):
         yield index, name, lower, upper
 
 
+def clip_within_tolerance(robot, qpos, tolerance, *, what="command"):
+    """Arm joints at most ``tolerance`` past a limit are clipped onto it; more raises.
+
+    Teleop builds commands from measured joints, which may read up to the feedback
+    tolerance past a limit (J2/J3 rest on their 0 stop at HOME). Such an excursion is
+    sensor noise, not a request to move past the limit: clipping only moves the command
+    inward, by at most ``tolerance`` (2026-11-05: ~200 teleop ticks dropped on
+    "Joint limit: right_arm.joint2/joint3", so the arm stopped responding)."""
+    value = _vector(robot, qpos)
+    tolerance = float(tolerance)
+    for index, name, lower, upper in _bounds(robot):
+        if not lower - tolerance - 1e-6 <= value[index] <= upper + tolerance + 1e-6:
+            raise ValueError(
+                f"Joint limit ({what}): {name}={value[index]:.5f} outside [{lower}, {upper}] rad"
+            )
+        value[index] = np.clip(value[index], lower, upper)
+    return value
+
+
 def validate_joint_positions(robot, qpos) -> None:
     """Command check: only numerical roundoff tolerance, never sensor tolerance."""
     value = _vector(robot, qpos)
     for index, name, lower, upper in _bounds(robot):
         if not lower - 1e-6 <= value[index] <= upper + 1e-6:
-            raise ValueError(f"Joint limit: {name} outside [{lower}, {upper}] rad")
+            raise ValueError(
+                f"Joint limit: {name}={value[index]:.5f} outside [{lower}, {upper}] rad"
+            )
 
 
 def project_teleop_command(

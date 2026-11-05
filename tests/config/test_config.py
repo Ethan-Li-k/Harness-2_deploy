@@ -139,7 +139,8 @@ def test_vr_rl_templates_reuse_client_teleop_and_open_on_rl_tab(filename: str, r
     assert cfg.collection.teleop.control_source == "client"
     assert cfg.collection.teleop.client.type == "vr_webxr"
     assert cfg.inference_cfg.publish_rate == 30
-    assert cfg.collection.storage.fps == 30
+    # Robodojo X5 collection records at 25 fps (user, 2026-11-05); others stay at 30.
+    assert cfg.collection.storage.fps == (25 if robot_type == "arx_x5" else 30)
     assert cfg.rl.intervention.source == "teleop_client"
     assert cfg.rl.policies[0].config.robot.type == robot_type
 
@@ -263,7 +264,7 @@ def test_arx_x5_vr_collection_opens_on_collect_tab():
 
     assert cfg.console.initial_tab == "collect"
     assert cfg.inference_cfg.publish_rate == 30
-    assert cfg.collection.storage.fps == 30
+    assert cfg.collection.storage.fps == 25  # user, 2026-11-05
 
 
 def test_console_initial_tab_rejects_unknown_workspace(tmp_path):
@@ -521,11 +522,9 @@ def test_all_collection_presets_load_without_error(preset):
 def test_arx_x5_vr_defines_scene_task_set():
     cfg = load_config(_CONFIGS_DIR / "02_collection" / "arx_x5_vr.py")
 
-    assert list(cfg.collection.tasks) == ["ArxKine_PnP_DivObj_Norm_Sngl_Base_v1_scene_1_20260828"]
-    tasks = cfg.collection.tasks.ArxKine_PnP_DivObj_Norm_Sngl_Base_v1_scene_1_20260828
-    assert len(tasks) == 6
-    assert tasks[0] == ("pick up the yellow cup and place it on the green plate with left hand.", 1)
-    assert tasks[-1] == ("pick up the gray cup and place it on the green plate with left hand.", 1)
+    assert list(cfg.collection.tasks) == ["ArxX5_PlugCharger_PowerStrip_v1"]
+    tasks = cfg.collection.tasks.ArxX5_PlugCharger_PowerStrip_v1
+    assert tasks == [("Plug the charger into the power strip.", 1)]  # user, 2026-11-05
 
 
 @pytest.mark.parametrize(

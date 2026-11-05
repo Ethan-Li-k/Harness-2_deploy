@@ -755,3 +755,20 @@ def test_the_first_stop_reads_the_joints_after_the_fault_query(faulty, monkeypat
     assert stop is not None
     arms = _arms(runtime)
     np.testing.assert_array_equal(stop.qpos[arms], transport.q.astype(np.float32)[arms])
+
+
+def test_a_last_command_within_noise_below_a_limit_does_not_drop_every_tick(faulty) -> None:
+    """2026-11-05: ~200 ticks dropped on "Joint limit: right_arm.joint2/joint3" (path
+    not reproduced offline). Any command within feedback noise of a limit is put on it."""
+    config, runtime, hand, session = faulty
+    transport, state = runtime.transport, runtime.teleop_execution
+    _follow(config, runtime, hand, session, 5)
+    j3 = 7 + runtime.robot.actuator_groups[1].joint_names.index("joint3")
+    state.last_safe_qpos = state.last_safe_qpos.copy()
+    state.last_safe_qpos[j3] = -0.003  # what a reading 3 mrad under the 0 stop leaves
+    count = len(transport.published)
+    for k in range(6, 20):
+        _reach(hand, k)
+        _tick(config, runtime, session, k)
+    assert len(transport.published) > count
+    assert all(p[j3] >= 0.0 for p in transport.published[count:])
