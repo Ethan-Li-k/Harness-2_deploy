@@ -38,6 +38,7 @@ from core.app.handlers import (
     drain_teleop_events,
     enable_default_recording,
     end_episode,
+    drain_client_collection_snapshots,
     ingest_client_teleop_action,
     is_replay,
     iter_target_grippers,
@@ -1614,6 +1615,10 @@ def run(
                         runtime,
                         published,
                     )
+                elif session.status is SessionStatus.RUNNING:
+                    # A tick without a published action still takes in the observations
+                    # that arrived, so the raw backlog never lags the recording.
+                    drain_client_collection_snapshots(runtime)
 
             if session.mode is SessionMode.COLLECT and session.status is SessionStatus.RUNNING:
                 collect_step(effective, runtime)

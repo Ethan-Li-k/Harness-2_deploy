@@ -48,6 +48,14 @@ logger = logging.getLogger(__name__)
 
 
 COLLECT_STEP_MAX_RAW_SNAPSHOTS = 16
+# Client teleop (VR): raw observation snapshots per control tick, at most. The node
+# publishes ~30 Hz; one snapshot per published action (the earlier rule) fell behind
+# whenever a tick published nothing, so the backlog lagged 16-22 s and the tail of every
+# episode was lost at stop (2026-11-06: 82.6 s recorded, 66.6 s saved). Each tick now
+# drains what has arrived; collect_stop drains up to the stop time first.
+COLLECT_CLIENT_MAX_SNAPSHOTS_PER_TICK = 64
+# collect_stop waits at most this long for the observations up to the stop time.
+COLLECT_CLIENT_STOP_FLUSH_S = 1.0
 ROLLOUT_STEP_MAX_RAW_SNAPSHOTS = 1
 ROLLOUT_INTERVENTION_SOURCE_TRANSPORT = "transport"
 ROLLOUT_INTERVENTION_SOURCE_CLIENT = "teleop_client"
@@ -1312,16 +1320,78 @@ def ingest_client_teleop_action(
     ):
         return False
     logger_obj.ingest_collection_action(published.timestamp, published.qpos)
-    snapshot = runtime.transport.acquire_collection_raw()
-    if snapshot is None:
-        return False
-    logger_obj.ingest_collection_client_snapshot(snapshot)
-    return True
+    return drain_client_collection_snapshots(runtime) > 0
+
+
+def drain_client_collection_snapshots(
+    runtime: RuntimeState, max_snapshots: int = COLLECT_CLIENT_MAX_SNAPSHOTS_PER_TICK
+) -> int:
+    """Ingest every raw observation snapshot that has arrived (at most ``max_snapshots``)
+    into the active client-controlled collection episode. Called on every control tick
+    while recording, whether or not the tick published an action. Returns the count."""
+    logger_obj = getattr(runtime, "episode_logger", None)
+    if (
+        logger_obj is None
+        or not getattr(logger_obj, "is_collection_enabled", False)
+        or not getattr(logger_obj, "has_active_episode", False)
+    ):
+        return 0
+    count = 0
+    while count < max_snapshots:
+        snapshot = runtime.transport.acquire_collection_raw()
+        if snapshot is None:
+            break
+        logger_obj.ingest_collection_client_snapshot(snapshot)
+        count += 1
+    return count
+
+
+def flush_client_collection_snapshots(
+    runtime: RuntimeState,
+    stop_time: float | None = None,
+    timeout_s: float = COLLECT_CLIENT_STOP_FLUSH_S,
+    *,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> int:
+    """At stop: ingest the snapshots up to ``stop_time`` (default now), waiting at most
+    ``timeout_s`` for one stamped at or after it, so the episode ends where the operator
+    stopped it. Returns the count."""
+    logger_obj = getattr(runtime, "episode_logger", None)
+    if (
+        logger_obj is None
+        or not getattr(logger_obj, "is_collection_enabled", False)
+        or not getattr(logger_obj, "has_active_episode", False)
+    ):
+        return 0
+    stop_time = clock() if stop_time is None else float(stop_time)
+    deadline = clock() + max(0.0, float(timeout_s))
+    count = 0
+    while True:
+        snapshot = runtime.transport.acquire_collection_raw()
+        if snapshot is not None:
+            logger_obj.ingest_collection_client_snapshot(snapshot)
+            count += 1
+            if float(snapshot.timestamp) >= stop_time:
+                return count
+            continue
+        if clock() >= deadline:
+            logger.warning(
+                "collection stop: no observation at or after the stop time within %.1f s "
+                "(%d drained)",
+                timeout_s,
+                count,
+            )
+            return count
+        sleep(0.005)
 
 
 def collect_stop(config: ConfigDict, runtime: RuntimeState, session: SessionState) -> None:
     """End the collection episode and leave teleop active at its current pose."""
     if runtime.episode_logger is not None and runtime.episode_logger.is_collection_enabled:
+        if getattr(runtime, "collection_capture_runner", None) is None:
+            # Client teleop: no capture thread; take in the observations up to now.
+            flush_client_collection_snapshots(runtime)
         stop_collection_capture(runtime)
         try:
             saved = runtime.episode_logger.end_episode()
@@ -1478,6 +1548,8 @@ __all__ = [
     "collect_start",
     "collect_step",
     "ingest_client_teleop_action",
+    "drain_client_collection_snapshots",
+    "flush_client_collection_snapshots",
     "collect_stop",
     "collect_cancel",
     "_active_loggers",

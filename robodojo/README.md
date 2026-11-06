@@ -200,5 +200,7 @@ eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: 
 - 每条 episode 除了 LeRobot 主表,还写 `meta/hardware/episode_XXXXXX.parquet`:每个硬件帧一行,`capture_time`(和主表的 `capture_time` 同一时钟)、`<臂>.joint_current`(6 个关节电流,A)、`<臂>.gripper_pos_sdk`(夹爪实测,SDK 单位)。某帧读失败就是空值,不会重复旧值。
 - 关节速度:SDK 没有速度接口,转换时用关节位置差分计算,采集端不记录。
 - 标注(2026-11-06 简化,不再填 giver):COLLECT 页第 5 个面板"EPISODE 标注"。每条保存后点一下 **✓ 成功 / ✗ 失败 / ⊘ 失效** 即写入 `meta/annotations/episode_XXXXXX.json`(失效 = 这条不能用,如摆放或录制失误)。stage_id 和"标签"(可选,逗号分隔)提前填好会保留到下一条,不填也行。JSON 字段:`episode_index`、`stage_id`、`outcome`(success/failure/invalid)、`success`(true/false,失效为 null)、可选 `labels`、`task`、`dataset`、`annotated_at`。默认标最新保存的一条;先在队列里点选某条可改标那条;重复点击会覆盖。
+- 2026-11-06 修复录制截尾:VR 遥操作时原来每发一次动作才取一帧观测,积压滞后 16~22 s,按 A 时最后这段被丢掉(当天 episode 0/1/2 分别少了 16/22.5/18 s 结尾,无法恢复)。现在每拍取完已到达的观测,按 A 时先收齐到按下时刻再保存。
+- 交付(插头任务规范 v1,`lzk5090:/lizekai/RSIws/data/real/_spec/validate_plug_delivery.py`):`~/anaconda3/envs/lerobot044/bin/python robodojo/deliver_plug.py <raw 目录> <输出目录>`,只取标注为成功的 episode,J1 换到官方零位(左 -π/2、右 +π/2),夹爪 state 用实测值,输出 LeRobot v3.0;再用规范脚本校验(先数值,看图后加 `--visual-ok`)。录制结束前两臂要静止约 1 s(规范要求最后 10 帧静止)。
 - 录制按键:右手 A **短按** = 开始 / 停止并保存;**长按约 1 s** = 取消当前录制(不保存、删掉已写的部分);只在 ARM 开着时有效。
 
