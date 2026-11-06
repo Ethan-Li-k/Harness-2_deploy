@@ -220,5 +220,81 @@ def test_robodojo_config_enables_the_following_options() -> None:
     client = load_config(REAL_CFG).collection.teleop.client
     validate_client_config(client, arm_group_names=("left_arm", "right_arm"))
     assert client.heading.mode == "headset"
-    assert list(client.pivot_offset_m) == [0.12, 0.0, 0.0]
+    # 2026-11-06: the tracked point is the J6 origin (link6 origin), roll-only rotation.
+    assert list(client.pivot_offset_m) == [0.0, 0.0, 0.0]
+    assert client.rotation_mode == "roll_only" and client.roll_sign == 1.0
+    assert list(client.roll_tool_axis) == [1.0, 0.0, 0.0]
     assert client.one_euro.min_cutoff_hz > 0 and client.rotation_scale == 1.0
+
+
+def _turned(axis, angle):
+    return Rotation.from_rotvec(np.asarray(axis, float) * angle).as_rotvec()
+
+
+def test_roll_only_turns_the_gripper_about_its_axis_by_the_hand_roll() -> None:
+    arm = _retargeter(rotation_mode="roll_only")
+    arm.update(_controller([0, 1, 0]), HOME)
+    # A pure roll about the controller's pointing axis (-Z): the same angle about link6 +x.
+    target = arm.update(_controller([0, 1, 0], rotvec=_turned([0, 0, -1], 0.5)), HOME).target_eef
+    np.testing.assert_allclose(_rotation(target).as_rotvec(), [0.5, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(target[:3], HOME[:3], atol=1e-6)  # J6 origin stays put
+    # Pitch and yaw of the hand are ignored.
+    for axis in ([1, 0, 0], [0, 1, 0]):
+        held = _retargeter(rotation_mode="roll_only")
+        held.update(_controller([0, 1, 0]), HOME)
+        target = held.update(_controller([0, 1, 0], rotvec=_turned(axis, 0.6)), HOME).target_eef
+        assert _rotation(target).magnitude() < 1e-6, axis
+    # Moving the hand keeps the engagement orientation (only J1-J5 follow the position).
+    target = arm.update(_controller([0.1, 1, 0], rotvec=_turned([0, 0, -1], 0.5)), HOME).target_eef
+    np.testing.assert_allclose(_rotation(target).as_rotvec(), [0.5, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(target[:3], HOME[:3] + [0.1, 0, 0], atol=1e-6)
+
+
+def test_roll_only_twist_survives_pitch_and_unwraps_past_180_deg() -> None:
+    arm = _retargeter(rotation_mode="roll_only", roll_sign=-1.0)
+    arm.update(_controller([0, 1, 0]), HOME)
+    # Roll 0.4 about the pointing axis, then pitch 0.5: the roll part stays 0.4 (sign -1).
+    rolled_then_pitched = (Rotation.from_rotvec(_turned([0, 0, -1], 0.4))
+                           * Rotation.from_rotvec(_turned([1, 0, 0], 0.5)))
+    target = arm.update(_controller([0, 1, 0], rotvec=rolled_then_pitched.as_rotvec()), HOME).target_eef
+    assert _rotation(target).as_rotvec()[0] == pytest.approx(-0.4, abs=0.05)
+    # Rolling on in steps past 180 deg keeps counting instead of jumping back.
+    unwrapping = _retargeter(rotation_mode="roll_only")
+    unwrapping.update(_controller([0, 1, 0]), HOME)
+    for k in range(1, 9):
+        unwrapping.update(_controller([0, 1, 0], rotvec=_turned([0, 0, -1], 0.4 * k)), HOME)
+    assert unwrapping._roll == pytest.approx(3.2, abs=1e-6)
+
+
+def test_roll_only_end_to_end_j6_is_the_roll_and_j1_j5_the_position() -> None:
+    """Through EVA's IK and gating on the real config: a hand roll turns J6 alone; a hand
+    move (here sideways, so J1 turns) moves J1-J5 and leaves J6 where the roll put it."""
+    import logging
+
+    from tests.teleop_client import test_robodojo_teleop_loop as loop_
+    from tests.teleop_client.test_robodojo_station import UPSTREAM_WS_FROM_XR
+
+    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    loop_._restart(runtime, hand, "right")
+    start = runtime.transport.q.astype(float).copy()
+    logging.disable(logging.WARNING)
+    try:
+        def roll(fraction):  # 0.5 rad about the controller's pointing axis (-Z)
+            hand.rotation["right"] = Rotation.from_rotvec([0, 0, -0.5 * min(1.0, fraction * 1.5)])
+
+        loop_._run(config, runtime, hand, 2.0, roll)
+        rolled = runtime.transport.q.astype(float).copy()
+        sideways = UPSTREAM_WS_FROM_XR.T @ np.asarray([0.08, 0.06, 0.0])
+
+        def move(fraction):
+            hand.position["right"] = sideways * min(1.0, fraction * 1.5)
+
+        loop_._run(config, runtime, hand, 2.5, move)
+        moved = runtime.transport.q.astype(float).copy()
+    finally:
+        logging.disable(logging.NOTSET)
+    assert rolled[12] - start[12] == pytest.approx(0.5, abs=0.02)  # J6 = the roll
+    np.testing.assert_allclose(rolled[7:12], start[7:12], atol=0.01)  # J1-J5 still
+    assert np.abs(moved[7:12] - rolled[7:12]).max() > 0.05  # J1-J5 follow the position
+    assert abs(moved[7] - rolled[7]) > 0.02  # J1 among them
+    assert moved[12] == pytest.approx(rolled[12], abs=0.01)  # J6 keeps the roll

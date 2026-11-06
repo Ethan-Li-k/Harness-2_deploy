@@ -96,17 +96,26 @@ def test_hardware_rows_cover_the_aligned_episode_one_row_per_frame() -> None:
 
 
 def test_annotation_record_validates_and_names_its_file() -> None:
-    good = {"episode": "3", "stage_id": "2", "success": True, "giver": " lzk "}
+    """2026-11-06: no giver; success / failure / invalid (失效); optional labels."""
+    good = {"episode": "3", "stage_id": "2", "outcome": "success"}
     record, error = collection_annotation_record(good)
     assert not error
-    assert record == {"episode_index": 3, "stage_id": 2, "success": True, "giver": "lzk"}
+    assert record == {"episode_index": 3, "stage_id": 2, "outcome": "success", "success": True}
+    record, _ = collection_annotation_record({**good, "outcome": "invalid", "giver": "x"})
+    assert record["success"] is None and record["outcome"] == "invalid" and "giver" not in record
+    record, _ = collection_annotation_record({**good, "outcome": "failure", "labels": "交接, 重试，交接"})
+    assert record["success"] is False and record["labels"] == ["交接", "重试"]
+    record, _ = collection_annotation_record({"episode": "1", "success": False})  # an old client
+    assert record["outcome"] == "failure" and record["stage_id"] == 0
     for bad, message in (
         ({**good, "episode": "x"}, "episode"),
         ({**good, "episode": "-1"}, "episode"),
         ({**good, "stage_id": "a"}, "stage_id"),
         ({**good, "stage_id": True}, "stage_id"),
-        ({**good, "success": "true"}, "success"),
-        ({**good, "giver": "  "}, "giver"),
+        ({**good, "outcome": "maybe"}, "outcome"),
+        ({"episode": "3"}, "outcome"),
+        ({**good, "labels": 5}, "labels"),
+        ({**good, "labels": ["x" * 65]}, "labels"),
     ):
         assert message in collection_annotation_record(bad)[1]
     assert collection_annotation_path("/d", 3).as_posix() == "/d/meta/annotations/episode_000003.json"

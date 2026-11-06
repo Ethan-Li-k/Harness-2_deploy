@@ -32,6 +32,12 @@ class CanonicalEefCommand:
 
     value: np.ndarray
     active_arms: tuple[bool, ...] = ()
+    # Per arm (optional): this command re-anchored the arm at the pose EVA gave as
+    # measured, and the tool roll (rad) since that anchor. With a roll the executor sets
+    # the last arm joint (X5: J6, whose axis is the tool axis) to its anchor value + roll
+    # and lets J1-J5 place the position and the tool axis (roll_only rotation mode).
+    latched_arms: tuple[bool, ...] = ()
+    tool_roll: tuple[float | None, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)

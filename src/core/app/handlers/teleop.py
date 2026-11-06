@@ -109,6 +109,11 @@ class TeleopExecutionState:
     # resting a few mm deeper in the band than its command was re-anchored there every
     # tick, so every new target started deeper than the command and was refused, 74 s).
     gate_clearance_held: list[bool] = dataclasses.field(default_factory=list)
+    # roll_only rotation (CanonicalEefCommand.tool_roll): per arm, the last arm joint's
+    # value at the client's anchor, and the qpos whose FK was given to the client as the
+    # anchor pose this tick (measured, or the kept command of an arm held on the clearance).
+    tool_joint_anchor: list[float | None] = dataclasses.field(default_factory=list)
+    anchor_qpos: np.ndarray | None = None
     arm_engaged: list[bool] = dataclasses.field(default_factory=list)
     # Why every arm was stopped: nothing is published until ARM goes off and on.
     halted_all: str = ""
@@ -813,6 +818,21 @@ def _solve_eef_command(
         solved = solve_canonical_eef(config, runtime, target, seed_qpos=current_qpos)
     except Exception as error:
         raise TeleopExecutionError(f"teleop IK failed: {error}") from error
+    # roll_only: the last arm joint (J6, the tool axis) is the anchor value + the hand's
+    # roll; J1-J5 from the IK place the position and the tool axis. The link6 origin is
+    # on the J6 axis, so this changes neither (the orientation check below then compares
+    # tool axes only).
+    roll_free = [False] * len(names)
+    anchor_qpos = raw_qpos if state.anchor_qpos is None else state.anchor_qpos
+    for arm_index, joints in enumerate(_arm_joint_indices(runtime)):
+        if arm_index < len(command.latched_arms) and command.latched_arms[arm_index]:
+            state.tool_joint_anchor[arm_index] = float(anchor_qpos[joints[-1]])
+        roll = command.tool_roll[arm_index] if arm_index < len(command.tool_roll) else None
+        anchor = state.tool_joint_anchor[arm_index]
+        if roll is not None and anchor is not None and active[arm_index]:
+            solved = np.asarray(solved, dtype=np.float32).copy()
+            solved[joints[-1]] = anchor + float(roll)
+            roll_free[arm_index] = True
     # Arms not engaged keep their last command, so their IK roundoff can never veto
     # the moving arm. Each moving arm is then clipped into its command range
     # (soft-limit overshoot, 5 deg margin) or held if it overshoots past tolerance.
@@ -850,8 +870,12 @@ def _solve_eef_command(
             position_error = float(
                 np.linalg.norm(target[offset : offset + 3] - tracked[offset : offset + 3])
             )
-            orientation_error = _quaternion_error(
-                target[offset + 3 : offset + 7], tracked[offset + 3 : offset + 7]
+            orientation_error = (
+                _tool_axis_error(target[offset + 3 : offset + 7], tracked[offset + 3 : offset + 7])
+                if roll_free[arm_index]
+                else _quaternion_error(
+                    target[offset + 3 : offset + 7], tracked[offset + 3 : offset + 7]
+                )
             )
             if position_error > state.max_position_error_m:
                 moving[arm_index] = False
@@ -1016,6 +1040,36 @@ def _reports_arm(fault: str, name: str) -> bool:
     return any(entry.strip().startswith(f"{name}=") for entry in fault.split("; "))
 
 
+def _anchor_qpos(
+    runtime: RuntimeState, state: TeleopExecutionState, raw_qpos: np.ndarray
+) -> np.ndarray:
+    """The qpos matching ``_clearance_anchor_eef``: measured, except an arm held on the
+    clearance and re-anchored, which is anchored at its kept command."""
+    anchor = np.asarray(raw_qpos, dtype=np.float64).copy()
+    if state.last_safe_qpos is None:
+        return anchor
+    last = np.asarray(state.last_safe_qpos, dtype=np.float64)
+    for index, joints in enumerate(_arm_joint_indices(runtime)):
+        walled = index < len(state.gate_clearance_held) and state.gate_clearance_held[index]
+        rebase = index < len(state.rebase_arms) and state.rebase_arms[index]
+        if walled and rebase:
+            anchor[joints] = last[joints]
+    return anchor
+
+
+def _tool_axis_error(first: np.ndarray, second: np.ndarray, axis=(1.0, 0.0, 0.0)) -> float:
+    """Angle (rad) between the tool axes of two wxyz orientations: the orientation error
+    without the roll about that axis (roll_only: the roll is the last joint's own)."""
+    from scipy.spatial.transform import Rotation
+
+    def direction(wxyz: np.ndarray) -> np.ndarray:
+        w, x, y, z = (float(v) for v in wxyz)
+        return Rotation.from_quat([x, y, z, w]).apply(np.asarray(axis, dtype=np.float64))
+
+    cosine = float(np.clip(np.dot(direction(first), direction(second)), -1.0, 1.0))
+    return float(np.arccos(cosine))
+
+
 def _clearance_anchor_eef(
     config: ConfigDict, runtime: RuntimeState, state: TeleopExecutionState, measured_eef: np.ndarray
 ) -> np.ndarray:
@@ -1084,6 +1138,8 @@ def _sync_stop_state(state: TeleopExecutionState, arm_count: int) -> None:
         state.gate_halted_all = ""
     if len(state.halted_at) != len(state.halted):
         state.halted_at = [None] * len(state.halted)
+    if len(state.tool_joint_anchor) != arm_count:
+        state.tool_joint_anchor = [None] * arm_count
 
 
 def _publishable(
@@ -1345,6 +1401,7 @@ def _step_active_teleop(
             forward_canonical_eef(config, runtime, raw_qpos), dtype=np.float32
         ).reshape(-1)[: 8 * len(runtime.robot.arm_groups)]
         anchor_eef = _clearance_anchor_eef(config, runtime, state, measured_eef)
+        state.anchor_qpos = _anchor_qpos(runtime, state, raw_qpos)
     except Exception as error:
         raise TeleopExecutionError(f"teleop FK failed: {error}") from error
     try:

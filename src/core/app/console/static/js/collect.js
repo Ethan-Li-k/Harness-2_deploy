@@ -1487,8 +1487,11 @@ function openBatchQc(dir, episode) {
     $("replay-qc-status").textContent = `loading QC episode ${episodeId}…`;
   }
 
-// Operator annotation (stage_id / success / giver): COLLECT has no such fields, so each
-// saved episode gets its own meta/annotations/episode_XXXXXX.json (/api/collect_annotation).
+// Operator annotation (stage_id / outcome / optional labels; 2026-11-06: no giver, one
+// click per episode): COLLECT has no such fields, so each saved episode gets its own
+// meta/annotations/episode_XXXXXX.json (/api/collect_annotation).
+const ANNOTATION_OUTCOME_LABEL = { success: "成功", failure: "失败", invalid: "失效" };
+
 function annotationEpisode() {
     if (S.collectReplayEpisode != null) return S.collectReplayEpisode;
     const history = historyFor("collect", S.STATUS.collect || {});
@@ -1503,35 +1506,38 @@ function renderCollectAnnotation() {
     label.textContent = episode == null ? "—" : `episode ${episode}`;
   }
 
-async function saveCollectAnnotation() {
+async function saveCollectAnnotation(outcome) {
     const status = $("collect-annotation-status");
     const episode = annotationEpisode();
     if (episode == null) {
       status.textContent = "✗ 还没有已保存的 episode";
       return;
     }
-    const giver = ($("collect-annotation-giver").value || "").trim();
-    if (!giver) {
-      status.textContent = "✗ 请填写 giver";
+    if (!(outcome in ANNOTATION_OUTCOME_LABEL)) {
+      status.textContent = "✗ 请选择 成功 / 失败 / 失效";
       return;
     }
+    const labels = ($("collect-annotation-labels").value || "")
+      .split(/[,，]/).map((item) => item.trim()).filter(Boolean);
     status.textContent = "保存中…";
     const r = await apiPost("/api/collect_annotation", {
       task: collectTaskValue(),
       dataset: collectSetValue(),
       episode: String(episode),
-      stage_id: $("collect-annotation-stage").value,
-      success: $("collect-annotation-success").value === "true",
-      giver,
+      stage_id: $("collect-annotation-stage").value || "0",
+      outcome,
+      labels,
     });
     status.textContent = r.ok
-      ? `✓ episode ${episode} 已写入 ${r.path}`
+      ? `✓ episode ${episode}: ${ANNOTATION_OUTCOME_LABEL[outcome]} 已写入 ${r.path}`
       : `✗ ${r.error || "保存失败"}`;
   }
 
 function installCollectAnnotation() {
-    const button = $("b-collect-annotation-save");
-    if (button) button.onclick = saveCollectAnnotation;
+    for (const outcome of Object.keys(ANNOTATION_OUTCOME_LABEL)) {
+      const button = $(`b-collect-annotation-${outcome}`);
+      if (button) button.onclick = () => saveCollectAnnotation(outcome);
+    }
   }
 
 export {

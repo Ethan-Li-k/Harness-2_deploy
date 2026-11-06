@@ -294,15 +294,13 @@
           <div class="panel-h"><span class="step-badge">5</span>EPISODE 标注 <span class="n" id="collect-annotation-episode">—</span></div>
           <div class="card">
             <div class="kv"><span class="k">stage_id</span><input class="review-note" id="collect-annotation-stage" type="number" min="0" step="1" value="0" style="width:100%"></div>
-            <div class="kv"><span class="k">success</span>
-              <select class="choice-select" id="collect-annotation-success" style="width:100%">
-                <option value="true">成功 true</option>
-                <option value="false">失败 false</option>
-              </select>
+            <div class="kv"><span class="k">标签</span><input class="review-note" id="collect-annotation-labels" type="text" placeholder="可选,逗号分隔,如 交接,重试" style="width:100%"></div>
+            <div class="annotation-outcomes" style="display:flex;gap:6px;margin-top:6px">
+              <button class="btn" id="b-collect-annotation-success" data-outcome="success" style="flex:1">✓ 成功</button>
+              <button class="btn" id="b-collect-annotation-failure" data-outcome="failure" style="flex:1">✗ 失败</button>
+              <button class="btn" id="b-collect-annotation-invalid" data-outcome="invalid" style="flex:1">⊘ 失效</button>
             </div>
-            <div class="kv"><span class="k">giver</span><input class="review-note" id="collect-annotation-giver" type="text" placeholder="操作员" style="width:100%"></div>
-            <button class="btn full" id="b-collect-annotation-save" style="margin-top:6px">保存标注 JSON</button>
-            <div class="qc-status" id="collect-annotation-status">每条 episode 结束后填写；默认标注最新保存的 episode，点选队列中的 episode 可改标其他条。</div>
+            <div class="qc-status" id="collect-annotation-status">每条保存后点一下 成功 / 失败 / 失效 即写入(失效 = 这条不能用,如摆放或录制失误)。stage_id 和标签会保留到下一条,可不填。默认标注最新保存的 episode;点选队列中的 episode 可改标;重复点击会覆盖。</div>
           </div>
         </div>
 

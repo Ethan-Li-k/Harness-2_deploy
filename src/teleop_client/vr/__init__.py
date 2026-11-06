@@ -10,7 +10,7 @@ import numpy as np
 
 from teleop_client.base import TeleopClient, ToolFloor
 from teleop_client.vr.client import HEADING_MODES, VrTeleopClient
-from teleop_client.vr.retarget import WORKSPACE_MODES, OneEuroConfig
+from teleop_client.vr.retarget import ROTATION_MODES, WORKSPACE_MODES, OneEuroConfig
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +88,32 @@ def _pivot(value: object, field: str) -> list[float] | None:
     if vector.shape != (3,) or not np.all(np.isfinite(vector)) or np.linalg.norm(vector) > 0.5:
         raise ValueError(f"{field} must be a finite 3D vector shorter than 0.5 m")
     return vector.tolist()
+
+
+def _rotation_mode(value: object, field: str) -> str:
+    mode = str(value)
+    if mode not in ROTATION_MODES:
+        raise ValueError(f"{field} must be one of {list(ROTATION_MODES)}, got {mode!r}")
+    return mode
+
+
+def _axis(value: object, field: str) -> list[float] | None:
+    if value is None:
+        return None
+    try:
+        vector = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{field} must be a 3D vector") from error
+    if vector.shape != (3,) or not np.all(np.isfinite(vector)) or np.linalg.norm(vector) < 1e-6:
+        raise ValueError(f"{field} must be a finite non-zero 3D vector")
+    return vector.tolist()
+
+
+def _roll_sign(value: object, field: str) -> float:
+    parsed = _finite(value, field)
+    if parsed not in (1.0, -1.0):
+        raise ValueError(f"{field} must be +1 or -1")
+    return parsed
 
 
 def _heading(value: object, field: str) -> dict[str, object]:
@@ -207,6 +233,10 @@ def _parse_client_config(
     shared_one_euro = config.get("one_euro")
     shared_rotation_scale = config.get("rotation_scale", 1.0)
     shared_pivot = config.get("pivot_offset_m")
+    shared_rotation_mode = config.get("rotation_mode", "full")
+    shared_roll_controller_axis = config.get("roll_controller_axis")
+    shared_roll_tool_axis = config.get("roll_tool_axis")
+    shared_roll_sign = config.get("roll_sign", 1.0)
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -267,6 +297,17 @@ def _parse_client_config(
                 "pivot_offset_m": _pivot(
                     raw.get("pivot_offset_m", shared_pivot), f"{field}.pivot_offset_m"
                 ),
+                "rotation_mode": _rotation_mode(
+                    raw.get("rotation_mode", shared_rotation_mode), f"{field}.rotation_mode"
+                ),
+                "roll_controller_axis": _axis(
+                    raw.get("roll_controller_axis", shared_roll_controller_axis),
+                    f"{field}.roll_controller_axis",
+                ),
+                "roll_tool_axis": _axis(
+                    raw.get("roll_tool_axis", shared_roll_tool_axis), f"{field}.roll_tool_axis"
+                ),
+                "roll_sign": _roll_sign(raw.get("roll_sign", shared_roll_sign), f"{field}.roll_sign"),
                 "gripper": _gripper(
                     {**shared_gripper, **arm_gripper},
                     f"{field}.gripper",

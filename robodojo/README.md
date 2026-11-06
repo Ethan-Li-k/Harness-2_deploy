@@ -93,7 +93,9 @@ bash robodojo/stop_real.sh           # 停止:先在 EVA 里 HOME;不在零位�
 |---|---|---|
 | `position_scale` | 1.0 | 手移动 : 夹爪移动 |
 | `rotation_scale` | 1.0 | 手转动 : 夹爪转动(<1 更平缓) |
-| `pivot_offset_m` | [0.12, 0, 0] | 旋转中心在 link6 前方 12 cm(指尖附近);[0,0,0] = 旧行为(绕 link6 原点转,指尖会横扫) |
+| `rotation_mode` | roll_only | 只有手柄绕自身指向轴的滚转起作用,且只转 J6;手柄俯仰/偏航忽略,J1~J5 只跟随位置并保持夹爪指向。`full` = 跟随完整旋转 |
+| `roll_sign` | 1.0 | 滚转方向反了改成 -1.0 |
+| `pivot_offset_m` | [0, 0, 0] | 跟踪点:J6 原点(link6 原点,在 J6 轴上);[0.12, 0, 0] = 指尖附近 |
 | `heading.mode` | headset | 每次重新握住时以头显朝向为"前方";session = 旧行为(进入 MR 时的朝向) |
 | `heading.offset_deg` | 0 | 前方方向人工微调(+ 向左) |
 | `one_euro.min_cutoff_hz` | 1.0 | 静止/慢速时的平滑,越小越稳 |
@@ -103,6 +105,12 @@ bash robodojo/stop_real.sh           # 停止:先在 EVA 里 HOME;不在零位�
 | `safety.max_command_lead_rad` | 0.16 / 0.30 | 指令最多领先实测多少(限制受阻时的出力) |
 
 eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: step_capped / lead_capped` 是被限速的周期数。
+
+### 版本回退
+
+`~/arx-x5-teleop` 每个可用版本都有 git 标签:`git tag -l 'robodojo-*'` 查看,`git log --oneline` 看提交。
+回到某个版本:先 `cd ~/arx-x5-teleop && bash robodojo/stop_real.sh`(先 HOME),再 `git checkout <标签>`;回到最新:`git checkout robodojo`。
+未提交的改动先 `git stash` 保存。回退后第一次启动会重跑离线测试(约 2 分钟)。
 
 ### 分步启动(调试用)
 
@@ -190,5 +198,6 @@ eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: 
   3. 取刚好全开、不顶死的值,以后都用 `GRIPPER_OPEN_POS=<该值> bash robodojo/run_hardware.sh`(全闭同理用 `GRIPPER_CLOSE_POS`)。脚本只接受 0 ≤ 全闭 < 全开 ≤ 5。
 - 每条 episode 除了 LeRobot 主表,还写 `meta/hardware/episode_XXXXXX.parquet`:每个硬件帧一行,`capture_time`(和主表的 `capture_time` 同一时钟)、`<臂>.joint_current`(6 个关节电流,A)、`<臂>.gripper_pos_sdk`(夹爪实测,SDK 单位)。某帧读失败就是空值,不会重复旧值。
 - 关节速度:SDK 没有速度接口,转换时用关节位置差分计算,采集端不记录。
-- stage_id / success / giver:COLLECT 页第 5 个面板"EPISODE 标注",每条 episode 保存后填写并点"保存标注 JSON",写到 `meta/annotations/episode_XXXXXX.json`(默认标最新保存的一条;先在队列里点选某条可改标那条;重复保存会覆盖)。
+- 标注(2026-11-06 简化,不再填 giver):COLLECT 页第 5 个面板"EPISODE 标注"。每条保存后点一下 **✓ 成功 / ✗ 失败 / ⊘ 失效** 即写入 `meta/annotations/episode_XXXXXX.json`(失效 = 这条不能用,如摆放或录制失误)。stage_id 和"标签"(可选,逗号分隔)提前填好会保留到下一条,不填也行。JSON 字段:`episode_index`、`stage_id`、`outcome`(success/failure/invalid)、`success`(true/false,失效为 null)、可选 `labels`、`task`、`dataset`、`annotated_at`。默认标最新保存的一条;先在队列里点选某条可改标那条;重复点击会覆盖。
+- 录制按键:右手 A **短按** = 开始 / 停止并保存;**长按约 1 s** = 取消当前录制(不保存、删掉已写的部分);只在 ARM 开着时有效。
 

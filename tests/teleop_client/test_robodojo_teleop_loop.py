@@ -48,7 +48,7 @@ class _Hand:
 
     def poll(self, context):
         """Same per-arm retargeter calls as VrTeleopClient.poll, minus ZMQ."""
-        targets, active = [], []
+        targets, active, latched, rolls = [], [], [], []
         for index, binding in enumerate(self.bindings):
             controller = VrControllerState(
                 hand=binding.hand,
@@ -62,11 +62,19 @@ class _Hand:
                 controller,
                 np.asarray(context.measured_eef[index * 8 : index * 8 + 8]),
                 rebase=bool(context.rebase_arms and context.rebase_arms[index]),
+                now=float(context.now),
             )
             targets.append(result.target_eef)
             active.append(result.active)
+            latched.append(bool(result.active and result.latched))
+            rolls.append(result.tool_roll if result.active else None)
         return TeleopResult.from_command(
-            CanonicalEefCommand(np.concatenate(targets).astype(np.float32), tuple(active))
+            CanonicalEefCommand(
+                np.concatenate(targets).astype(np.float32),
+                tuple(active),
+                latched_arms=tuple(latched),
+                tool_roll=tuple(rolls),
+            )
         )
 
 
@@ -172,19 +180,26 @@ def test_new_long_press_restarts_after_an_over_rotated_wrist(any_loop, side) -> 
     config, runtime, hand = any_loop
     group = f"{side}_arm"
     _restart(runtime, hand, side)
+    # roll_only (x5_vr.py, 2026-11-06) ignores a yaw: there the over-rotation is a roll
+    # about the controller's pointing axis (-Z) far past the J6 range (+-120 deg).
+    roll_only = config.collection.teleop.client.get("rotation_mode", "full") == "roll_only"
+    axis = "z" if roll_only else "y"
+    sign = -1 if roll_only else 1
     logging.disable(logging.WARNING)
     try:
         # Yaw the controller 150 deg (XR +y is up), far past what the wrist can follow.
         def twist(fraction):
-            hand.rotation[side] = Rotation.from_euler("y", 150 * fraction, degrees=True)
+            hand.rotation[side] = Rotation.from_euler(axis, sign * 150 * fraction, degrees=True)
 
         twisting_idle, twisting_held = _run(config, runtime, hand, 3.0, twist)
         _run(config, runtime, hand, 1.0, lambda _f: None)
         # Release, relax the wrist back, long-press again.
         hand.engaged[side] = False
 
+        twisted_j6 = float(runtime.transport.q[5 if side == "left" else 12])
+
         def relax(fraction):
-            hand.rotation[side] = Rotation.from_euler("y", 150 * (1 - fraction), degrees=True)
+            hand.rotation[side] = Rotation.from_euler(axis, sign * 150 * (1 - fraction), degrees=True)
 
         _run(config, runtime, hand, 0.5, relax)
         hand.engaged[side] = True
@@ -199,9 +214,14 @@ def test_new_long_press_restarts_after_an_over_rotated_wrist(any_loop, side) -> 
     finally:
         logging.disable(logging.NOTSET)
     moved = _tip_ws(config, runtime, group) - start_tip
-    # The twist really went out of reach (the arm was held and re-anchored), yet the
-    # arm kept following.
-    assert twisting_held >= 1
+    if roll_only:
+        # J6 rolled as far as its 5 deg limit band allows, and no further.
+        assert np.degrees(abs(twisted_j6)) == pytest.approx(115.0, abs=1.0)
+        assert twisting_held == 0
+    else:
+        # The twist really went out of reach (the arm was held and re-anchored), yet the
+        # arm kept following.
+        assert twisting_held >= 1
     assert twisting_idle <= 5
     # After the new long press it follows the hand at once: 10 cm of hand -> almost
     # 10 cm forward (the twisted wrist still sits in its 5 deg limit band, so the best

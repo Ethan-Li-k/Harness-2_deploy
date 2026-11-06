@@ -54,6 +54,21 @@ class WorkspaceBounds:
 
 
 WORKSPACE_MODES = ("reject", "clamp")
+# "full": the gripper turns with the whole hand rotation. "roll_only": only the hand's
+# roll about the controller's pointing axis turns the gripper about its own tool axis
+# (on the X5: link6 +x = the J6 axis, so a pure roll is J6 alone); the hand's pitch and
+# yaw are ignored, and the gripper keeps the orientation it had at the engagement while
+# the position (J1-J5) follows the hand.
+ROTATION_MODES = ("full", "roll_only")
+
+
+def twist_angle(rotation: np.ndarray, axis: np.ndarray) -> float:
+    """Signed angle (rad, in (-pi, pi]) of the twist of ``rotation`` about unit ``axis``
+    (swing-twist decomposition)."""
+    x, y, z, w = Rotation.from_matrix(rotation).as_quat()
+    projection = float(np.dot([x, y, z], axis))
+    angle = 2.0 * np.arctan2(projection, w)
+    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,6 +100,8 @@ class ArmRetargetStatus:
     target_eef: np.ndarray
     latched: bool
     active: bool
+    # roll_only mode: the (filtered) tool roll since the engagement, rad.
+    tool_roll: float | None = None
 
 
 class EefLowPassFilter:
@@ -246,6 +263,10 @@ class ArmRetargeter:
         one_euro: OneEuroConfig | None = None,
         rotation_scale: float = 1.0,
         pivot_offset: np.ndarray | None = None,
+        rotation_mode: str = "full",
+        roll_controller_axis: np.ndarray | None = None,
+        roll_tool_axis: np.ndarray | None = None,
+        roll_sign: float = 1.0,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
         if rotation.shape != (3, 3):
@@ -285,6 +306,25 @@ class ArmRetargeter:
             raise ValueError("pivot_offset must be a finite 3D vector shorter than 0.5 m")
         self._pivot = offset
         self._last_update_at: float | None = None
+        if rotation_mode not in ROTATION_MODES:
+            raise ValueError(f"rotation_mode must be one of {ROTATION_MODES}, got {rotation_mode!r}")
+        self._rotation_mode = rotation_mode
+
+        def unit(value, default):
+            vector = np.asarray(default if value is None else value, dtype=np.float64)
+            norm = float(np.linalg.norm(vector)) if vector.shape == (3,) else 0.0
+            if not np.all(np.isfinite(vector)) or norm < 1e-6:
+                raise ValueError("roll axes must be finite non-zero 3D vectors")
+            return vector / norm
+
+        # WebXR grip space: -Z points the way the held controller points.
+        self._roll_controller_axis = unit(roll_controller_axis, [0.0, 0.0, -1.0])
+        self._roll_tool_axis = unit(roll_tool_axis, [1.0, 0.0, 0.0])
+        if roll_sign not in (1.0, -1.0):
+            raise ValueError("roll_sign must be +1 or -1")
+        self._roll_sign = float(roll_sign)
+        self._engaged_rotation: np.ndarray | None = None
+        self._roll = 0.0
         self._home_eef: np.ndarray | None = None
         self._last_target: np.ndarray | None = None
         self._grip_engaged = False
@@ -311,6 +351,8 @@ class ArmRetargeter:
         self._accumulated_rotation = np.eye(3, dtype=np.float64)
         self._eef_filter.reset()
         self._last_update_at = None
+        self._engaged_rotation = None
+        self._roll = 0.0
 
     @staticmethod
     def _measured(value: np.ndarray) -> np.ndarray:
@@ -413,6 +455,8 @@ class ArmRetargeter:
             self._accumulated_position = np.zeros(3, dtype=np.float64)
             self._accumulated_rotation = np.eye(3, dtype=np.float64)
             self._eef_filter.reset()
+            self._engaged_rotation = rotation_xr.copy()
+            self._roll = 0.0
         else:
             assert self._reference_position is not None and self._reference_rotation is not None
             incremental_position = position_xr - self._reference_position
@@ -424,13 +468,24 @@ class ArmRetargeter:
         self._grip_engaged = True
         base_from_xr, scale, pivot = self._base_from_xr, self._position_scale, self._pivot
         home_rotation = self._matrix(self._home_eef[3:7])
-        hand_rotation = self._accumulated_rotation
-        if self._rotation_scale != 1.0:
-            rotvec = Rotation.from_matrix(hand_rotation).as_rotvec()
-            hand_rotation = Rotation.from_rotvec(self._rotation_scale * rotvec).as_matrix()
-        # The hand's rotation since the engagement, about world (XR) axes, mapped into
-        # the arm base: the gripper keeps the pose offset it had to the controller.
-        target_rotation = base_from_xr @ hand_rotation @ base_from_xr.T @ home_rotation
+        if self._rotation_mode == "roll_only":
+            assert self._engaged_rotation is not None
+            # The hand rotation since the engagement in the controller's own frame; its
+            # twist about the pointing axis, unwrapped so a roll past 180 deg does not jump.
+            local = self._engaged_rotation.T @ rotation_xr
+            twist = twist_angle(local, self._roll_controller_axis)
+            step = (twist - self._roll + np.pi) % (2.0 * np.pi) - np.pi
+            self._roll += step
+            roll = self._roll_sign * self._rotation_scale * self._roll
+            target_rotation = home_rotation @ Rotation.from_rotvec(roll * self._roll_tool_axis).as_matrix()
+        else:
+            hand_rotation = self._accumulated_rotation
+            if self._rotation_scale != 1.0:
+                rotvec = Rotation.from_matrix(hand_rotation).as_rotvec()
+                hand_rotation = Rotation.from_rotvec(self._rotation_scale * rotvec).as_matrix()
+            # The hand's rotation since the engagement, about world (XR) axes, mapped
+            # into the arm base: the gripper keeps the pose offset it had to the controller.
+            target_rotation = base_from_xr @ hand_rotation @ base_from_xr.T @ home_rotation
         home_pivot = self._home_eef[:3] + home_rotation @ pivot
         pivot_target = home_pivot + scale * (base_from_xr @ self._accumulated_position)
         target_position = pivot_target - target_rotation @ pivot
@@ -475,10 +530,18 @@ class ArmRetargeter:
                 corrected[:3] = filtered[:3] + smoothed_rotation @ pivot
                 self._eef_filter.replace(corrected)
         self._last_target = filtered.copy()
-        return ArmRetargetStatus(filtered.astype(np.float32), latched, active=True)
+        tool_roll = None
+        if self._rotation_mode == "roll_only":
+            # The roll of the smoothed orientation, unwrapped around the raw roll.
+            reference = self._roll_sign * self._rotation_scale * self._roll
+            twist = twist_angle(home_rotation.T @ smoothed_rotation, self._roll_tool_axis)
+            tool_roll = reference + (twist - reference + np.pi) % (2.0 * np.pi) - np.pi
+        return ArmRetargetStatus(filtered.astype(np.float32), latched, active=True, tool_roll=tool_roll)
 
 
 __all__ = [
+    "ROTATION_MODES",
+    "twist_angle",
     "ArmRetargetStatus",
     "ArmRetargeter",
     "EefLowPassFilter",

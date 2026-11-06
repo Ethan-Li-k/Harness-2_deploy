@@ -333,6 +333,18 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
                 if value.get("pivot_offset_m") is None
                 else np.asarray(value.get("pivot_offset_m"), dtype=np.float64)
             ),
+            rotation_mode=str(value.get("rotation_mode", "full")),
+            roll_controller_axis=(
+                None
+                if value.get("roll_controller_axis") is None
+                else np.asarray(value.get("roll_controller_axis"), dtype=np.float64)
+            ),
+            roll_tool_axis=(
+                None
+                if value.get("roll_tool_axis") is None
+                else np.asarray(value.get("roll_tool_axis"), dtype=np.float64)
+            ),
+            roll_sign=float(cast(float, value.get("roll_sign", 1.0))),
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
             anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),
@@ -766,6 +778,8 @@ class VrTeleopClient:
             )
         targets: list[np.ndarray] = []
         active_arms: list[bool] = []
+        latched_arms: list[bool] = []
+        tool_rolls: list[float | None] = []
         with self._lock:
             if self._awaiting_neutral:
                 self._engaged_groups = ()
@@ -795,6 +809,8 @@ class VrTeleopClient:
                 target = np.asarray(result.target_eef, dtype=np.float32).copy()
                 targets.append(target)
                 active_arms.append(bool(result.active))
+                latched_arms.append(bool(result.active and result.latched))
+                tool_rolls.append(result.tool_roll if result.active else None)
             self._engaged_groups = tuple(
                 binding.group_name
                 for binding, active in zip(self._bindings, active_arms, strict=True)
@@ -810,6 +826,8 @@ class VrTeleopClient:
             CanonicalEefCommand(
                 value=np.concatenate(targets).astype(np.float32),
                 active_arms=tuple(active_arms),
+                latched_arms=tuple(latched_arms),
+                tool_roll=tuple(tool_rolls),
             ),
             source_token=source_token,
         )

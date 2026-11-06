@@ -2870,7 +2870,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
 
     def _post_collect_annotation(self, body: dict) -> None:
         """Operator annotation of one saved collection episode (COLLECT has no
-        stage/success/giver fields): written as its own JSON file,
+        stage/outcome/label fields): written as its own JSON file,
         ``<dataset>/meta/annotations/episode_XXXXXX.json``, overwritten on resubmit."""
         dataset_dir = self._active_collection_dataset(body)
         if dataset_dir is None:
@@ -3190,34 +3190,53 @@ def collection_annotation_path(dataset_dir: Path, episode_index: int) -> Path:
     return Path(dataset_dir) / "meta" / "annotations" / f"episode_{int(episode_index):06d}.json"
 
 
+ANNOTATION_OUTCOMES = ("success", "failure", "invalid")
+_MAX_LABELS = 16
+
+
 def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
-    """Validate an annotation request: episode (int >= 0), stage_id (int), success
-    (bool), giver (non-empty text), optional note. Returns (record, error)."""
+    """Validate an annotation request (2026-11-06: no giver; one click per episode).
+
+    episode (int >= 0), stage_id (int), outcome: "success" / "failure" / "invalid"
+    (失效: the episode is unusable, e.g. a wrong setup or a recording mistake; an old
+    client's boolean ``success`` is accepted too), optional labels (free text, a list or a
+    comma-separated string) and an optional note. ``success`` is kept in the record for
+    readers of the earlier format: true / false, null for an invalid episode.
+    Returns (record, error)."""
     try:
         episode = int(str(body.get("episode", "")).strip())
     except ValueError:
         return {}, "episode must be an integer"
     if episode < 0:
         return {}, "episode must be >= 0"
-    stage = body.get("stage_id")
+    stage = body.get("stage_id", 0)
     if isinstance(stage, bool):
         return {}, "stage_id must be an integer"
     try:
-        stage_id = int(str(stage).strip())
+        stage_id = int(str(stage).strip() or "0")
     except ValueError:
         return {}, "stage_id must be an integer"
-    success = body.get("success")
-    if not isinstance(success, bool):
-        return {}, "success must be true or false"
-    giver = str(body.get("giver", "") or "").strip()
-    if not giver:
-        return {}, "giver is required"
+    outcome = body.get("outcome")
+    if outcome is None and isinstance(body.get("success"), bool):
+        outcome = "success" if body["success"] else "failure"
+    if outcome not in ANNOTATION_OUTCOMES:
+        return {}, "outcome must be success, failure or invalid"
+    raw_labels = body.get("labels", [])
+    if isinstance(raw_labels, str):
+        raw_labels = raw_labels.replace("，", ",").split(",")
+    if not isinstance(raw_labels, (list, tuple)):
+        return {}, "labels must be a list or comma-separated text"
+    labels = list(dict.fromkeys(str(item).strip() for item in raw_labels if str(item).strip()))
+    if len(labels) > _MAX_LABELS or any(len(label) > 64 for label in labels):
+        return {}, f"labels: at most {_MAX_LABELS}, each at most 64 characters"
     record: dict[str, Any] = {
         "episode_index": episode,
         "stage_id": stage_id,
-        "success": success,
-        "giver": giver,
+        "outcome": outcome,
+        "success": {"success": True, "failure": False, "invalid": None}[outcome],
     }
+    if labels:
+        record["labels"] = labels
     note = str(body.get("note", "") or "").strip()
     if note:
         record["note"] = note
