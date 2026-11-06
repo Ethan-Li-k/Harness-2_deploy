@@ -250,3 +250,36 @@ def test_auto_home_path_keeps_the_arm_distance_teleop_dropped() -> None:
     assert check.min_gripper_distance_m is None
     assert (check.pair_limits() == 0.10).all()
     assert check.min_z_m == 0.0
+
+
+def test_actions_are_applied_on_arrival_between_ticks() -> None:
+    """2026-11-06 latency: an EVA action waited up to one 33 ms tick before reaching the
+    SDK. Between ticks the node now waits on the action socket and applies at once."""
+    import threading
+    import time as time_
+
+    node = object.__new__(ArxX5ZmqNode)
+    node._stop = threading.Event()
+    arrivals = [0.010, 0.020]  # seconds after the wait starts
+    started = time_.monotonic()
+    applied: list[float] = []
+
+    class _Sub:
+        def poll(self, timeout, flags):
+            due = [t for t in arrivals if started + t <= time_.monotonic() + timeout / 1000.0]
+            if not due:
+                time_.sleep(timeout / 1000.0)
+                return 0
+            wait = started + due[0] - time_.monotonic()
+            if wait > 0:
+                time_.sleep(wait)
+            arrivals.remove(due[0])
+            return 1
+
+    node._action_sub = _Sub()
+    node._zmq = SimpleNamespace(POLLIN=1)
+    node._drain_actions = lambda: applied.append(time_.monotonic() - started)
+    node._apply_actions_until(started + 0.033)
+    assert len(applied) == 2
+    assert applied[0] < 0.016 and applied[1] < 0.026  # at arrival, not at the next tick
+    assert time_.monotonic() - started >= 0.033 - 1e-3  # and the tick still ends on time

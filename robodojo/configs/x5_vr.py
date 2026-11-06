@@ -116,8 +116,12 @@ collection = dict(
             #   握住时固定的水平轴(垂直于夹爪指向)同角度抬起/压低;J5≈0 时这根轴与 J4 轴
             #   平行,所以主要是 J4 转,J1~J3 配合保持 J6 原点不动;滚转仍只由 J6 完成;
             #   手柄偏航(左右摆)忽略。夹爪接近竖直(±12°内)时改用 link6 y 轴作俯仰轴。
+            #   "roll_pitch_yaw"(默认,2026-11-06 用户:J5 的偏航随手柄偏航):在 roll_pitch
+            #   基础上加手柄偏航(绕手柄 +Y,指向轴左右摆),夹爪指向绕一根握住时固定、同时垂直
+            #   于夹爪指向和俯仰轴的轴(夹爪水平时就是竖直轴,即 J5 轴)同角度左右摆,主要是 J5 转;
+            #   滚转(J6)、俯仰(J4 + J1~J3)不变。
             #   "full": 夹爪跟随手的完整旋转(旧行为)。
-            rotation_mode="roll_pitch",
+            rotation_mode="roll_pitch_yaw",
             # 滚转方向反了就改成 -1.0。手柄指向轴: WebXR grip 的 -Z。
             roll_sign=1.0,
             roll_controller_axis=[0.0, 0.0, -1.0],
@@ -129,6 +133,11 @@ collection = dict(
             pitch_sign=1.0,
             pitch_scale=1.0,
             pitch_controller_axis=[1.0, 0.0, 0.0],
+            # 偏航:方向反了改成 -1.0;yaw_scale 范围 0~2;手柄偏航轴: WebXR grip 的 +Y
+            # (正角度 = 指向轴向左)。
+            yaw_sign=1.0,
+            yaw_scale=1.0,
+            yaw_controller_axis=[0.0, 1.0, 0.0],
             # 跟踪点(link6 坐标系, m): [0, 0, 0] = J6 原点(link6 原点,在 J6 轴上),
             # 位置跟随的就是这个点。[0.12, 0, 0] = 指尖附近(full 模式下旋转时指尖不动)。
             pivot_offset_m=[0.0, 0.0, 0.0],
@@ -139,16 +148,20 @@ collection = dict(
             heading=dict(mode="headset", average_s=1.0, offset_deg=0.0),
             # One Euro 自适应滤波(取代下面的 eef_filter_alpha):手慢或静止时强滤波(去抖、稳),
             # 手快时弱滤波(延迟小)。
-            #   min_cutoff_hz: 静止/慢速时的截止频率,越小越稳、慢速时越"拖";1.0 Hz 约 160 ms。
-            #   beta: 速度每 1 m/s 截止频率增加多少 Hz,越大快速运动延迟越小(0.5 m/s 时约 45 ms)。
+            #   min_cutoff_hz: 静止/慢速时的截止频率,越小越稳、慢速时越"拖"。
+            #   beta: 速度每 1 m/s 截止频率增加多少 Hz,越大快速运动延迟越小。
             #   rotation_*: 同上,用于旋转(每 1 rad/s)。d_cutoff_hz: 速度估计的平滑。
+            # 离线实测(30 Hz,手柄 1 mm 抖动输入),滞后 @0.1/0.3/0.6 m/s | 旋转 @0.5/1.5 rad/s | 静止残余抖动:
+            #   旧  1.0/5/1.0/0.8/2      : 65/38/25 ms | 71/43 ms | 0.26 mm
+            #   当前 1.5/10/1.5/2.0/3 (2026-11-06 继续降延迟): 42/24/15 ms | 42/24 ms | 0.34 mm
+            #   更快 2.5/15/2.5/3.0/3    : 30/17/11 ms | 30/17 ms | 0.43 mm
             # 想更跟手: 增大 beta / min_cutoff_hz;想更平缓: 减小它们。
             one_euro=dict(
-                min_cutoff_hz=1.0,
-                beta=5.0,
-                rotation_min_cutoff_hz=1.0,
-                rotation_beta=0.8,
-                d_cutoff_hz=2.0,
+                min_cutoff_hz=1.5,
+                beta=10.0,
+                rotation_min_cutoff_hz=1.5,
+                rotation_beta=2.0,
+                d_cutoff_hz=3.0,
             ),
             # 不用 one_euro 时的旧 EMA 滤波(每 30 Hz 一拍的权重,1.0 = 不滤波)。
             eef_filter_alpha=0.85,

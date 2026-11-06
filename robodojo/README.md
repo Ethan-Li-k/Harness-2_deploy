@@ -107,15 +107,16 @@ bash robodojo/stop_real.sh           # 停止:先在 EVA 里 HOME;不在零位�
 |---|---|---|
 | `position_scale` | 1.0 | 手移动 : 夹爪移动 |
 | `rotation_scale` | 1.0 | 手转动 : 夹爪转动(<1 更平缓) |
-| `rotation_mode` | roll_pitch | 手柄滚转只转 J6;手柄俯仰让夹爪指向同角度抬起/压低,主要由 J4 完成、J1~J3 配合保持 J6 原点;手柄偏航忽略。`roll_only` = 只有滚转;`full` = 跟随完整旋转 |
+| `rotation_mode` | roll_pitch_yaw | 手柄滚转只转 J6;手柄俯仰让夹爪指向同角度抬起/压低,主要由 J4 完成、J1~J3 配合保持 J6 原点;手柄偏航让夹爪指向同角度左右摆,主要由 J5 完成。`roll_pitch` = 不要偏航;`roll_only` = 只有滚转;`full` = 跟随完整旋转 |
 | `roll_sign` | 1.0 | 滚转方向反了改成 -1.0 |
 | `pitch_sign` / `pitch_scale` | 1.0 / 1.0 | 俯仰方向反了改成 -1.0;手俯仰 : 夹爪俯仰(0~2)。折叠零位附近 J2/J3 在下限,向上抬时 J6 原点会被带走约 3 cm,先把臂伸出来再抬 |
+| `yaw_sign` / `yaw_scale` | 1.0 / 1.0 | 偏航方向反了改成 -1.0;手偏航 : 夹爪偏航(0~2)。偏航 0.4 rad 时 J5 约 26°、J1 约 3° 配合,J6 不动 |
 | `pivot_offset_m` | [0, 0, 0] | 跟踪点:J6 原点(link6 原点,在 J6 轴上);[0.12, 0, 0] = 指尖附近 |
 | `heading.mode` | headset | 每次重新握住时以头显朝向为"前方";session = 旧行为(进入 MR 时的朝向) |
 | `heading.offset_deg` | 0 | 前方方向人工微调(+ 向左) |
-| `one_euro.min_cutoff_hz` | 1.0 | 静止/慢速时的平滑,越小越稳 |
-| `one_euro.beta` | 5.0 | 快速运动时减小延迟,越大越跟手 |
-| `one_euro.rotation_*` | 1.0 / 0.8 | 旋转的同两项 |
+| `one_euro.min_cutoff_hz` | 1.5 | 静止/慢速时的平滑,越小越稳 |
+| `one_euro.beta` | 10.0 | 快速运动时减小延迟,越大越跟手(滞后 0.3 m/s 时约 24 ms,原 38 ms) |
+| `one_euro.rotation_*` | 1.5 / 2.0 | 旋转的同两项 |
 | `safety.max_qpos_step` | 0.10 rad/拍 | 关节最大速度(CLAUDE.md 上限 0.10) |
 | `safety.max_command_lead_rad` | 0.16 / 0.30 | 指令最多领先实测多少(限制受阻时的出力) |
 

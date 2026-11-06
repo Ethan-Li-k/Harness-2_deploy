@@ -64,8 +64,14 @@ WORKSPACE_MODES = ("reject", "clamp")
 # about a horizontal axis fixed at the engagement (tool axis x up, in the arm base). On
 # the X5 with J5 near 0 that axis is parallel to J4's, so the IK does the pitch mainly
 # with J4 while J1-J3 keep the J6 origin in place; J6 still carries the roll alone.
-ROTATION_MODES = ("full", "roll_only", "roll_pitch")
-_ROLL_MODES = ("roll_only", "roll_pitch")
+# "roll_pitch_yaw": roll_pitch plus the hand's yaw (about the controller's +Y, turning
+# the pointing axis left/right): the tool axis turns by the same angle about the axis
+# fixed at the engagement that is perpendicular to both the tool axis and the pitch axis
+# (vertical for a level gripper) - on the X5 that is J5's axis, so J5 does the yaw.
+# Composition follows the chain (J4 before J5): pitch(outer) . yaw . home . roll(J6).
+ROTATION_MODES = ("full", "roll_only", "roll_pitch", "roll_pitch_yaw")
+_ROLL_MODES = ("roll_only", "roll_pitch", "roll_pitch_yaw")
+_PITCH_MODES = ("roll_pitch", "roll_pitch_yaw")
 # Roll modes: J1-J5 do not turn the frame exactly as the minimal swing estimate below,
 # so the executed fingers can sit a fraction of a mm off it; this keeps the target that
 # far above the floor instead of being held at the clearance line tick after tick.
@@ -280,6 +286,9 @@ class ArmRetargeter:
         pitch_controller_axis: np.ndarray | None = None,
         pitch_sign: float = 1.0,
         pitch_scale: float = 1.0,
+        yaw_controller_axis: np.ndarray | None = None,
+        yaw_sign: float = 1.0,
+        yaw_scale: float = 1.0,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
         if rotation.shape != (3, 3):
@@ -343,6 +352,14 @@ class ArmRetargeter:
         if not np.isfinite(pitch_scale) or not 0.0 <= pitch_scale <= 2.0:
             raise ValueError("pitch_scale must be in [0, 2]")
         self._pitch_sign, self._pitch_scale = float(pitch_sign), float(pitch_scale)
+        # WebXR grip space: +Y (up); a positive angle about it turns the pointing axis left.
+        self._yaw_controller_axis = unit(yaw_controller_axis, [0.0, 1.0, 0.0])
+        if yaw_sign not in (1.0, -1.0):
+            raise ValueError("yaw_sign must be +1 or -1")
+        if not np.isfinite(yaw_scale) or not 0.0 <= yaw_scale <= 2.0:
+            raise ValueError("yaw_scale must be in [0, 2]")
+        self._yaw_sign, self._yaw_scale = float(yaw_sign), float(yaw_scale)
+        self._yaw_axis: np.ndarray | None = None  # in the arm base, fixed per engagement
         self._engaged_rotation: np.ndarray | None = None
         self._roll = 0.0
         self._pitch_axis: np.ndarray | None = None  # in the arm base, fixed per engagement
@@ -375,6 +392,7 @@ class ArmRetargeter:
         self._engaged_rotation = None
         self._roll = 0.0
         self._pitch_axis = None
+        self._yaw_axis = None
 
     @staticmethod
     def _measured(value: np.ndarray) -> np.ndarray:
@@ -464,6 +482,17 @@ class ArmRetargeter:
             norm = float(np.linalg.norm(axis))
         return axis / norm
 
+    def _tool_yaw_axis(self, home_rotation: np.ndarray, pitch_axis: np.ndarray) -> np.ndarray:
+        """The base-frame axis a positive yaw turns the tool axis about: perpendicular to
+        the tool axis and the pitch axis, pointing up (vertical for a level gripper; on
+        the X5 J5's axis), so that a positive yaw turns the tool axis left seen from above."""
+        tool = home_rotation @ self._roll_tool_axis
+        axis = np.cross(pitch_axis, tool)
+        axis /= float(np.linalg.norm(axis))
+        if axis[2] < 0.0:
+            axis = -axis
+        return axis
+
     @staticmethod
     def _matrix(wxyz: np.ndarray) -> np.ndarray:
         return Rotation.from_quat([wxyz[1], wxyz[2], wxyz[3], wxyz[0]]).as_matrix()
@@ -508,6 +537,7 @@ class ArmRetargeter:
             self._engaged_rotation = rotation_xr.copy()
             self._roll = 0.0
             self._pitch_axis = None
+            self._yaw_axis = None
         else:
             assert self._reference_position is not None and self._reference_rotation is not None
             incremental_position = position_xr - self._reference_position
@@ -529,13 +559,21 @@ class ArmRetargeter:
             self._roll += step
             roll = self._roll_sign * self._rotation_scale * self._roll
             target_rotation = home_rotation @ Rotation.from_rotvec(roll * self._roll_tool_axis).as_matrix()
-            if self._rotation_mode == "roll_pitch":
+            if self._rotation_mode in _PITCH_MODES:
                 # The rest of the hand rotation (swing) after the roll; its part about the
-                # controller's +X is the pitch, the remaining yaw is ignored.
+                # controller's +X is the pitch; roll_pitch_yaw: what then remains about
+                # the controller's +Y is the yaw (ignored in roll_pitch).
                 swing = local @ Rotation.from_rotvec(twist * self._roll_controller_axis).as_matrix().T
-                pitch = self._pitch_sign * self._pitch_scale * twist_angle(swing, self._pitch_controller_axis)
+                raw_pitch = twist_angle(swing, self._pitch_controller_axis)
+                pitch = self._pitch_sign * self._pitch_scale * raw_pitch
                 if self._pitch_axis is None:
                     self._pitch_axis = self._tool_pitch_axis(home_rotation)
+                if self._rotation_mode == "roll_pitch_yaw":
+                    rest = swing @ Rotation.from_rotvec(raw_pitch * self._pitch_controller_axis).as_matrix().T
+                    yaw = self._yaw_sign * self._yaw_scale * twist_angle(rest, self._yaw_controller_axis)
+                    if self._yaw_axis is None:
+                        self._yaw_axis = self._tool_yaw_axis(home_rotation, self._pitch_axis)
+                    target_rotation = Rotation.from_rotvec(yaw * self._yaw_axis).as_matrix() @ target_rotation
                 target_rotation = Rotation.from_rotvec(pitch * self._pitch_axis).as_matrix() @ target_rotation
         else:
             hand_rotation = self._accumulated_rotation

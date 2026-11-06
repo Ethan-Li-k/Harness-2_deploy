@@ -528,6 +528,21 @@ class ArxX5ZmqNode:
             self._robot.apply_action(action)
             self._received_actions += 1
 
+    def _apply_actions_until(self, deadline: float) -> None:
+        """Wait for the next tick, applying each EVA action the moment it arrives instead
+        of at the next tick (2026-11-06 latency: an action waited 0-33 ms, 17 ms on
+        average, before reaching the SDK). Observation publishing stays on the tick."""
+        poll = getattr(self._action_sub, "poll", None)
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if poll is None:
+                time.sleep(remaining)
+                return
+            if poll(timeout=max(1, int(remaining * 1000.0)), flags=self._zmq.POLLIN):
+                self._drain_actions()
+
     def _publish_observation(self) -> None:
         state = self._robot.read_state()
         seqs, images = self._cameras.snapshot_versioned()
@@ -707,9 +722,8 @@ class ArxX5ZmqNode:
             self._publish_observation()
             self._log_hardware_status_if_due()
             next_tick += period
-            sleep_s = next_tick - time.monotonic()
-            if sleep_s > 0:
-                time.sleep(sleep_s)
+            if next_tick - time.monotonic() > 0:
+                self._apply_actions_until(next_tick)
             else:
                 next_tick = time.monotonic()
 

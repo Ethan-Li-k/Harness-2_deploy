@@ -352,6 +352,13 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
             ),
             pitch_sign=float(cast(float, value.get("pitch_sign", 1.0))),
             pitch_scale=float(cast(float, value.get("pitch_scale", 1.0))),
+            yaw_controller_axis=(
+                None
+                if value.get("yaw_controller_axis") is None
+                else np.asarray(value.get("yaw_controller_axis"), dtype=np.float64)
+            ),
+            yaw_sign=float(cast(float, value.get("yaw_sign", 1.0))),
+            yaw_scale=float(cast(float, value.get("yaw_scale", 1.0))),
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
             anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),

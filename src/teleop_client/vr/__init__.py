@@ -240,6 +240,9 @@ def _parse_client_config(
     shared_pitch_axis = config.get("pitch_controller_axis")
     shared_pitch_sign = config.get("pitch_sign", 1.0)
     shared_pitch_scale = config.get("pitch_scale", 1.0)
+    shared_yaw_axis = config.get("yaw_controller_axis")
+    shared_yaw_sign = config.get("yaw_sign", 1.0)
+    shared_yaw_scale = config.get("yaw_scale", 1.0)
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -316,6 +319,11 @@ def _parse_client_config(
                     f"{field}.pitch_controller_axis",
                 ),
                 "pitch_sign": _roll_sign(raw.get("pitch_sign", shared_pitch_sign), f"{field}.pitch_sign"),
+                "yaw_controller_axis": _axis(
+                    raw.get("yaw_controller_axis", shared_yaw_axis), f"{field}.yaw_controller_axis"
+                ),
+                "yaw_sign": _roll_sign(raw.get("yaw_sign", shared_yaw_sign), f"{field}.yaw_sign"),
+                "yaw_scale": _rotation_scale(raw.get("yaw_scale", shared_yaw_scale), f"{field}.yaw_scale"),
                 "pitch_scale": _rotation_scale(
                     raw.get("pitch_scale", shared_pitch_scale), f"{field}.pitch_scale"
                 ),

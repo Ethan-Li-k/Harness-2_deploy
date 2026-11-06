@@ -222,7 +222,8 @@ def test_robodojo_config_enables_the_following_options() -> None:
     assert client.heading.mode == "headset"
     # 2026-11-06: the tracked point is the J6 origin (link6 origin), roll-only rotation.
     assert list(client.pivot_offset_m) == [0.0, 0.0, 0.0]
-    assert client.rotation_mode == "roll_pitch" and client.roll_sign == 1.0
+    assert client.rotation_mode == "roll_pitch_yaw" and client.roll_sign == 1.0
+    assert client.yaw_sign == 1.0 and list(client.yaw_controller_axis) == [0.0, 1.0, 0.0]
     assert client.pitch_sign == 1.0 and client.pitch_scale == 1.0
     assert list(client.pitch_controller_axis) == [1.0, 0.0, 0.0]
     assert list(client.roll_tool_axis) == [1.0, 0.0, 0.0]
@@ -380,3 +381,77 @@ def test_roll_pitch_end_to_end_is_mainly_j4(side, pitch) -> None:
     assert int(np.argmax(np.abs(dq))) == 3 and abs(dq[3]) >= abs(pitch)  # J4 leads
     assert abs(dq[4]) < 0.01 and abs(dq[5]) < 0.01  # J5, J6 stay
     assert np.linalg.norm(p1[:3] - p0[:3]) < 0.005  # J1-J3 keep the J6 origin
+
+
+def _azimuth(target) -> float:
+    d = _tool_direction(target)
+    return float(np.arctan2(d[1], d[0]))
+
+
+def test_roll_pitch_yaw_turns_the_tool_axis_left_right_and_keeps_roll_and_pitch() -> None:
+    """2026-11-06: the hand's yaw (about the controller's +Y) turns the tool axis about the
+    axis perpendicular to it and to the pitch axis (vertical for a level gripper)."""
+    arm = _retargeter(rotation_mode="roll_pitch_yaw")
+    arm.update(_controller([0, 1, 0]), HOME)
+    target = arm.update(_controller([0, 1, 0], rotvec=(0, 0.4, 0)), HOME).target_eef
+    assert _azimuth(target) == pytest.approx(0.4, abs=1e-5)  # left seen from above
+    assert _tool_direction(target)[2] == pytest.approx(0.0, abs=1e-6)  # stays level
+    # Pitch and roll as in roll_pitch, yaw on top.
+    combo = Rotation.from_rotvec([0, 0.3, 0]) * Rotation.from_rotvec([0.2, 0, 0]) * Rotation.from_rotvec([0, 0, -0.25])
+    target = arm.update(_controller([0, 1, 0], rotvec=combo.as_rotvec()), HOME).target_eef
+    assert np.arcsin(_tool_direction(target)[2]) == pytest.approx(0.2, abs=0.02)
+    assert _azimuth(target) == pytest.approx(0.3, abs=0.03)
+    # Sign and scale; roll_pitch still ignores the yaw.
+    signed = _retargeter(rotation_mode="roll_pitch_yaw", yaw_sign=-1.0, yaw_scale=0.5)
+    signed.update(_controller([0, 1, 0]), HOME)
+    target = signed.update(_controller([0, 1, 0], rotvec=(0, 0.4, 0)), HOME).target_eef
+    assert _azimuth(target) == pytest.approx(-0.2, abs=1e-5)
+    old = _retargeter(rotation_mode="roll_pitch")
+    old.update(_controller([0, 1, 0]), HOME)
+    assert _rotation(old.update(_controller([0, 1, 0], rotvec=(0, 0.4, 0)), HOME).target_eef).magnitude() < 1e-6
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("yaw", [0.4, -0.4], ids=["left", "right"])
+def test_roll_pitch_yaw_end_to_end_is_mainly_j5(side, yaw) -> None:
+    """Through EVA on the real config, from a working pose: a 0.4 rad hand yaw turns the
+    tool axis 0.4 rad, J5 turns most, the J6 origin stays, J6 keeps the roll."""
+    import logging
+
+    from core.app.handlers import teleop
+    from tests.teleop_client import test_robodojo_teleop_loop as loop_
+    from tests.teleop_client.test_robodojo_station import UPSTREAM_WS_FROM_XR
+
+    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    loop_._restart(runtime, hand, side)
+    index = 0 if side == "left" else 1
+    joints = slice(0, 6) if side == "left" else slice(7, 13)
+
+    def pose():
+        eef = teleop.forward_canonical_eef(config, runtime, runtime.transport.q).reshape(-1)
+        return eef[index * 8 : index * 8 + 8].astype(float)
+
+    logging.disable(logging.WARNING)
+    try:
+        reach = UPSTREAM_WS_FROM_XR.T @ np.asarray([0.12, 0.0, 0.10])  # off the folded HOME
+        loop_._run(config, runtime, hand, 2.5, lambda f: hand.position.__setitem__(side, reach * min(1.0, f * 1.5)))
+        hand.engaged[side] = False
+        loop_._run(config, runtime, hand, 0.3, lambda f: None)
+        hand.engaged[side] = True
+        loop_._run(config, runtime, hand, 0.3, lambda f: None)
+        q0, p0 = runtime.transport.q.astype(float).copy(), pose()
+
+        def turn(fraction):
+            hand.rotation[side] = Rotation.from_rotvec([0, yaw * min(1.0, fraction * 1.5), 0])
+
+        loop_._run(config, runtime, hand, 2.5, turn)
+        q1, p1 = runtime.transport.q.astype(float), pose()
+    finally:
+        logging.disable(logging.NOTSET)
+    dq = (q1 - q0)[joints]
+    d0, d1 = _tool_direction(p0), _tool_direction(p1)
+    assert float(np.arccos(np.clip(np.dot(d0, d1), -1, 1))) == pytest.approx(abs(yaw), abs=0.02)
+    assert int(np.argmax(np.abs(dq))) == 4, np.degrees(dq)  # J5 leads
+    assert abs(dq[5]) < 0.01  # J6 keeps the roll
+    assert np.linalg.norm(p1[:3] - p0[:3]) < 0.005  # the J6 origin stays
+    print(f"{side} yaw {yaw:+.1f}: dJ1..J6 deg", np.round(np.degrees(dq), 1))

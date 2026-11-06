@@ -182,7 +182,7 @@ def test_new_long_press_restarts_after_an_over_rotated_wrist(any_loop, side) -> 
     _restart(runtime, hand, side)
     # roll_only (x5_vr.py, 2026-11-06) ignores a yaw: there the over-rotation is a roll
     # about the controller's pointing axis (-Z) far past the J6 range (+-120 deg).
-    roll_only = config.collection.teleop.client.get("rotation_mode", "full") in ("roll_only", "roll_pitch")
+    roll_only = config.collection.teleop.client.get("rotation_mode", "full") in ("roll_only", "roll_pitch", "roll_pitch_yaw")
     axis = "z" if roll_only else "y"
     sign = -1 if roll_only else 1
     logging.disable(logging.WARNING)
