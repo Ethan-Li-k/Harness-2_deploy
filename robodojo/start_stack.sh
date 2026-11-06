@@ -39,6 +39,12 @@ case "$MODE" in
     SERVICES=(webxr eva)
     CONFIG="$ROBODOJO_DIR/configs/x5_vr.py"
     [[ "$SPEED" == slow ]] && CONFIG="$ROBODOJO_DIR/configs/x5_vr_slow.py"
+    # EVA_CONFIG=<file>: another teleop preset (e.g. robodojo/configs/x5_vr_tip_v1.py).
+    if [[ -n "${EVA_CONFIG:-}" ]]; then
+      CONFIG="$(cd "$ARX_REPO_DIR" && realpath -e -- "$EVA_CONFIG")" \
+        || { echo "EVA_CONFIG not found: $EVA_CONFIG" >&2; exit 2; }
+      case "$CONFIG" in "$ROBODOJO_DIR"/configs/*.py) ;; *) echo "EVA_CONFIG must be a file in robodojo/configs/" >&2; exit 2 ;; esac
+    fi
     FREE_PORTS=(8765 8766 43876 8080)
     if [[ -f "$ROBODOJO_RUN_DIR/fake.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/fake.pid")" 2>/dev/null; then
       echo "Fake node is running; stop it first: cd ~/arx-x5-teleop && bash robodojo/stop_stack.sh" >&2

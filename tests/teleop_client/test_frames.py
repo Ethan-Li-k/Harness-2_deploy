@@ -173,3 +173,23 @@ def test_delivery_j1_offset_is_the_base_yaw() -> None:
     for group, column in (("left_arm", 0), ("right_arm", 7)):
         official = np.radians(station.HOME_Q_DEG[group][0]) + module.J1_OFFSET[column]
         assert abs(official) < 0.01, (group, official)
+
+
+def test_tip_v1_preset_reproduces_the_first_fingertip_version() -> None:
+    """robodojo/configs/x5_vr_tip_v1.py = the following of tag robodojo-20261106-a."""
+    import subprocess
+
+    preset = load_config(REPO / "robodojo" / "configs" / "x5_vr_tip_v1.py").collection.teleop
+    current = load_config(REAL_CFG).collection.teleop
+    assert preset.client.rotation_mode == "full" and list(preset.client.pivot_offset_m) == [0.12, 0.0, 0.0]
+    assert dict(preset.client.one_euro) == dict(min_cutoff_hz=1.0, beta=5.0, rotation_min_cutoff_hz=1.0,
+                                                rotation_beta=0.8, d_cutoff_hz=2.0)
+    assert preset.safety == current.safety  # same safety / clearance as now
+    for group in GROUPS:  # same frames
+        np.testing.assert_allclose(preset.client.arms[group].base_from_xr_rotation,
+                                   current.client.arms[group].base_from_xr_rotation)
+    old = subprocess.run(["git", "-C", str(REPO), "show", "robodojo-20261106-a:robodojo/configs/x5_vr.py"],
+                         capture_output=True, text=True)
+    if old.returncode == 0:  # the tag is in this checkout: same numbers as there
+        assert "pivot_offset_m=[0.12, 0.0, 0.0]" in old.stdout and "min_cutoff_hz=1.0" in old.stdout
+        assert "rotation_mode" not in old.stdout  # "full" was the only mode then
