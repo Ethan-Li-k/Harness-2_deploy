@@ -205,6 +205,8 @@ def test_new_long_press_restarts_after_an_over_rotated_wrist(any_loop, side) -> 
     assert twisting_idle <= 5
     # After the new long press it follows the hand at once: 10 cm of hand -> almost
     # 10 cm forward (the twisted wrist still sits in its 5 deg limit band, so the best
-    # reachable pose falls a little short).
-    assert forward_idle == 0 and forward_held == 0
+    # reachable pose falls a little short). The engagement tick itself only anchors
+    # (target = measured): an arm already at rest there does not move on it
+    # (2026-11-06: with the fingertip pivot the twist ends with the arm settled).
+    assert forward_idle <= 1 and forward_held == 0
     assert moved[0] > 0.08

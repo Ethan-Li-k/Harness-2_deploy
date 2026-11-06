@@ -11,7 +11,7 @@
 # What it does: checks the ports, then runs robodojo/preflight.py hardware (offline tests,
 # CAN adapters and slcand, an idle bus, no other arm controller, cameras on USB 3; it never
 # loads the SDK, sends on CAN or talks to the motors) and stops on any failure with the reason. Then it checks the
-# SDK import, asks for confirmation, and starts node.py with type 0, gripper GRIPPER_OPEN_POS/GRIPPER_CLOSE_POS (default 4.0/0.0),
+# SDK import (no interactive confirmation since 2026-11-06), and starts node.py with type 0, gripper GRIPPER_OPEN_POS/GRIPPER_CLOSE_POS (default 4.0/0.0),
 # the station cameras and robodojo/configs/x5_vr.py. The node connects, refuses (before any
 # position command) an unhealthy arm or one beyond its joint limits, holds the live joints,
 # and brings an arm more than 3 deg off HOME back to HOME automatically (peak 0.15 rad/s,
@@ -22,8 +22,9 @@
 # After that it moves only on EVA commands.
 # Unlike the upstream launcher: no CAN reset, no J2 probe move, no gripper clear frame,
 # no startup move to all-zero joints, 30 Hz (matches EVA) instead of 100 Hz.
-# Stop: Ctrl+C (arms go to PROTECT/damping; HOME them in EVA first). Anything abnormal:
-# cut power first.
+# One command for everything: bash robodojo/start_real.sh (runs this in the background).
+# Stop: bash robodojo/stop_real.sh, or Ctrl+C here (arms go to PROTECT/damping; HOME them
+# in EVA first). Anything abnormal: cut power first.
 set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/env.sh"
 HW_ENV_PREFIX="${HW_ENV_PREFIX:-$CONDA_ROOT/envs/eva-x5}"
@@ -31,10 +32,10 @@ ARX_SDK_DIR="${ARX_SDK_DIR:-$HOME/Robodojo/ref/repo/ARX5_beta}"
 PY="$HW_ENV_PREFIX/bin/python"
 die() { printf '[robodojo-hw] ERROR: %s\n' "$*" >&2; exit 1; }
 
-[[ -x "$PY" ]] || die "hardware env missing: bash robodojo/setup_hw_env.sh"
+[[ -x "$PY" ]] || die "hardware env missing: cd ~/arx-x5-teleop && bash robodojo/setup_hw_env.sh"
 [[ -d "$ARX_SDK_DIR/bimanual" ]] || die "ARX SDK not found at $ARX_SDK_DIR"
 for port in 5555 5556; do
-  [[ -z "$(ss -H -ltn "sport = :$port")" ]] || die "port $port busy (fake stack running? bash robodojo/stop_stack.sh)"
+  [[ -z "$(ss -H -ltn "sport = :$port")" ]] || die "port $port busy (fake stack running? cd ~/arx-x5-teleop && bash robodojo/stop_stack.sh)"
 done
 "$EVA_ENV_PREFIX/bin/python" "$ROBODOJO_DIR/preflight.py" hardware \
   || die "self-check failed (see above); the arms were not enabled"
@@ -42,20 +43,18 @@ done
 export PYTHONPATH="$ARX_SDK_DIR:$ARX_REPO_DIR:$ARX_REPO_DIR/src"
 "$PY" -c 'import bimanual; assert bimanual.__version__ == "1.0.0"' || die "SDK import failed"
 
-if [[ "${ROBODOJO_HW_CONFIRMED:-}" != "yes" ]]; then
-  cat <<'EOF'
-About to enable BOTH ARX X5 arms (can1 left, can3 right).
+# No interactive confirmation (user, 2026-11-06): the person starting this has put both
+# arms roughly at HOME and cleared the area. Information only:
+cat <<'EOF'
+Enabling BOTH ARX X5 arms (can1 left, can3 right).
   - arms off HOME return to HOME by themselves (slow, all joints together; table height and
-    arm distance are checked, objects are NOT): clear the path back to HOME
+    arm distance are checked, objects are NOT)
   - arms beyond their joint limits or with a fault are refused (no motion): handle by hand
-  - "MANUAL INTERVENTION": the arms stay held; support them, then Ctrl+C (they go to damping)
-  - 1.5 m clear, E-stop / power switch at hand
-  回零:不在零位的臂会自动慢速回零(各关节一起动;只查桌面高度和两臂间距,不查物体),
-  先清空回零路径。出现 MANUAL INTERVENTION:臂会保持不动,先托住再按 Ctrl+C(随后进入阻尼会下沉)。
+  - "MANUAL INTERVENTION": the arms stay held; support them, then stop (they go to damping)
+  - anything abnormal: cut power first
+  正在使能两臂。不在零位的臂会自动慢速回零(只查桌面高度和两臂间距,不查物体)。
+  出现 MANUAL INTERVENTION:臂保持不动,先托住再停止(随后进入阻尼会下沉)。异常先断电。
 EOF
-  read -r -p 'Type "yes" to continue: ' answer
-  [[ "$answer" == "yes" ]] || die "not confirmed"
-fi
 
 cd "$ARX_REPO_DIR"
 mkdir -p "$ROBODOJO_LOG_DIR"

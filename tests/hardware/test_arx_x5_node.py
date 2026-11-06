@@ -232,3 +232,21 @@ def test_a_refusal_before_any_hold_exits_and_says_support_the_arms(caplog) -> No
     with pytest.raises(ManualInterventionRequired):
         node.serve_forever()
     assert "MANUAL INTERVENTION: J2 beyond its limits. No position command" in caplog.text
+
+
+def test_auto_home_path_keeps_the_arm_distance_teleop_dropped() -> None:
+    """2026-11-06: teleop lets the grippers meet (handovers) and keeps links 0.08 m apart;
+    the unattended startup HOME checks every key point pair at the PhysRSI 0.10 m."""
+    from pathlib import Path
+
+    from core.config import load_config
+    from examples.hardware.arx_x5 import node as node_mod
+
+    path = Path(__file__).resolve().parents[2] / "robodojo" / "configs" / "x5_vr.py"
+    teleop_check = load_config(path).collection.teleop.safety.clearance
+    assert teleop_check.min_arm_distance_m == 0.08 and teleop_check.min_gripper_distance_m == 0.0
+    check = node_mod.load_clearance(str(path))
+    assert check.min_arm_distance_m == node_mod.HOME_PATH_MIN_ARM_DISTANCE_M == 0.10
+    assert check.min_gripper_distance_m is None
+    assert (check.pair_limits() == 0.10).all()
+    assert check.min_z_m == 0.0

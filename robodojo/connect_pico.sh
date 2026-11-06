@@ -7,7 +7,7 @@
 set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/env.sh"
 command -v adb >/dev/null 2>&1 || {
-  echo "adb not found: sudo apt install -y adb   (or bash robodojo/setup_adb.sh)" >&2
+  echo "adb not found: sudo apt install -y adb   (or cd ~/arx-x5-teleop && bash robodojo/setup_adb.sh)" >&2
   exit 1
 }
 if [[ -z "${VR_TOKEN:-}" ]]; then

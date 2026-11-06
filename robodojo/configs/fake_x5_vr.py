@@ -14,10 +14,10 @@ collection = dict(
     storage=dict(log_dir="robodojo/data/fake_collection"),
     teleop=dict(
         safety=dict(
-            max_qpos_step=0.12,  # 3.6 rad/s at 30 Hz (real: 0.05, real fast: 0.08)
-            max_command_lead_rad=0.0,  # the fake arm cannot be blocked (real: 0.12)
-            max_position_error_m=0.08,  # upstream EVA value (real: 0.05)
-            max_orientation_error_rad=0.5,  # upstream EVA 0.35 (real: 0.35)
+            max_qpos_step=0.12,  # 3.6 rad/s at 30 Hz (real: 0.10, real slow: 0.05)
+            max_command_lead_rad=0.0,  # the fake arm cannot be blocked (real: 0.16 / 0.30)
+            max_position_error_m=0.08,  # upstream EVA value (real: same)
+            max_orientation_error_rad=0.5,  # (real: same)
         ),
         client=dict(workspace_anchor_tolerance_m=0.10),  # max_position_error_m + 0.02
     ),

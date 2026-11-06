@@ -74,6 +74,44 @@ ARX_X5_STALL_WINDOW_S = 0.25
 ARX_X5_STALL_LEAD_RAD = 0.04
 ARX_X5_STALL_MOTION_RAD = 0.03
 ARX_X5_STALL_HOLD_LEAD_RAD = 0.05
+# Overload guard (2026-11-06 01:28-01:30: during a handover the right arm reached across
+# the midline into the left arm; then the VR stream stopped and the SDK kept both arms
+# pushing toward their last targets: right J1 ~11.5 A, left J1 ~7.3 A, both still, for
+# 70 s, until the right J1 tripped its overheat fault (0x1) and the SDK dropped the arm
+# into damping, where it sank. StallYield only ran when a command arrived and only saw
+# leads >= 0.04 rad, so nothing yielded). Runs on every read_state(), with or without
+# commands. A joint at or above its current limit that moves less than OVERLOAD_MOTION
+# for OVERLOAD_WINDOW is overloaded:
+# - J1 only (vertical axis: no gravity load, so a command at the measured angle holds it
+#   with ~0 torque and cannot sag) is relieved at once: its command goes to where it is,
+#   and later commands may not push it past that point in the same direction until the
+#   joint has backed off OVERLOAD_MOTION (no ratcheting, no repeated hits);
+# - any joint overloaded for OVERLOAD_ESCALATE is reported as ``overload(...)`` by
+#   hardware_status(), which EVA treats as a hardware fault (every arm stops where it is).
+#   J2/J3 limits sit above the gravity holding currents seen so far (status log
+#   2026-11-05/06: max 10.7 A); wrist currents were never logged, so they are not checked
+#   here (StallYield and the temperature guard still cover them). Estimates: verify on
+#   the arms. J1 normally reads well under 5 A (it never was the peak joint unless
+#   blocked).
+ARX_X5_OVERLOAD_CURRENT_A = np.asarray([5.0, 12.0, 12.0, np.inf, np.inf, np.inf])
+ARX_X5_OVERLOAD_RELIEF_JOINTS: tuple[int, ...] = (0,)
+ARX_X5_OVERLOAD_WINDOW_S = 1.0
+ARX_X5_OVERLOAD_ESCALATE_S = 3.0
+ARX_X5_OVERLOAD_MOTION_RAD = 0.03
+# A relieved joint's push direction is the sign of its command lead; under this it is 0.
+ARX_X5_OVERLOAD_MIN_LEAD_RAD = 0.002
+# No command for this long: the node itself yields blocked joints (StallYield) on the
+# last target, which the SDK would otherwise push toward indefinitely.
+ARX_X5_COMMAND_STALE_S = 0.2
+# Motor temperatures (cached SDK feedback, no CAN sent), checked once a second per arm:
+# warn at WARN, latch the arm at STOP until the node restarts (Robodojo plug_in_charger
+# thresholds, user 2026-11-04; not vendor ratings). Missing, invalid or stale feedback,
+# or a motor error code, latches as well: no reading is not a cool motor.
+ARX_X5_TEMPERATURE_WARN_C = 65.0
+ARX_X5_TEMPERATURE_STOP_C = 70.0
+ARX_X5_TEMPERATURE_PERIOD_S = 1.0
+ARX_X5_TEMPERATURE_MAX_AGE_S = 2.0
+ARX_X5_MOTOR_LABELS = ("J1", "J2", "J3", "J4", "J5", "J6", "gripper")
 
 # ARX X5 SDK-V2 physical limits, converted from the documented degree ranges.
 ARX_X5_ARM_JOINT_LIMITS = np.asarray(
@@ -230,6 +268,111 @@ class StallYield:
         return cmd, blocked
 
 
+class OverloadGuard:
+    """Per-arm current overload guard: see ARX_X5_OVERLOAD_*. Pure (no SDK), one per arm."""
+
+    def __init__(
+        self,
+        dof: int = ARM_DOF,
+        *,
+        current_a: np.ndarray = ARX_X5_OVERLOAD_CURRENT_A,
+        relief_joints: tuple[int, ...] = ARX_X5_OVERLOAD_RELIEF_JOINTS,
+        window_s: float = ARX_X5_OVERLOAD_WINDOW_S,
+        escalate_s: float = ARX_X5_OVERLOAD_ESCALATE_S,
+        motion_rad: float = ARX_X5_OVERLOAD_MOTION_RAD,
+        min_lead_rad: float = ARX_X5_OVERLOAD_MIN_LEAD_RAD,
+    ) -> None:
+        self.current_a = np.asarray(current_a, dtype=np.float64)
+        if self.current_a.shape != (dof,) or np.any(self.current_a <= 0):
+            raise ValueError("overload guard needs one positive current limit per joint")
+        if not (0 < window_s <= escalate_s and motion_rad > 0 and min_lead_rad >= 0):
+            raise ValueError("overload guard needs 0 < window <= escalate, motion > 0")
+        self.relief = np.zeros(dof, dtype=bool)
+        self.relief[list(relief_joints)] = True
+        self.window_s, self.escalate_s = float(window_s), float(escalate_s)
+        self.motion_rad, self.min_lead_rad = float(motion_rad), float(min_lead_rad)
+        self._since = np.full(dof, np.nan)  # loaded and still since (nan: not loaded)
+        self._q0 = np.zeros(dof)
+        self.relieved = np.zeros(dof, dtype=bool)
+        self.anchor = np.zeros(dof)
+        self.direction = np.zeros(dof)
+        self.loaded_for = np.zeros(dof)
+        self.currents = np.zeros(dof)
+
+    def update(
+        self, now: float, measured: np.ndarray, currents: np.ndarray, last_command: np.ndarray
+    ) -> np.ndarray:
+        """Track the joints; return the joints newly relieved (their anchor is set)."""
+        q = np.asarray(measured, dtype=np.float64)
+        amps = np.abs(np.asarray(currents, dtype=np.float64))
+        lead = np.asarray(last_command, dtype=np.float64) - q
+        self.currents = amps
+        loaded = amps >= self.current_a
+        moved = np.abs(q - self._q0) >= self.motion_rad
+        restart = loaded & (np.isnan(self._since) | moved)
+        self._since = np.where(restart, now, np.where(loaded, self._since, np.nan))
+        self._q0 = np.where(restart, q, self._q0)
+        self.loaded_for = np.where(loaded, now - np.nan_to_num(self._since, nan=now), 0.0)
+
+        # A relieved joint is released once it has backed off from where it was relieved
+        # (or, with no push direction, once it is no longer loaded).
+        backed_off = np.where(
+            self.direction != 0,
+            (q - self.anchor) * self.direction <= -self.motion_rad,
+            ~loaded,
+        )
+        self.relieved &= ~backed_off
+
+        new = self.relief & ~self.relieved & (self.loaded_for >= self.window_s)
+        self.relieved |= new
+        self.anchor = np.where(new, q, self.anchor)
+        self.direction = np.where(
+            new, np.where(np.abs(lead) >= self.min_lead_rad, np.sign(lead), 0.0), self.direction
+        )
+        return np.flatnonzero(new)
+
+    def clamp(self, command: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """A relieved joint may not be commanded past its anchor in its push direction."""
+        cmd = np.asarray(command, dtype=np.float64).copy()
+        pushing = self.relieved & ((cmd - self.anchor) * self.direction > 0)
+        cmd[pushing] = self.anchor[pushing]
+        return cmd, pushing
+
+    def overloaded_text(self) -> str:
+        """Joints overloaded for at least the escalation time, or ''."""
+        joints = np.flatnonzero(self.loaded_for >= self.escalate_s)
+        return ",".join(
+            f"J{j + 1} {self.currents[j]:.1f}A {self.loaded_for[j]:.0f}s" for j in joints
+        )
+
+
+def temperature_problem(
+    rows: list[dict[str, Any]], wall_now: float, *, stop_c: float = ARX_X5_TEMPERATURE_STOP_C,
+    max_age_s: float = ARX_X5_TEMPERATURE_MAX_AGE_S,
+) -> tuple[str, str, float]:
+    """(latching problem or '', hottest motor label, its temperature) for one arm's
+    ``motor_temperatures()`` rows (six joints and the gripper). The hottest of the
+    controller and rotor readings counts, as in Robodojo physrsi_real/safety.py."""
+    if len(rows) != len(ARX_X5_MOTOR_LABELS):
+        return f"temperature feedback lost: {len(rows)} motors, expected 7", "", float("nan")
+    hottest, hottest_c = "", -np.inf
+    for label, row in zip(ARX_X5_MOTOR_LABELS, rows, strict=True):
+        values = [row.get("temperature_c"), row.get("rotor_c")]
+        if not all(isinstance(v, (int, float)) and np.isfinite(v) and 0 < v < 150 for v in values):
+            return f"temperature feedback lost: {label} reads {values}", "", float("nan")
+        stamp = row.get("timestamp")
+        if not isinstance(stamp, (int, float)) or not 0 <= wall_now - stamp <= max_age_s:
+            return f"temperature feedback lost: {label} feedback is stale", "", float("nan")
+        if row.get("error"):
+            return f"{label} motor error {row.get('error_name') or row['error']}", "", float("nan")
+        value = float(max(values))
+        if value > hottest_c:
+            hottest, hottest_c = label, value
+        if value >= stop_c:
+            return f"{label} {value:.1f}C >= {stop_c:.0f}C", label, value
+    return "", hottest, float(hottest_c)
+
+
 class ArxX5DualArm:
     """Dual ARX X5 state reader and command publisher backed by two SingleArm objects."""
 
@@ -246,6 +389,16 @@ class ArxX5DualArm:
         self._frame_extra: dict[str, np.ndarray] = {}
         self._measured_arm_q: dict[str, np.ndarray] = {}
         self._stall_yield = {group_name: StallYield() for group_name in GROUP_NAMES}
+        self._overload = {group_name: OverloadGuard() for group_name in GROUP_NAMES}
+        self._overload_reported: dict[str, str] = {}
+        # Last six-joint target the SDK accepted per arm, and when (monotonic).
+        self._last_arm_command: dict[str, np.ndarray] = {}
+        self._last_command_time: dict[str, float] = {}
+        # Latched until the node restarts (see ARX_X5_TEMPERATURE_*).
+        self._temperature_fault: dict[str, str] = {}
+        self._next_temperature_check: dict[str, float] = {}
+        self._hottest_motor: dict[str, tuple[str, float]] = {}
+        self._temperature_unavailable_logged: set[str] = set()
         publish_rate_hz = float(getattr(config, "publish_rate_hz", 30.0))
         if not np.isfinite(publish_rate_hz) or publish_rate_hz <= 0:
             raise ValueError(f"Invalid ARX X5 publish rate: {publish_rate_hz}")
@@ -322,7 +475,7 @@ class ArxX5DualArm:
 
         try:
             if hold:
-                self._hold_live_joints(arm)
+                self._note_command(group_name, self._hold_live_joints(arm))
             if self._initial_gripper_scalar is not None:
                 gripper_pos = self._scalar_to_gripper_pos(self._initial_gripper_scalar)
                 arm.set_gripper_pos(gripper_pos)
@@ -414,22 +567,135 @@ class ArxX5DualArm:
             self._frame_extra[f"{group_name}.gripper_pos_sdk"] = positions[ARM_DOF : ARM_DOF + 1].astype(
                 np.float32
             )
-        self._read_group_currents(group_name, arm)
+        currents = self._read_group_currents(group_name, arm)
+        if currents is not None:
+            self._guard_overload(group_name, arm, arm_qpos.astype(np.float64), currents)
+        self._check_temperatures(group_name, arm)
         # The seventh EVA state dimension is the normalized gripper position.
         cached = self._cached_group_qpos(group_name)
         return np.concatenate([arm_qpos, [cached[GRIPPER_INDEX]]], axis=0).astype(np.float32)
 
-    def _read_group_currents(self, group_name: str, arm: Any) -> None:
+    def _read_group_currents(self, group_name: str, arm: Any) -> np.ndarray | None:
         try:
             currents = np.asarray(arm.get_joint_currents(), dtype=np.float64)[:ARM_DOF]
         except Exception as exc:
             logger.debug("Failed to read ARX X5 %s joint currents: %s", group_name, exc)
-            return
+            return None
         if currents.shape != (ARM_DOF,) or not np.all(np.isfinite(currents)):
             self._warn_safety(group_name, f"invalid joint-current feedback ignored: {currents}")
-            return
+            return None
         self._last_joint_currents[group_name] = currents.copy()
         self._frame_extra[f"{group_name}.joint_current"] = currents.astype(np.float32)
+        return currents
+
+    def _note_command(self, group_name: str, arm_q: np.ndarray) -> None:
+        with self._lock:
+            self._last_arm_command[group_name] = np.asarray(arm_q, dtype=np.float64)[:ARM_DOF].copy()
+            self._last_command_time[group_name] = time.monotonic()
+
+    def _guard_overload(
+        self, group_name: str, arm: Any, measured: np.ndarray, currents: np.ndarray
+    ) -> None:
+        """Every read, commands or not (see ARX_X5_OVERLOAD_*): relieve an overloaded J1,
+        report a lasting overload, and yield blocked joints on a stale last target."""
+        if getattr(arm, "fault", None) is not None:
+            return  # SDK protection (damping) owns the arm; it rejects commands anyway
+        now = time.monotonic()
+        with self._lock:
+            last = self._last_arm_command.get(group_name)
+            last_time = self._last_command_time.get(group_name)
+        base = measured.copy() if last is None else last.copy()
+        guard = self._overload[group_name]
+        new = guard.update(now, measured, currents, base)
+        command, _ = guard.clamp(base)
+        if new.size:
+            command[new] = guard.anchor[new]
+            logger.warning(
+                "ARX X5 %s overload relief: %s at >= %s A without moving for %.1f s; command "
+                "set to the measured angle and no further push that way until it backs off "
+                "%.2f rad. Check what the arm is pressing against. 过载卸力:关节持续大电流且不动,"
+                "已把指令改为当前角度;请检查机械臂顶住了什么。",
+                group_name,
+                ", ".join(f"J{j + 1} {guard.currents[j]:.1f} A" for j in new),
+                ",".join(f"{guard.current_a[j]:g}" for j in new),
+                ARX_X5_OVERLOAD_WINDOW_S,
+                ARX_X5_OVERLOAD_MOTION_RAD,
+            )
+        if last_time is None or now - last_time >= ARX_X5_COMMAND_STALE_S:
+            # Nobody is commanding: StallYield would otherwise never see this target.
+            command, blocked = self._stall_yield[group_name].filter(now, measured, command)
+            if np.any(blocked):
+                self._warn_safety(
+                    group_name,
+                    "no new command and blocked joint(s) "
+                    + ",".join(f"J{j + 1}" for j in np.flatnonzero(blocked))
+                    + f": target held {ARX_X5_STALL_HOLD_LEAD_RAD:.2f} rad ahead of the joint",
+                )
+        overloaded = guard.overloaded_text()
+        if overloaded and self._overload_reported.get(group_name) != overloaded.split(" ")[0]:
+            logger.error(
+                "🛑 ARX X5 %s overload: %s (>= %.0f s without moving). Reported as a hardware "
+                "fault: EVA stops every arm where it is. 持续过载,已作为硬件故障上报,EVA 会停住所有臂;"
+                "请托住机械臂并排除顶住的原因。",
+                group_name,
+                overloaded,
+                ARX_X5_OVERLOAD_ESCALATE_S,
+            )
+        self._overload_reported[group_name] = overloaded.split(" ")[0] if overloaded else ""
+        if np.allclose(command, base, rtol=0.0, atol=1e-9):
+            return  # nothing to change: the SDK keeps its current target
+        command, _ = limit_arm_command(command)
+        try:
+            accepted = arm.set_joint_positions(command.tolist(), duration=self._action_duration_s)
+        except Exception as exc:
+            self._mark_offline(group_name, exc)
+            return
+        if not accepted:
+            self._warn_safety(group_name, "official SDK rejected the overload/stall hold target")
+            return
+        with self._lock:
+            self._last_arm_command[group_name] = command.copy()  # keeps the command time
+
+    def _check_temperatures(self, group_name: str, arm: Any) -> None:
+        """Once a second: warn / latch on motor temperatures (see ARX_X5_TEMPERATURE_*)."""
+        reader = getattr(arm, "motor_temperatures", None)
+        if not callable(reader):
+            if group_name not in self._temperature_unavailable_logged:
+                self._temperature_unavailable_logged.add(group_name)
+                logger.warning("ARX X5 %s: no motor temperature feedback in this SDK adapter", group_name)
+            return
+        now = time.monotonic()
+        if now < self._next_temperature_check.get(group_name, 0.0):
+            return
+        self._next_temperature_check[group_name] = now + ARX_X5_TEMPERATURE_PERIOD_S
+        try:
+            rows = list(reader())
+        except Exception as exc:
+            problem, hottest, hottest_c = f"temperature feedback unreadable: {exc}", "", float("nan")
+        else:
+            problem, hottest, hottest_c = temperature_problem(rows, time.time())
+        if hottest:
+            self._hottest_motor[group_name] = (hottest, hottest_c)
+        if problem:
+            if group_name not in self._temperature_fault:
+                self._temperature_fault[group_name] = problem
+                logger.error(
+                    "🛑 ARX X5 %s temperature protection: %s. Latched until the node restarts: "
+                    "this arm takes no new targets and holds where it is (no damping, it does "
+                    "not drop); EVA stops every arm. Support the arm before Ctrl+C (damping "
+                    "sinks). 电机温度保护:已锁定,该臂不再接受新目标、原地保持;EVA 停住所有臂。"
+                    "按 Ctrl+C 前先托住机械臂(阻尼会下沉),冷却并排查后再重启。",
+                    group_name,
+                    problem,
+                )
+            return
+        if hottest_c >= ARX_X5_TEMPERATURE_WARN_C:
+            self._warn_safety(
+                group_name,
+                f"motor temperature {hottest} {hottest_c:.1f}C >= warning "
+                f"{ARX_X5_TEMPERATURE_WARN_C:.0f}C (stop at {ARX_X5_TEMPERATURE_STOP_C:.0f}C): "
+                "ease off / let it cool. 电机温度预警",
+            )
 
     def measured_joints_text(self) -> str:
         """Last measured arm joints in degrees, for the status log (diagnosis: which
@@ -593,6 +859,7 @@ class ArxX5DualArm:
         with self._lock:
             self._qpos[offset : offset + ARM_DOF] = np.asarray(positions, dtype=np.float32)
             self._measured_arm_q[group_name] = np.asarray(positions, dtype=np.float64).copy()
+        self._note_command(group_name, positions)  # every caller just sent it as a target
 
     def _hold_all(self, arms: dict[str, Any]) -> None:
         """Best effort: every arm holds its live joints (used when stopping a move)."""
@@ -744,10 +1011,17 @@ class ArxX5DualArm:
         for group_name in GROUP_NAMES:
             if group_name in self._disabled_groups:
                 continue
+            if group_name in self._temperature_fault:
+                self._warn_safety(
+                    group_name,
+                    f"command ignored, temperature protection latched: {self._temperature_fault[group_name]}",
+                )
+                continue
             arm = self._connect(group_name)
             if arm is None:
                 continue
-            part = self._yield_blocked_joints(group_name, parts[group_name])
+            part = self._clamp_overloaded_joints(group_name, parts[group_name])
+            part = self._yield_blocked_joints(group_name, part)
             try:
                 accepted = arm.set_joint_positions(
                     part[:ARM_DOF].astype(np.float64).tolist(),
@@ -759,6 +1033,7 @@ class ArxX5DualArm:
             if not accepted:
                 self._warn_safety(group_name, "official SDK rejected joint target")
                 continue
+            self._note_command(group_name, part[:ARM_DOF])
 
             offset = self._offset(group_name)
             qpos[offset : offset + GROUP_DOF] = part
@@ -766,6 +1041,21 @@ class ArxX5DualArm:
 
         with self._lock:
             self._qpos = qpos.copy()
+
+    def _clamp_overloaded_joints(self, group_name: str, part: np.ndarray) -> np.ndarray:
+        """A relieved joint is not pushed further into what it pressed (OverloadGuard)."""
+        command, pushing = self._overload[group_name].clamp(part[:ARM_DOF])
+        if not np.any(pushing):
+            return part
+        out = part.copy()
+        out[:ARM_DOF] = command.astype(np.float32)
+        self._warn_safety(
+            group_name,
+            "overloaded joint(s) "
+            + ",".join(f"J{j + 1}" for j in np.flatnonzero(pushing))
+            + " held at the angle where they were relieved: move the arm back the other way first",
+        )
+        return out
 
     def _yield_blocked_joints(self, group_name: str, part: np.ndarray) -> np.ndarray:
         """Hold a blocked joint's command just ahead of it (StallYield)."""
@@ -857,16 +1147,26 @@ class ArxX5DualArm:
                     error_name = str(getattr(arm, "gripper_error_name", "unknown"))
                     status[group_name] = f"gripper_fault({gripper_error}:{error_name})"
                     continue
+                # Not "online": node.arm_fault() reports these to EVA as hardware faults.
+                if group_name in self._temperature_fault:
+                    status[group_name] = f"temperature_fault({self._temperature_fault[group_name]})"
+                    continue
+                overloaded = self._overload[group_name].overloaded_text()
+                if overloaded:
+                    status[group_name] = f"overload({overloaded})"
+                    continue
                 currents = self._last_joint_currents.get(group_name)
+                hottest = self._hottest_motor.get(group_name)
+                temp_text = "" if hottest is None else f" temp_max={hottest[1]:.1f}C@{hottest[0]}"
                 if currents is None:
-                    status[group_name] = "online"
+                    status[group_name] = f"online({temp_text.strip()})" if temp_text else "online"
                 else:
                     peak_index = int(np.argmax(np.abs(currents)))
                     gripper = self._frame_extra.get(f"{group_name}.gripper_pos_sdk")
                     gripper_text = "" if gripper is None else f" gripper_sdk={float(gripper[0]):.2f}"
                     status[group_name] = (
                         f"online(current_max={abs(currents[peak_index]):.2f}@J{peak_index + 1}"
-                        f"{gripper_text})"
+                        f"{gripper_text}{temp_text})"
                     )
             elif group_name in self._offline_until and self._offline_until[group_name] > now:
                 remaining_s = self._offline_until[group_name] - now
@@ -903,7 +1203,9 @@ class ArxX5DualArm:
 
 __all__ = [
     "ARM_DOF",
+    "OverloadGuard",
     "StallYield",
+    "temperature_problem",
     "DEFAULT_ARM_TYPE",
     "DEFAULT_GRIPPER_CLOSE_POS",
     "DEFAULT_GRIPPER_OPEN_POS",

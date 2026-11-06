@@ -18,13 +18,21 @@ from robots.safety import bounded_feedback
 from robots.zoo.arx_x5 import ArxX5, station
 from teleop_client.base import QposCommand, TeleopResult
 from tests.teleop_client import test_robodojo_teleop_loop as loop_
-from tests.teleop_client.test_robodojo_station import FAKE_CFG, FAST_CFG, REAL_CFG, UPSTREAM_WS_FROM_XR
+from tests.teleop_client.test_robodojo_station import (
+    ARM_DISTANCE_CFG,
+    FAKE_CFG,
+    REAL_CFG,
+    SLOW_CFG,
+    UPSTREAM_WS_FROM_XR,
+)
 
 RATE = 30
 GROUPS = ("left_arm", "right_arm")
 
 
-@pytest.fixture(scope="module", params=[REAL_CFG, FAKE_CFG], ids=["real", "sim"])
+@pytest.fixture(
+    scope="module", params=[REAL_CFG, ARM_DISTANCE_CFG, FAKE_CFG], ids=["real", "arm_distance", "sim"]
+)
 def any_loop(request):
     return loop_._make_loop(request.param)
 
@@ -104,10 +112,16 @@ def test_driving_the_arms_into_each_other_keeps_them_apart(any_loop) -> None:
     loop_._restart(runtime, hand, "right")
     hand.engaged = {"left": True, "right": True}
     gaps = []
+    margins = []  # per pair: distance - its limit (links 0.08 m; gripper pairs per config)
+    grippers = []
+    limits = check.pair_limits()
 
     def observe():
         left, right = check.points(solver, runtime.transport.q.astype(np.float64))
-        gaps.append(float(np.linalg.norm(left[:, None] - right[None], axis=-1).min()))
+        distance = np.linalg.norm(left[:, None] - right[None], axis=-1)
+        gaps.append(float(distance.min()))
+        margins.append(float((distance - limits).min()))
+        grippers.append(float(distance[-3:, -3:].min()))
 
     logging.disable(logging.WARNING)
     try:
@@ -121,9 +135,13 @@ def test_driving_the_arms_into_each_other_keeps_them_apart(any_loop) -> None:
         held = _drive(config, runtime, hand, 4.0, script, observe)
     finally:
         logging.disable(logging.NOTSET)
-    assert min(gaps) >= check.min_arm_distance_m - 1e-3, min(gaps)
+    assert min(margins) >= -1e-3, min(margins)  # no pair ever inside its own limit
     assert held > 0  # the clearance check, not the box, stopped them
-    assert gaps[-1] < check.min_arm_distance_m + 0.03  # they did come close
+    if check.min_gripper_distance_m is not None and check.min_gripper_distance_m < check.min_arm_distance_m:
+        # Teleop default (2026-11-06, handovers): the grippers get closer than the links may.
+        assert min(grippers) < check.min_arm_distance_m, min(grippers)
+    else:
+        assert gaps[-1] < check.min_arm_distance_m + 0.03  # they did come close
 
 
 class _TrailingArm:
@@ -165,7 +183,7 @@ def test_pulling_the_hands_back_frees_arms_held_in_the_arm_distance_band(bias) -
     """2026-11-06: the arms sat 9.6 cm apart for 74 s, every command refused. A held arm
     was re-anchored at its measured pose every tick, so with the arm resting a little
     deeper than its command the hand pulling back never added up to a passing target."""
-    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    config, runtime, hand = loop_._make_loop(ARM_DISTANCE_CFG)
     runtime.transport = _BiasedArm(runtime.robot, bias)
     check, solver = _clearance(config, runtime)
     loop_._restart(runtime, hand, "right")
@@ -198,7 +216,7 @@ def test_pulling_the_hands_back_frees_arms_held_in_the_arm_distance_band(bias) -
 @pytest.mark.parametrize("dynamics", [(0.35, 0.0), (0.45, 0.45)], ids=["trailing", "overshooting"])
 def test_a_trailing_or_overshooting_arm_still_keeps_the_station_clearance(dynamics) -> None:
     """Codex round 7: the closed-loop tests used arms that reach every command at once."""
-    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    config, runtime, hand = loop_._make_loop(ARM_DISTANCE_CFG)
     runtime.transport = _TrailingArm(runtime.robot, *dynamics)
     check, solver = _clearance(config, runtime)
     loop_._restart(runtime, hand, "right")
@@ -236,7 +254,7 @@ def test_a_trailing_or_overshooting_arm_still_keeps_the_station_clearance(dynami
     assert lowest[-1] < 0.06 and gaps[-1] < check.min_arm_distance_m + 0.05  # it really went there
 
 
-@pytest.mark.parametrize("path", [REAL_CFG, FAST_CFG], ids=["real", "real_fast"])
+@pytest.mark.parametrize("path", [REAL_CFG, SLOW_CFG], ids=["real", "real_slow"])
 @pytest.mark.parametrize("gain", [0.33, 0.8], ids=["lag_70ms", "lag_10ms"])
 def test_a_lagging_arm_gets_the_step_or_the_lead_over_lag_speed(path, gain) -> None:
     """The lead cap bounds the push of a blocked joint (0.12 rad since the 2026-11-05 stall
@@ -265,7 +283,7 @@ def test_the_clearance_check_fits_in_a_control_tick() -> None:
     """Both arms fast and close, a full lead ahead: all segment pairs took 120 ms."""
     import time
 
-    config = loop_.load_config(FAST_CFG)
+    config = loop_.load_config(ARM_DISTANCE_CFG)
     check = StationClearance.from_config(config.collection.teleop.safety.clearance, GROUPS)
     robot = ArxX5()
     solver = robot.build_kinematics(
@@ -310,7 +328,7 @@ def test_stops_never_ratchet_a_sagging_arm_down_through_a_band() -> None:
     command deeper than measured for one finger or the other, so it failed the
     per-point check every tick and the arm stopped at its lower measured pose, which
     became the next command: 1 mm grew to 9 mm in 80 ticks."""
-    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    config, runtime, hand = loop_._make_loop(ARM_DISTANCE_CFG)
     check, solver = _clearance(config, runtime)
     points = lambda qpos: check.points(solver, qpos)[1]  # noqa: E731
     lowest = lambda qpos: float(points(qpos)[:, 2].min())  # noqa: E731
@@ -349,7 +367,7 @@ def _far_feedback_arm(q, wrist, jump):
 
 def _right_arm_low():
     """Real X5 FK, right arm reached out with level fingers 1 mm under the clearance."""
-    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    config, runtime, hand = loop_._make_loop(ARM_DISTANCE_CFG)
     check, solver = _clearance(config, runtime)
     lowest = lambda qpos: float(check.points(solver, qpos)[1][:, 2].min())  # noqa: E731
     q = np.asarray(runtime.robot.initial_qpos, dtype=np.float64).copy()
@@ -424,7 +442,7 @@ def test_accepted_commands_between_stops_cannot_walk_the_target_down() -> None:
 def test_a_target_the_margin_band_moved_is_checked_as_a_new_command() -> None:
     """Codex round 10, on real FK: moving J3 into its margin band took one finger from
     +16 mm to -1.1 mm while the other improved, so the worst-depth test let it pass."""
-    config, runtime, _hand = loop_._make_loop(REAL_CFG)
+    config, runtime, _hand = loop_._make_loop(ARM_DISTANCE_CFG)
     check, solver = _clearance(config, runtime)
     state = runtime.teleop_execution
     previous = np.asarray(runtime.robot.initial_qpos, dtype=np.float64).copy()
@@ -449,7 +467,7 @@ def test_a_command_jumps_past_the_step_only_toward_the_measured_arm() -> None:
     """Codex round 8 / CLAUDE.md (a joint step <= 0.1 rad). For any state, every joint
     ends within a step of its previous command or between that command and the
     measured joint, and within the lead of the measured joint."""
-    config, runtime, _hand = loop_._make_loop(FAST_CFG)
+    config, runtime, _hand = loop_._make_loop(ARM_DISTANCE_CFG)
     state = runtime.teleop_execution
     step, lead = state.max_qpos_step, teleop._lead_vector(runtime, state)
     assert step <= 0.1
@@ -594,7 +612,7 @@ def test_a_stop_moves_an_arm_only_back_to_its_limit_within_feedback_noise() -> N
     """Codex round 11, on real FK: J3 reads -0.0035, past its 0 limit, and the hold is
     refused. A target past the limit is never published and the old target is refused,
     so the stop ends on the limit. Pin how little that can be."""
-    config, runtime, _hand = loop_._make_loop(REAL_CFG)
+    config, runtime, _hand = loop_._make_loop(ARM_DISTANCE_CFG)
     check, solver = _clearance(config, runtime)
     state = runtime.teleop_execution
     assert state.feedback_tolerance_rad <= teleop._HOLD_DEADBAND_RAD
@@ -658,7 +676,7 @@ def _hand_path(rng, ticks, low, high):
 def test_feedback_noise_at_the_arm_distance_does_not_stop_an_arm() -> None:
     """Found by measuring, not by review: with the hold judged within 0.2 mm, pressing the
     arms together under 2 mrad of noise stopped an arm, and then every arm, in 3.3 s."""
-    config, runtime, hand = loop_._make_loop(FAST_CFG)
+    config, runtime, hand = loop_._make_loop(ARM_DISTANCE_CFG)
     runtime.transport = _NoisyArm(np.asarray(runtime.robot.initial_qpos, dtype=np.float64), 0.40)
     loop_._restart(runtime, hand, "right")
     hand.engaged = {"left": True, "right": True}

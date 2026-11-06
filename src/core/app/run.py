@@ -334,6 +334,24 @@ def _resume_after_rollout_intervention(
     return True
 
 
+# Message for a mode/tab change refused while collection teleop is armed or running.
+COLLECT_MODE_LOCKED_ERROR = "Turn ARM OFF before switching mode (先关 ARM 再切换模式/页签)"
+
+
+def _refuse_leaving_collect(runtime: RuntimeState, session: SessionState, what: str) -> bool:
+    """Refuse a console mode/tab change that would leave COLLECT while the operator
+    drives the arms (ARM on or teleop active), changing nothing. 2026-11-06: a console
+    reload pushed ``select_mode sim`` mid-teleop, which stopped teleop and left the ARM
+    flag on (HOME then refused). Explicit ARM OFF still works and unlocks this."""
+    if not (runtime.collection_teleop_armed or runtime.collection_teleop_active):
+        return False
+    session.last_error = COLLECT_MODE_LOCKED_ERROR
+    logger.warning("console %s refused: collection teleop is armed or active", what)
+    if runtime.console_ctx is not None:
+        runtime.console_ctx.active_tab = "collect"
+    return True
+
+
 def _handle_web_command(
     command: str,
     config: ConfigDict,
@@ -672,6 +690,10 @@ def _handle_web_command(
         except ValueError:
             logger.warning("console select_mode: unknown mode %r", arg)
         else:
+            if mode is not SessionMode.COLLECT and _refuse_leaving_collect(
+                runtime, session, f"select_mode {mode.value}"
+            ):
+                return
             select_mode(mode, config, session, runtime)
         return
 
@@ -901,6 +923,8 @@ def _handle_web_command(
         return
 
     if verb == "tab_switch":
+        if arg != "collect" and _refuse_leaving_collect(runtime, session, f"tab_switch {arg}"):
+            return
         # Switching tabs is a soft reset: stop continuous publishing and clear the
         # session/runtime state machine so modes never bleed across tabs. Leaving
         # COLLECT saves any active episode and stops teleop, but preserves

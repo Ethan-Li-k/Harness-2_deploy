@@ -2,7 +2,7 @@
 // (main); tab switching + active-tab thumb + per-tab render dispatch (tabs).
 import { $, LIVE, S, apiGet, apiPost, setCommandMetadata } from "./core.js";
 import { closeChartModal, drawLiveCharts, liveDimsAll, onScrubInput, openChartModal, resetLiveSeries } from "./charts.js";
-import { applyTune, applyManualTune, renderConfig, manualConnect, manualDisconnect, manualDispatchToggle, enterManualSim, applyStatus, pauseSetup, replayIsLocalMode, resumeSetup, retrySetup, startRunFromDebug, updateGuide } from "./run.js";
+import { applyTune, applyManualTune, collectionTeleopLive, ensureDefaultMode, renderConfig, manualConnect, manualDisconnect, manualDispatchToggle, enterManualSim, applyStatus, pauseSetup, replayIsLocalMode, resumeSetup, retrySetup, startRunFromDebug, updateGuide } from "./run.js";
 import { changeCollectionExportFormat, clearReviewPlayback, collectConfigured, exportCollectionQuality, installCollectAnnotation, installCollectKeyboardControls, pollEpisodeHistory, renderCollect, renderRolloutSave, returnReviewToLive, reviewActiveInCurrentTab, saveAnnotation, startCollectFromTab, submitEpisodeNote, submitEpisodeQc, submitQc, uploadCollectionQuality } from "./collect.js";
 import { evalReset, evalSetup, evalRunToggle, evalResumeOnEnter, submitEvalScore, loadEvalResults, renderEvalSelectors, loadResultsAll, tpSeek, tpToggle, trialPopClose } from "./eval.js";
 import { handleVisibilityChange, replayPlay, replayStop, replayToggle, seekReplay, loop, pollFrame, pollScene, refreshCameraStreams, exitReplayMode } from "./replay.js";
@@ -212,6 +212,8 @@ async function boot() {
     const s = await apiGet("/api/status");
     applyStatus(s);
     renderRlStatus(s);
+    // renderConfig() above ran before any status, so it pushed no default mode.
+    ensureDefaultMode();
     if (!collectConfigured()) {
       document.querySelector('.tab[data-tab="collect"]').classList.add("disabled");
     }
@@ -275,6 +277,13 @@ document.querySelectorAll(".tab").forEach((t) => {
       if (t.classList.contains("disabled")) return;
       const tab = t.dataset.tab;
       if (tab === S.ACTIVE_TAB) return;
+      // The backend refuses to leave COLLECT while ARM is on (it would stop the teleop
+      // the operator is driving); stay here and say why instead of desyncing the tab.
+      if (tab !== "collect" && collectionTeleopLive(S.STATUS)) {
+        const msg = $("gb-msg");
+        if (msg) msg.textContent = "Turn ARM OFF before switching tab (先关 ARM 再切换页签)";
+        return;
+      }
       // A direct tab click is plain browsing, so clear QC mode here.
       S.qcMode = false;
       S.pendingQcLoad = null;

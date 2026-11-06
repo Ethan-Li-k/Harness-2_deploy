@@ -515,7 +515,8 @@ function updateGuide() {
     // Self-heal: a freshly loaded replay can have the backend mode still on "select"
     // (the tab_switch soft-reset clears it). Push the default SIM so the mode settles
     // and auto-setup can proceed, instead of sitting on "AWAITING CONFIG…" forever.
-    if (isReplay && hasPrompt && !hasRealMode && hasMode && !S._replayModePushed) {
+    if (isReplay && hasPrompt && !hasRealMode && hasMode && !S._replayModePushed
+        && !collectionTeleopLive(S.STATUS)) {
       S._replayModePushed = true;
       apiPost("/api/select_mode", { mode: "sim" });
     }
@@ -918,6 +919,38 @@ function renderRlGripper(enabled) {
     state.style.display = "none";
   }
 
+// Collection teleop is armed or running: a mode push or tab switch would leave COLLECT
+// and stop the arms the operator is driving (the backend refuses both, run.py
+// _refuse_leaving_collect).
+function collectionTeleopLive(status) {
+  return !!status && (!!status.collection_teleop_armed || !!status.collection_teleop_active);
+}
+
+// Pick the default run mode on the backend if nothing is chosen yet. Under eval the
+// mode is dictated by the config's cli_mode (e.g. REAL for table_tennis): push that so
+// a directly-entered eval runs on the real arm, instead of the SIM fallback below
+// which would silently run trials in SIM — no real-arm motion, instant reset — until a
+// model A->B switch re-selected REAL.
+// Never before the first backend status (boot() calls this again once it has one):
+// 2026-11-06 a console reload pushed SIM blind while the operator was teleoperating,
+// which left COLLECT, stopped teleop and left the ARM flag on.
+function ensureDefaultMode() {
+  const s = S.STATUS;
+  if (!s || collectionTeleopLive(s)) return;
+  if (s.cli_mode && s.cli_mode !== "select") return;
+  if (evalEnabled()) {
+    const wantMode = evalCfg().cli_mode || "real";
+    if (S.CFG.modes.includes(wantMode)) {
+      s.cli_mode = wantMode;
+      apiPost("/api/select_mode", { mode: wantMode });
+    }
+  } else if (S.ACTIVE_TAB !== "rl" && S.CFG.modes.includes("sim")) {
+    // SIM is the default run mode for the plain console tabs.
+    s.cli_mode = "sim";
+    apiPost("/api/select_mode", { mode: "sim" });
+  }
+}
+
 function renderConfig() {
     $("t-robot").textContent = S.CFG.robot_type || "—";
     renderGripperButtons();
@@ -927,22 +960,7 @@ function renderConfig() {
     renderCollectTaskButtons();
     renderModeButtons("mode-list");
     renderModeButtons("replay-mode-list");
-    // Pick the default run mode on the backend if nothing is chosen yet. Under eval the
-    // mode is dictated by the config's cli_mode (e.g. REAL for table_tennis): push that so
-    // a directly-entered eval runs on the real arm, instead of the SIM fallback below
-    // which (when STATUS is still empty at boot) would silently run trials in SIM — no
-    // real-arm motion, instant reset — until a model A->B switch re-selected REAL.
-    if (evalEnabled()) {
-      const wantMode = evalCfg().cli_mode || "real";
-      if ((!S.STATUS || !S.STATUS.cli_mode || S.STATUS.cli_mode === "select") && S.CFG.modes.includes(wantMode)) {
-        if (S.STATUS) S.STATUS.cli_mode = wantMode;
-        apiPost("/api/select_mode", { mode: wantMode });
-      }
-    } else if (S.ACTIVE_TAB !== "rl" && (!S.STATUS || !S.STATUS.cli_mode || S.STATUS.cli_mode === "select") && S.CFG.modes.includes("sim")) {
-      // SIM is the default run mode for the plain console tabs.
-      if (S.STATUS) S.STATUS.cli_mode = "sim";
-      apiPost("/api/select_mode", { mode: "sim" });
-    }
+    ensureDefaultMode();
 
     $("strategy-h").style.display = "block";
     $("strategy-list").style.display = "block";
@@ -1394,6 +1412,7 @@ export {
   retrySetup, setPanel, startRunFromDebug, syncChip, uiMode, updateGuide,
   advanceCollectTask, applyTune, applyManualTune, collectSetValue, collectTaskIndexValue,
   collectTaskSelectionKey, collectTaskTarget, collectTaskValue, renderConfig,
+  collectionTeleopLive, ensureDefaultMode,
   renderEvalGripper,
   renderRlGripper,
   enterManualSim, manualConnect, manualDisconnect, manualDispatchToggle,

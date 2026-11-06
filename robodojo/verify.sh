@@ -13,6 +13,7 @@ python -m pytest -q tests/teleop_client \
   tests/comms/test_wire.py \
   tests/hardware/test_robodojo_collection_extras.py \
   tests/hardware/test_arx_x5_stall_yield.py \
+  tests/hardware/test_arx_x5_overload_guard.py \
   tests/config/test_control_state.py \
   tests/config/test_config.py \
   tests/integration/web/test_console_camera_api.py \

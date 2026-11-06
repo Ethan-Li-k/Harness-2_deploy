@@ -24,7 +24,8 @@ ROBODOJO_CONFIG = Path.home() / "Robodojo" / "physrsi_real" / "config.json"
 GROUPS = ("left_arm", "right_arm")
 # Upstream EVA mapping: XR -z forward, +x right, +y up -> workstation x fwd, y left, z up.
 UPSTREAM_WS_FROM_XR = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-FAST_CFG = REPO / "robodojo" / "configs" / "x5_vr_fast.py"
+SLOW_CFG = REPO / "robodojo" / "configs" / "x5_vr_slow.py"
+ARM_DISTANCE_CFG = REPO / "tests" / "teleop_client" / "configs" / "x5_vr_arm_distance.py"
 
 
 def _model(robot: ArxX5) -> URDF:
@@ -120,11 +121,11 @@ def test_workspace_is_a_reach_box_in_front_of_each_base_and_contains_home(cfg_pa
         relative = corners @ _ws_from_base(group).T  # workstation axes, at the base
         inward = -1.0 if group == "left_arm" else 1.0
         np.testing.assert_allclose(relative.min(axis=0)[[0, 2]], [0.03, 0.05], atol=1e-12)
-        np.testing.assert_allclose(relative.max(axis=0)[[0, 2]], [0.50, 0.45], atol=1e-12)
-        np.testing.assert_allclose(np.sort(relative[:, 1] * inward)[[0, -1]], [-0.30, 0.30], atol=1e-12)
-        # Inward up to the midline between the bases, never past it.
+        np.testing.assert_allclose(relative.max(axis=0)[[0, 2]], [0.55, 0.45], atol=1e-12)
+        np.testing.assert_allclose(np.sort(relative[:, 1] * inward)[[0, -1]], [-0.45, 0.45], atol=1e-12)
+        # Inward up to 0.15 m past the midline between the bases (handovers, 2026-11-06).
         station_y = station.BASE_XYZ_M[group][1] + relative[:, 1]
-        assert np.all(station_y * -inward >= -1e-12), group
+        assert np.all(station_y * -inward >= -0.15 - 1e-12), group
         home_xyz = _link6(model, robot, station.home_qpos(group))[:3, 3]
         assert np.all(home_xyz > lo + 0.01) and np.all(home_xyz < hi - 0.01), (group, home_xyz)
 
@@ -138,7 +139,11 @@ def test_clearance_matches_physrsi_safety_and_home_is_clear():
     table_clearance = 0.010  # physrsi_real safety.table_clearance_m
     assert clearance.tool.length_m == floor.length_m == station.TIP_OFFSET_M
     assert clearance.min_z_m == floor.min_z_m == pytest.approx(station.TABLE_Z_M + table_clearance)
-    assert clearance.min_arm_distance_m == pytest.approx(0.10)
+    # Teleop: links 0.08 m, grippers may meet (handovers); node HOME keeps 0.10 everywhere.
+    assert clearance.min_arm_distance_m == pytest.approx(0.08)
+    assert clearance.min_gripper_distance_m == 0.0
+    distance_cfg = load_config(ARM_DISTANCE_CFG).collection.teleop.safety.clearance
+    assert distance_cfg.min_arm_distance_m == 0.10 and distance_cfg.min_gripper_distance_m is None
     for key in ("axis", "finger_axis", "half_span_m"):
         assert list(np.ravel(clearance.tool[key])) == list(np.ravel(floor[key])), key
     # Fingers: URDF joint7 origin y 0.0249 plus 0.044 travel.
@@ -152,7 +157,9 @@ def test_clearance_matches_physrsi_safety_and_home_is_clear():
         safety = json.loads(ROBODOJO_CONFIG.read_text())["safety"]
         assert clearance.tool.length_m == safety["tip_offset_m"]
         assert clearance.min_z_m == pytest.approx(safety["table_z_m"] + safety["table_clearance_m"])
-        assert clearance.min_arm_distance_m == safety["min_arm_distance_m"]
+        from examples.hardware.arx_x5.node import HOME_PATH_MIN_ARM_DISTANCE_M
+
+        assert HOME_PATH_MIN_ARM_DISTANCE_M == safety["min_arm_distance_m"]
     robot = ArxX5()
     check = StationClearance.from_config(clearance, GROUPS)
     solver = robot.build_kinematics(
@@ -175,26 +182,27 @@ SIM_RELAXED = {
 
 
 def test_real_teleop_limits():
+    """User, 2026-11-06: following first. x5_vr.py is the fastest; x5_vr_slow.py only
+    lowers the two speed limits."""
     safety = load_config(REAL_CFG).collection.teleop.safety
-    # PhysRSI moves a real arm at most 0.05 rad per joint per step as well.
-    assert safety.max_qpos_step <= 0.05 + 1e-12
+    assert safety.max_qpos_step == pytest.approx(0.10)
+    assert safety.max_qpos_step <= 0.1 + 1e-12  # CLAUDE.md: a single joint step on the real arm
     assert safety.reset_max_velocity_rad_s <= 0.15 + 1e-12
-    assert safety.max_position_error_m <= 0.05 + 1e-12
-    assert safety.max_orientation_error_rad <= 0.35 + 1e-12
+    assert safety.max_position_error_m == pytest.approx(0.08)
+    assert safety.max_orientation_error_rad == pytest.approx(0.5)
     assert safety.command_limit_margin_rad == pytest.approx(5 * np.pi / 180, abs=1e-6)
-    assert safety.clearance.min_arm_distance_m > 0
-    fast = load_config(FAST_CFG).collection.teleop.safety
-    assert fast.max_qpos_step == pytest.approx(0.08)
-    assert fast.max_qpos_step <= 0.1  # CLAUDE.md: a single joint step on the real arm
+    assert safety.clearance.min_z_m == 0.0  # CLAUDE.md: key points stay above the table
+    assert safety.clearance.min_arm_distance_m == pytest.approx(0.08)  # links vs anything
+    assert safety.clearance.min_gripper_distance_m == 0.0  # handovers: grippers may meet
+    slow = load_config(SLOW_CFG).collection.teleop.safety
+    assert slow.max_qpos_step == pytest.approx(0.05)
     speed_keys = {"max_qpos_step", "max_command_lead_rad"}
-    assert {k: v for k, v in fast.items() if k not in speed_keys} == {
+    assert {k: v for k, v in slow.items() if k not in speed_keys} == {
         k: v for k, v in safety.items() if k not in speed_keys
     }
-    # The lead bounds how hard a blocked joint pushes: 2026-11-05 the right J1 reached its
-    # 27 Nm limit at 0.22 rad (~123 Nm/rad) and the SDK's stall protection locked the arm.
-    assert list(safety.max_command_lead_rad) == pytest.approx([0.12] * 3 + [0.24] * 3)
-    assert list(fast.max_command_lead_rad) == pytest.approx([0.16] * 3 + [0.30] * 3)
-    for limits in (safety, fast):
+    assert list(safety.max_command_lead_rad) == pytest.approx([0.16] * 3 + [0.30] * 3)
+    assert list(slow.max_command_lead_rad) == pytest.approx([0.12] * 3 + [0.24] * 3)
+    for limits in (safety, slow):
         leads = np.asarray(limits.max_command_lead_rad, dtype=np.float64)
         assert leads.shape == (6,)
         # J1 push of a kept target (lead + hold slack) at least 15% under its limit; J2/J3

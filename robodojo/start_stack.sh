@@ -6,7 +6,9 @@
 #   bash robodojo/start_stack.sh fake   Fake X5 node + WebXR node + EVA (fake_x5_vr.py)
 #   bash robodojo/start_stack.sh real   WebXR node + EVA (x5_vr.py) for a hardware node that a
 #                                       person already started with robodojo/run_hardware.sh
-#   bash robodojo/start_stack.sh real fast   same, 0.08 rad/tick, lead 0.16 (J1-J3) / 0.30 (wrist) (x5_vr_fast.py)
+#                                       (robodojo/start_real.sh does all of it in one command)
+#   bash robodojo/start_stack.sh real slow   same, slower: 0.05 rad/tick, lead 0.12 / 0.24 (x5_vr_slow.py)
+#                                       (real alone is the fastest following; "fast" is accepted as real)
 #
 # Both modes first run robodojo/preflight.py (offline tests, cached per code version); real
 # mode also requires a hardware node that verified both arms at HOME and reports them and
@@ -17,8 +19,10 @@
 set -euo pipefail
 MODE="${1:-fake}"
 SPEED="${2:-}"
-[[ -z "$SPEED" || ( "$MODE" == real && "$SPEED" == fast ) ]] || { echo "Usage: $0 fake|real [fast]" >&2; exit 2; }
+[[ -z "$SPEED" || ( "$MODE" == real && ( "$SPEED" == slow || "$SPEED" == fast ) ) ]] || { echo "Usage: $0 fake|real [slow]" >&2; exit 2; }
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/env.sh"
+GRIP_MODE="${GRIP_MODE:-hold}"  # WebXR grip authorization, see start_service webxr below
+[[ "$GRIP_MODE" == hold || "$GRIP_MODE" == toggle ]] || { echo "GRIP_MODE must be hold or toggle, got '$GRIP_MODE'" >&2; exit 2; }
 cd "$ARX_REPO_DIR"
 umask 077
 mkdir -p "$ROBODOJO_RUN_DIR" "$ROBODOJO_LOG_DIR"
@@ -34,20 +38,20 @@ case "$MODE" in
   real)
     SERVICES=(webxr eva)
     CONFIG="$ROBODOJO_DIR/configs/x5_vr.py"
-    [[ "$SPEED" == fast ]] && CONFIG="$ROBODOJO_DIR/configs/x5_vr_fast.py"
+    [[ "$SPEED" == slow ]] && CONFIG="$ROBODOJO_DIR/configs/x5_vr_slow.py"
     FREE_PORTS=(8765 8766 43876 8080)
     if [[ -f "$ROBODOJO_RUN_DIR/fake.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/fake.pid")" 2>/dev/null; then
-      echo "Fake node is running; stop it first: bash robodojo/stop_stack.sh" >&2
+      echo "Fake node is running; stop it first: cd ~/arx-x5-teleop && bash robodojo/stop_stack.sh" >&2
       exit 1
     fi
     ;;
   *)
-    echo "Usage: $0 fake|real [fast]" >&2
+    echo "Usage: $0 fake|real [slow]" >&2
     exit 2
     ;;
 esac
 
-[[ -x "$EVA_ENV_PREFIX/bin/eva" ]] || { echo "EVA env missing: bash robodojo/setup_env.sh" >&2; exit 1; }
+[[ -x "$EVA_ENV_PREFIX/bin/eva" ]] || { echo "EVA env missing: cd ~/arx-x5-teleop && bash robodojo/setup_env.sh" >&2; exit 1; }
 for name in fake webxr eva; do
   pidf="$ROBODOJO_RUN_DIR/$name.pid"
   if [[ -f "$pidf" ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then
@@ -65,7 +69,7 @@ done
 if [[ "$MODE" == real ]]; then
   python "$ROBODOJO_DIR/preflight.py" stack || exit 1
   for port in 5555 5556; do
-    listening "$port" || { echo "No hardware node on port $port: a person starts bash robodojo/run_hardware.sh first." >&2; exit 1; }
+    listening "$port" || { echo "No hardware node on port $port: start it first: cd ~/arx-x5-teleop && bash robodojo/start_real.sh" >&2; exit 1; }
   done
 else
   python "$ROBODOJO_DIR/preflight.py" tests || exit 1
@@ -97,10 +101,17 @@ os.execvp(sys.argv[1], sys.argv[1:])' "$@" >>"$log" 2>&1 </dev/null &
 if [[ "$MODE" == fake ]]; then
   start_service fake bash examples/hardware/arx_x5/run_fake.sh
 fi
+# Grip authorization: GRIP_MODE=hold (default: the arm follows while the grip is held) or
+# toggle (long-press ~1 s to authorize / revoke). Passed only to a WebXR node that has the
+# option (examples/input_sources/vr_webxr/node.py --grip-mode).
+WEBXR_EXTRA=()
+if grep -q -- '--grip-mode' examples/input_sources/vr_webxr/node.py 2>/dev/null; then
+  WEBXR_EXTRA=(--grip-mode "$GRIP_MODE")
+fi
 start_service webxr python examples/input_sources/vr_webxr/node.py \
   --host 127.0.0.1 --port 43876 \
   --endpoint tcp://127.0.0.1:8765 --ack-endpoint tcp://127.0.0.1:8766 \
-  --token="$(cat "$ROBODOJO_RUN_DIR/vr_token")"  # '=': token_urlsafe may start with '-'
+  --token="$(cat "$ROBODOJO_RUN_DIR/vr_token")" "${WEBXR_EXTRA[@]}"  # '=': token_urlsafe may start with '-'
 start_service eva eva --config "$CONFIG"
 
 # Wait for the user-facing ports (EVA imports JAX, so allow a while).
@@ -128,6 +139,6 @@ if [[ "$MODE" == real ]] && ! python "$ROBODOJO_DIR/preflight.py" eva; then
   exit 1
 fi
 printf 'Stack started (%s). EVA: http://127.0.0.1:8080/  Logs: %s\n' "$MODE" "$ROBODOJO_LOG_DIR"
-[[ "$MODE" == real ]] && echo "Next: bash robodojo/connect_pico.sh"
+[[ "$MODE" == real ]] && echo "Next: cd ~/arx-x5-teleop && bash robodojo/connect_pico.sh"
 [[ "$MODE" == fake ]] && echo "Fake mode: no real hardware is used."
 exit 0

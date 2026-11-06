@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import collections
 import json
 import logging
 import math
@@ -13,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from teleop_client.base import (
     CanonicalEefCommand,
@@ -27,6 +29,7 @@ from teleop_client.base import (
 from teleop_client.vr.retarget import (
     ArmRetargeter,
     GripperMapping,
+    OneEuroConfig,
     VrControllerState,
     VrPose,
     WorkspaceBounds,
@@ -68,6 +71,7 @@ class VrPoseFrame:
     controllers: dict[str, VrControllerState]
     pressed_controls: tuple[str, ...] = ()
     hold_progress: tuple[tuple[str, float], ...] = ()
+    headset: VrPose | None = None
 
     def age(self, now: float | None = None) -> float:
         current = time.monotonic() if now is None else float(now)
@@ -202,6 +206,12 @@ def parse_vr_pose_frame(
         raise VrProtocolError(f"unsupported reference_space: {reference_space!r}")
     controllers = _mapping(raw.get("controllers"), "controllers")
     pressed_controls, hold_progress = _parse_input_feedback(raw.get("input_feedback"))
+    headset_raw = raw.get("headset")
+    headset = (
+        _parse_pose(headset_raw, "headset")
+        if isinstance(headset_raw, Mapping) and headset_raw.get("valid", False)
+        else None
+    )
     return VrPoseFrame(
         session_id=session_id,
         seq=seq,
@@ -214,7 +224,35 @@ def parse_vr_pose_frame(
         },
         pressed_controls=pressed_controls,
         hold_progress=hold_progress,
+        headset=headset,
     )
+
+
+HEADING_MODES = ("session", "headset")
+
+
+def headset_yaw(pose: VrPose) -> float | None:
+    """Yaw (rad, about XR +y) of where the headset looks, 0 = the MR start forward (-z);
+    None when looking almost straight up or down."""
+    forward = Rotation.from_quat(pose.orientation_xyzw).apply([0.0, 0.0, -1.0])
+    if math.hypot(forward[0], forward[2]) < 0.3:
+        return None
+    return math.atan2(-forward[0], -forward[2])
+
+
+def _rotate_about_up(controller: VrControllerState, yaw: float) -> VrControllerState:
+    """The controller seen from an XR frame turned by ``yaw`` about +y (so that a
+    direction at ``yaw`` becomes -z)."""
+    if controller.pose is None or yaw == 0.0:
+        return controller
+    turn = Rotation.from_rotvec([0.0, -yaw, 0.0])
+    pose = VrPose(
+        position=turn.apply(np.asarray(controller.pose.position, dtype=np.float64)).astype(np.float32),
+        orientation_xyzw=(turn * Rotation.from_quat(controller.pose.orientation_xyzw))
+        .as_quat()
+        .astype(np.float32),
+    )
+    return dataclasses.replace(controller, pose=pose)
 
 
 def parse_operator_event(
@@ -284,6 +322,17 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
             base_from_xr_rotation=np.asarray(value.get("base_from_xr_rotation"), dtype=np.float64),
             position_scale=float(cast(float, value.get("position_scale", 1.0))),
             eef_filter_alpha=float(cast(float, value.get("eef_filter_alpha", 1.0))),
+            one_euro=(
+                None
+                if not value.get("one_euro")
+                else OneEuroConfig(**cast(Mapping[str, float], value["one_euro"]))
+            ),
+            rotation_scale=float(cast(float, value.get("rotation_scale", 1.0))),
+            pivot_offset=(
+                None
+                if value.get("pivot_offset_m") is None
+                else np.asarray(value.get("pivot_offset_m"), dtype=np.float64)
+            ),
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
             anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),
@@ -311,6 +360,7 @@ class VrTeleopClient:
         input_timeout_s: float,
         arms: Sequence[Mapping[str, object]],
         heartbeat_timeout_s: float = 2.0,
+        heading: Mapping[str, object] | None = None,
     ) -> None:
         if not endpoint.startswith("tcp://") or not ack_endpoint.startswith("tcp://"):
             raise ValueError("VR node endpoints must use tcp://")
@@ -352,6 +402,52 @@ class VrTeleopClient:
         self._engaged_groups: tuple[str, ...] = ()
         self._held_groups = tuple(item.group_name for item in bindings)
         self._awaiting_neutral = False
+        # Operator facing (collection.teleop.client.heading). "session": the XR frame as
+        # the headset set it when MR was entered (-z = forward); "headset": each time an
+        # arm is engaged while none was, forward becomes where the headset looked over
+        # the last average_s, so entering MR facing elsewhere does not skew the mapping.
+        heading = dict(heading or {})
+        self._heading_mode = str(heading.get("mode", "session"))
+        if self._heading_mode not in HEADING_MODES:
+            raise ValueError(f"heading.mode must be one of {HEADING_MODES}")
+        self._heading_offset = math.radians(float(cast(float, heading.get("offset_deg", 0.0))))
+        self._heading_average_s = float(cast(float, heading.get("average_s", 1.0)))
+        if not (math.isfinite(self._heading_offset) and 0.0 < self._heading_average_s <= 10.0):
+            raise ValueError("heading.offset_deg must be finite and average_s in (0, 10]")
+        self._heading_yaw = 0.0
+        self._heading_samples: collections.deque[tuple[float, float]] = collections.deque()
+
+    @property
+    def heading_deg(self) -> float:
+        """The yaw (deg) the controller motion is currently turned by."""
+        return math.degrees(self._heading_yaw + self._heading_offset)
+
+    def _update_heading_locked(self, frame: VrPoseFrame) -> None:
+        if self._heading_mode != "headset":
+            return
+        now = frame.received_at
+        if frame.headset is not None:
+            yaw = headset_yaw(frame.headset)
+            if yaw is not None:
+                self._heading_samples.append((now, yaw))
+        while self._heading_samples and now - self._heading_samples[0][0] > self._heading_average_s:
+            self._heading_samples.popleft()
+        engaging = any(frame.controllers[b.hand].grip_engaged for b in self._bindings)
+        if not engaging or self._engaged_groups or not self._heading_samples:
+            return
+        mean = math.atan2(
+            sum(math.sin(y) for _, y in self._heading_samples),
+            sum(math.cos(y) for _, y in self._heading_samples),
+        )
+        change = math.degrees(math.atan2(math.sin(mean - self._heading_yaw), math.cos(mean - self._heading_yaw)))
+        self._heading_yaw = mean
+        if abs(change) >= 2.0:
+            logger.info(
+                "VR heading: forward = where the headset looked, %+.1f deg from the MR start "
+                "forward (offset %+.1f deg)",
+                math.degrees(mean),
+                math.degrees(self._heading_offset),
+            )
 
     def start(self) -> None:
         existing = self._thread
@@ -680,13 +776,16 @@ class VrTeleopClient:
                 return TeleopResult.idle(source_token=source_token)
 
             # Convert one fresh frame into canonical EEF targets
+            self._update_heading_locked(frame)
+            yaw = self._heading_yaw + self._heading_offset
             for index, binding in enumerate(self._bindings):
                 arm_measured = measured[index * 8 : (index + 1) * 8]
                 try:
                     result = binding.retargeter.update(
-                        frame.controllers[binding.hand],
+                        _rotate_about_up(frame.controllers[binding.hand], yaw),
                         arm_measured,
                         rebase=bool(rebase and rebase[index]),
+                        now=float(context.now),
                     )
                 except ValueError as error:
                     self._rejection_reason = str(error)

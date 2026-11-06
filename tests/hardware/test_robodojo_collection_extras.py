@@ -110,3 +110,22 @@ def test_annotation_record_validates_and_names_its_file() -> None:
     ):
         assert message in collection_annotation_record(bad)[1]
     assert collection_annotation_path("/d", 3).as_posix() == "/d/meta/annotations/episode_000003.json"
+
+
+def test_recording_without_a_picked_task_uses_the_only_configured_one() -> None:
+    """2026-11-06: an A-button recording without a Console task pick was saved as task
+    "unset" in a dataset named "unset"."""
+    from core.app.handlers.recording import _ensure_collect_task
+    from core.app.state import SessionState
+    from core.config import load_config
+
+    config = load_config(REAL_CFG)
+    session = SessionState()
+    assert _ensure_collect_task(config, session)
+    assert session.selected_collect_task == "Plug the charger into the power strip."
+    assert session.selected_collect_set == "ArxX5_PlugCharger_PowerStrip_v1"
+    assert session.selected_collect_task_index == 0
+    config.collection.tasks["Other"] = [("Another task.", 1)]
+    session = SessionState()
+    assert not _ensure_collect_task(config, session)
+    assert "Select a collection task" in session.last_error

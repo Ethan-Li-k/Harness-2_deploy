@@ -9,6 +9,8 @@ never sends a command to an arm, so anyone may run it, also while the arms are o
     python robodojo/preflight.py pico [SERIAL]     connect_pico.sh, before opening the page
     python robodojo/preflight.py pico-connected [--since BYTES]
                                                    connect_pico.sh, after opening the page
+    python robodojo/preflight.py wait-node PID     start_real.sh: wait for HOME verified
+    python robodojo/preflight.py at-home PID       stop_real.sh: both arms within 5 deg of HOME
 
 Each check prints [通过] / [失败] / [注意] with the concrete reason and what to do.
 Exit status 1 if anything failed: the calling script then stops.
@@ -194,7 +196,7 @@ def check_tests(report: Report, *, force: bool = False) -> None:
         )
     except subprocess.TimeoutExpired:
         TESTS_STAMP.unlink(missing_ok=True)
-        report.fail(title, f"{TEST_TIMEOUT_S} s 内没有跑完", "单独运行 bash robodojo/verify.sh 看卡在哪")
+        report.fail(title, f"{TEST_TIMEOUT_S} s 内没有跑完", "单独运行 cd ~/arx-x5-teleop && bash robodojo/verify.sh 看卡在哪")
         return
     output = result.stdout + result.stderr
     passed, failed, lines = parse_pytest(output)
@@ -212,7 +214,7 @@ def check_tests(report: Report, *, force: bool = False) -> None:
         title,
         f"{failed} 项失败、{passed} 项通过(退出码 {result.returncode})",
         "代码或环境有问题,修好之前不要上真机。失败的测试:\n" + shown
-        + "\n完整输出: bash robodojo/verify.sh",
+        + "\n完整输出: cd ~/arx-x5-teleop && bash robodojo/verify.sh",
     )
 
 
@@ -770,7 +772,7 @@ def check_node(report: Report, *, now: float | None = None, log: Path | None = N
             when = _clock(last.started_at) if last.started_at else "?"
             report.fail("硬件节点", f"没有在运行,上次启动({when})报错:\n         "
                         + (why or "见 robodojo/logs/hardware.log"),
-                        "按报错处理后,终端 A: bash robodojo/run_hardware.sh")
+                        "按报错处理后,终端 A: cd ~/arx-x5-teleop && bash robodojo/run_hardware.sh")
         else:
             report.fail("硬件节点", "没有在运行", "终端 A: cd ~/arx-x5-teleop && bash robodojo/run_hardware.sh")
         return
@@ -783,7 +785,7 @@ def check_node(report: Report, *, now: float | None = None, log: Path | None = N
     if not session.started:
         report.fail("硬件节点", f"pid {pid} 在运行,但 {log} 里没有它的启动记录"
                     "(不是用 run_hardware.sh 启动的,或是旧版本的节点)",
-                    "在它的终端按 Ctrl+C,再用 bash robodojo/run_hardware.sh 启动")
+                    "在它的终端按 Ctrl+C,再用 cd ~/arx-x5-teleop && bash robodojo/run_hardware.sh 启动")
         return
     try:
         process_started = started(pid)
@@ -913,7 +915,7 @@ def check_pico(report: Report, serial: str | None,
         return None
     if len(devices) > 1:
         report.fail(title, "有多台 adb 设备: " + ", ".join(f"{s}({st})" for s, st in devices),
-                    "运行 bash robodojo/connect_pico.sh <序列号> 指定一台")
+                    "运行 cd ~/arx-x5-teleop && bash robodojo/connect_pico.sh <序列号> 指定一台")
         return None
     serial, state = devices[0]
     if state != "device":
@@ -952,20 +954,20 @@ def check_webxr_token(report: Report) -> bool:
     try:
         token = token or (RUN_DIR / "vr_token").read_text().strip()
     except OSError:
-        report.fail("WebXR 节点", "没有 robodojo/run/vr_token", "先运行 bash robodojo/start_stack.sh real")
+        report.fail("WebXR 节点", "没有 robodojo/run/vr_token", "先运行 cd ~/arx-x5-teleop && bash robodojo/start_stack.sh real")
         return False
     try:
         code, _ = _get(f"http://127.0.0.1:43876/auth?token={urllib.parse.quote(token)}")
     except OSError as error:
-        report.fail("WebXR 节点", f"43876 端口连不上: {error}", "先运行 bash robodojo/start_stack.sh real")
+        report.fail("WebXR 节点", f"43876 端口连不上: {error}", "先运行 cd ~/arx-x5-teleop && bash robodojo/start_stack.sh real")
         return False
     if code == 401:
         report.fail("WebXR 节点", "token 被拒绝(HTTP 401): robodojo/run/vr_token 不是当前节点的",
-                    "bash robodojo/stop_stack.sh,再重新 start_stack.sh")
+                    "cd ~/arx-x5-teleop && bash robodojo/stop_stack.sh,再重新 start_stack.sh")
         return False
     if code == 404:
         report.fail("WebXR 节点", "节点没有 /auth 接口,是更新前启动的旧进程",
-                    "bash robodojo/stop_stack.sh,再重新 start_stack.sh")
+                    "cd ~/arx-x5-teleop && bash robodojo/stop_stack.sh,再重新 start_stack.sh")
         return False
     if code != 204:
         report.fail("WebXR 节点", f"/auth 返回 HTTP {code}", "看 robodojo/logs/webxr.log")
@@ -1086,14 +1088,171 @@ def check_pico_connected(report: Report, since: int | None = None, timeout_s: fl
     if done:
         report.ok("PICO 手柄", f"两个手柄都在追踪中,{detail}")
     else:
-        report.fail("PICO 手柄", f"{timeout_s:.0f} s 内: {detail}",
-                    "打开手柄、放进头显视野内;然后重新运行 bash robodojo/connect_pico.sh")
+        # The page is connected (checked above): the operator may simply not have put
+        # the headset on / pressed ENTER MR yet (2026-11-06 19:4x). Not a failure; EVA
+        # needs no controllers until ARM is on.
+        report.warn("PICO 手柄", f"{timeout_s:.0f} s 内: {detail}",
+                    "页面已连上:戴上头显点 ENTER MR、打开两个手柄即可,不用重启;"
+                    "页面不见了再运行 cd ~/arx-x5-teleop && bash robodojo/connect_pico.sh")
 
 
 def _since(args: Sequence[str]) -> int | None:
     if "--since" in args:
         return int(args[args.index("--since") + 1])
     return None
+
+
+# ------------------------------------------------------------------------- start_real / stop_real
+
+# start_real.sh: the background run_hardware.sh first runs `preflight.py hardware` (the
+# offline tests may take minutes when the code changed), then the node connects and HOMEs.
+NODE_START_TIMEOUT_S = TEST_TIMEOUT_S + 120.0
+NODE_READY_TIMEOUT_S = 180.0
+# After "verified at HOME" the cameras deliver their first frames and the observation
+# rate (counted from the node start) settles within ~1-2 s (2026-11-06 19:02:25: the
+# first status had no frame age on two cameras and obs 0.5 Hz, the next one was fine).
+NODE_WARMUP_S = 20.0
+# stop_real.sh stops the node (PROTECT/damping) only with every joint this close to HOME.
+STOP_HOME_TOLERANCE_DEG = 5.0
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_node(report: Report, pid: int, *, log: Path | None = None,
+              alive: Callable[[int], bool] = _alive, clock: Callable[[], float] = time.monotonic,
+              sleep: Callable[[float], None] = time.sleep,
+              start_timeout_s: float = NODE_START_TIMEOUT_S,
+              ready_timeout_s: float = NODE_READY_TIMEOUT_S,
+              warmup_s: float = NODE_WARMUP_S) -> None:
+    """Wait until the hardware node of process ``pid`` verified both arms at HOME and then
+    reports both arms and every camera healthy (frames, ~30 Hz observations)."""
+    log = LOG_DIR / "hardware.log" if log is None else log
+    begun = clock()
+    started_at = None
+    verified_at = None
+    station = load_station()
+    while True:
+        try:
+            text = log.read_text(errors="replace")
+        except OSError:
+            text = ""
+        session = parse_node_session(text, pid=pid)
+        now = clock()
+        if session.started and started_at is None:
+            started_at = now
+        if session.verified and not session.manual and not session.failed:
+            problems = (
+                status_problems(session.status, list(station.CAN_PORTS), list(station.CAMERAS))
+                if session.status
+                else ["还没有状态输出 / no status yet"]
+            )
+            if not problems:
+                report.ok("硬件节点", f"pid {pid}: 两臂已确认在零位并保持,相机和观测正常 / "
+                          "both arms verified at HOME, cameras and observations healthy")
+                return
+            verified_at = now if verified_at is None else verified_at
+            if now - verified_at > warmup_s:
+                report.fail("硬件节点", f"两臂已在零位保持,但 {warmup_s:.0f} s 后状态仍不正常:\n         "
+                            + "\n         ".join(problems),
+                            "检查相机 USB 线后重启: cd ~/arx-x5-teleop && bash robodojo/stop_real.sh,"
+                            "再 cd ~/arx-x5-teleop && bash robodojo/start_real.sh")
+                return
+            sleep(0.5)
+            continue
+        if session.manual:
+            report.fail("硬件节点", "自动回零没有完成,需要人工处理 / MANUAL INTERVENTION:\n         "
+                        + session.manual,
+                        "节点仍在保持两臂: 先托住两臂,再运行 cd ~/arx-x5-teleop && bash robodojo/stop_real.sh --force")
+            return
+        if session.failed or (session.failure and not session.verified):
+            why = "\n         ".join(session.failure[:6]) or "见 robodojo/logs/hardware.log"
+            report.fail("硬件节点", "启动报错 / node failed:\n         " + why,
+                        "按报错处理;臂若处于阻尼请托住")
+            return
+        if not alive(pid):
+            report.fail("硬件节点", f"pid {pid} 已退出,没有完成启动 / exited before HOME was verified",
+                        "看上方输出和 robodojo/logs/hardware.log")
+            return
+        if started_at is None and now - begun > start_timeout_s:
+            report.fail("硬件节点", f"{start_timeout_s:.0f} s 内节点没有启动 / node did not start",
+                        "看上方输出;节点进程仍在,运行 cd ~/arx-x5-teleop && bash robodojo/stop_real.sh --force 停止")
+            return
+        if started_at is not None and now - started_at > ready_timeout_s:
+            report.fail("硬件节点", f"启动后 {ready_timeout_s:.0f} s 仍未确认零位 / HOME not verified",
+                        "节点可能在保持两臂: 先托住两臂,再运行 cd ~/arx-x5-teleop && bash robodojo/stop_real.sh --force")
+            return
+        sleep(0.5)
+
+
+def joints_deg(status: str) -> dict[str, list[float]]:
+    """'... joints_deg=[left_arm=(90.0,0.1,...) right_arm=(...)]' -> {arm: [deg, ...]}."""
+    match = re.search(r"joints_deg=\[(.*?)\]", status)
+    if not match:
+        return {}
+    out = {}
+    for name, values in re.findall(r"(\w+)=\(([^)]*)\)", match.group(1)):
+        try:
+            out[name] = [float(v) for v in values.split(",")]
+        except ValueError:
+            continue
+    return out
+
+
+def home_problems(status: str, home: dict[str, Sequence[float]],
+                  tolerance_deg: float = STOP_HOME_TOLERANCE_DEG) -> list[str]:
+    joints = joints_deg(status)
+    problems = []
+    for group, target in home.items():
+        values = joints.get(group)
+        label = ARM_NAMES.get(group, group)
+        if values is None or len(values) < len(target):
+            problems.append(f"{label}: 状态里没有关节角")
+            continue
+        errors = [abs(v - t) for v, t in zip(values, target)]
+        worst = max(range(len(errors)), key=errors.__getitem__)
+        if errors[worst] > tolerance_deg:
+            problems.append(f"{label}: J{worst + 1} 离零位 {errors[worst]:.1f}° (> {tolerance_deg:.0f}°)")
+    return problems
+
+
+def check_at_home(report: Report, pid: int, *, now: float | None = None, log: Path | None = None,
+                  home: dict[str, Sequence[float]] | None = None) -> None:
+    """stop_real.sh: the node of ``pid`` reported, just now, both arms within 5 deg of HOME."""
+    now = time.time() if now is None else now
+    log = LOG_DIR / "hardware.log" if log is None else log
+    home = dict(load_station().HOME_Q_DEG) if home is None else home
+    try:
+        text = log.read_text(errors="replace")
+    except OSError:
+        text = ""
+    session = parse_node_session(text, pid=pid)
+    fix = "先在 EVA 里 HOME(关 ARM 后点 RESET/HOME,或按左手 X),等两臂回零后再停;" \
+          "或托住两臂后用 cd ~/arx-x5-teleop && bash robodojo/stop_real.sh --force"
+    if not session.started or session.status_time is None:
+        report.fail("两臂在零位", f"日志里没有 pid {pid} 的状态,无法确认两臂在零位", fix)
+        return
+    if abs(now - session.status_time) > STATUS_MAX_AGE_S:
+        report.fail("两臂在零位", f"最近一次状态是 {now - session.status_time:.0f} s 前,无法确认", fix)
+        return
+    problems = home_problems(session.status, home)
+    if problems:
+        report.fail("两臂在零位", "停止后会进入阻尼、臂会下沉:\n         " + "\n         ".join(problems), fix)
+        return
+    report.ok("两臂在零位", f"两臂各关节都在零位 {STOP_HOME_TOLERANCE_DEG:.0f}° 以内")
+
+
+def _pid_arg(args: Sequence[str]) -> int:
+    if not args or not args[0].isdigit():
+        raise ValueError("需要硬件节点的 pid")
+    return int(args[0])
 
 
 # ------------------------------------------------------------------------- main
@@ -1116,6 +1275,8 @@ STAGES = {
     "eva": ("EVA 启动后", lambda r, a: (check_eva(r), check_node(r))),
     "pico": ("连接 PICO 前", lambda r, a: (check_webxr_token(r), check_pico(r, a[0] if a else None))),
     "pico-connected": ("打开 PICO 页面后", lambda r, a: check_pico_connected(r, _since(a))),
+    "wait-node": ("等待硬件节点确认零位", lambda r, a: wait_node(r, _pid_arg(a))),
+    "at-home": ("停止硬件节点前", lambda r, a: check_at_home(r, _pid_arg(a))),
 }
 
 

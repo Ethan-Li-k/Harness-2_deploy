@@ -542,9 +542,9 @@ def test_tracking_needs_frames_that_keep_arriving_and_fresh_eva_input(monkeypatc
     assert report.failures == 0 and "EVA 输入延迟 20 ms" in out, out
     stalled = [CONNECTED + _frame(1) + "\r" + _frame(2) + "\r"]
     report, out = _pico_connected(monkeypatch, capsys, tmp_path, _Feed(stalled))
-    assert report.failures == 1 and "没有继续更新" in out, out
+    assert report.failures == 0 and report.warnings == 1 and "没有继续更新" in out, out
     report, out = _pico_connected(monkeypatch, capsys, tmp_path, _Feed(growing, age_ms=4246417.0))
-    assert report.failures == 1 and "4246417 ms 前" in out, out
+    assert report.failures == 0 and report.warnings == 1 and "4246417 ms 前" in out, out
 
 
 def test_the_log_offset_from_before_the_page_opened_is_used(monkeypatch, tmp_path, capsys) -> None:
@@ -661,7 +661,8 @@ def _sandbox(tmp_path: Path, preflight_exit: dict[str, int]) -> tuple[Path, dict
     and the run/log directories are the copy's own."""
     root = tmp_path / "repo"
     (root / "robodojo").mkdir(parents=True)
-    for name in ("env.sh", "start_stack.sh", "stop_stack.sh", "run_hardware.sh", "connect_pico.sh"):
+    for name in ("env.sh", "start_stack.sh", "stop_stack.sh", "run_hardware.sh", "connect_pico.sh",
+                 "start_real.sh", "stop_real.sh"):
         shutil.copy(ROOT / "robodojo" / name, root / "robodojo" / name)
     calls = tmp_path / "calls.log"
     codes = " ".join(f"[{stage}]={code}" for stage, code in preflight_exit.items())
@@ -719,16 +720,119 @@ def test_run_hardware_stops_before_the_sdk_when_the_self_check_fails(sandbox) ->
     assert len(calls) == 1 and calls[0].endswith("/robodojo/preflight.py hardware"), calls
 
 
-def test_run_hardware_asks_before_starting_the_node(sandbox) -> None:
+def test_run_hardware_starts_the_node_without_asking(sandbox) -> None:
+    """User, 2026-11-06: no "yes" prompt; every automatic check still runs first."""
     tmp_path = sandbox
     root, environ = _sandbox(tmp_path, {})
     result = subprocess.run(["bash", str(root / "robodojo" / "run_hardware.sh")], env=environ,
-                            capture_output=True, text=True, timeout=30, input="no\n")
-    assert result.returncode == 1 and "not confirmed" in result.stderr
+                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert result.returncode == 0, result.stderr
     calls = _calls(tmp_path)
     assert calls[0].endswith("preflight.py hardware")
-    assert calls[1].startswith("hw-python -c import bimanual")  # the import check only
-    assert not any("node.py" in call for call in calls)
+    assert calls[1].startswith("hw-python -c import bimanual")
+    assert "node.py" in calls[2] and "--arm-type 0" in calls[2], calls
+
+
+def _live_session(*argv: str) -> subprocess.Popen:
+    """A stand-in process leading its own session, killed by SIGINT like the node."""
+    return subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(30)", *argv],
+                            start_new_session=True)
+
+
+def test_start_real_refuses_when_a_node_or_the_stack_is_already_running(sandbox) -> None:
+    tmp_path = sandbox
+    root, environ = _sandbox(tmp_path, {})
+    run = root / "robodojo" / "run"
+    run.mkdir(parents=True)
+    other = _live_session("x")
+    try:
+        for name in ("hardware", "eva"):
+            for stale in run.glob("*.pid"):
+                stale.unlink()
+            (run / f"{name}.pid").write_text(f"{other.pid}\n")
+            result = subprocess.run(["bash", str(root / "robodojo" / "start_real.sh")], env=environ,
+                                    capture_output=True, text=True, timeout=30)
+            assert result.returncode == 1 and "already running" in result.stderr, (name, result.stderr)
+            assert _calls(tmp_path) == []  # not even the self-check started
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_start_real_stops_after_a_node_that_exited_and_starts_no_services(sandbox) -> None:
+    tmp_path = sandbox
+    root, environ = _sandbox(tmp_path, {"wait-node": 1})
+    result = subprocess.run(["bash", str(root / "robodojo" / "start_real.sh")], env=environ,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1 and "没有启动成功" in result.stderr, result.stderr
+    calls = _calls(tmp_path)
+    assert any(c.endswith("preflight.py hardware") for c in calls)
+    assert any("preflight.py wait-node" in c for c in calls)
+    assert not any("preflight.py stack" in c or "vr_webxr" in c for c in calls), calls
+    assert not (root / "robodojo" / "run" / "hardware.pid").exists()
+
+
+def test_start_real_never_stops_a_node_that_may_hold_the_arms(sandbox) -> None:
+    """MANUAL INTERVENTION / timeout: the node keeps holding (stopping = damping)."""
+    tmp_path = sandbox
+    root, environ = _sandbox(tmp_path, {"wait-node": 1})
+    calls = tmp_path / "calls.log"
+    _stub(Path(environ["HW_ENV_PREFIX"]) / "bin" / "python",
+          f'echo "hw-python $*" >>"{calls}"\n[[ "$*" == *node.py* ]] && sleep 30\nexit 0\n')
+    result = subprocess.run(["bash", str(root / "robodojo" / "start_real.sh")], env=environ,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1 and "stop_real.sh --force" in result.stderr, result.stderr
+    pid = int((root / "robodojo" / "run" / "hardware.pid").read_text())
+    os.kill(pid, 0)  # still running
+    assert not any("preflight.py stack" in c for c in _calls(tmp_path))
+
+
+def _stop_real(root, environ, *args):
+    return subprocess.run(["bash", str(root / "robodojo" / "stop_real.sh"), *args], env=environ,
+                          capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("at_home, args, stopped", [
+    (1, (), False),           # off HOME: refused, nothing stopped
+    (0, (), True),            # at HOME: stack, then the node
+    (1, ("--force",), True),  # forced: no HOME check at all
+])
+def test_stop_real_stops_the_node_only_at_home_or_forced(sandbox, at_home, args, stopped) -> None:
+    tmp_path = sandbox
+    root, environ = _sandbox(tmp_path, {"at-home": at_home})
+    run = root / "robodojo" / "run"
+    run.mkdir(parents=True)
+    node = _live_session("examples/hardware/arx_x5/node.py")
+    try:
+        (run / "hardware.pid").write_text(f"{node.pid}\n")
+        result = _stop_real(root, environ, *args)
+        if stopped:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert node.wait(timeout=10) != 0 and not (run / "hardware.pid").exists()
+        else:
+            assert result.returncode == 1 and "先在 EVA 里 HOME" in result.stdout, result.stdout
+            assert node.poll() is None and (run / "hardware.pid").exists()
+        checked = [c for c in _calls(tmp_path) if "preflight.py at-home" in c]
+        assert checked == ([] if args else [checked[0]]) and (args or checked[0].endswith(f"at-home {node.pid}"))
+    finally:
+        node.kill()
+        node.wait()
+
+
+def test_stop_real_ignores_a_pid_file_of_an_unrelated_process(sandbox) -> None:
+    tmp_path = sandbox
+    root, environ = _sandbox(tmp_path, {})
+    run = root / "robodojo" / "run"
+    run.mkdir(parents=True)
+    other = _live_session("not-the-node")
+    try:
+        (run / "hardware.pid").write_text(f"{other.pid}\n")
+        result = _stop_real(root, environ, "--force")
+        assert other.poll() is None  # never signalled
+        assert "stale pid file" in result.stdout and not (run / "hardware.pid").exists()
+    finally:
+        other.kill()
+        other.wait()
 
 
 @pytest.mark.parametrize("stage", ["tests", "stack"])
@@ -812,3 +916,124 @@ def test_an_auto_home_in_progress_or_refused_is_named(capsys, tmp_path) -> None:
     assert report.failures == 1 and "需要人工处理" in out
     assert "0.0120 m below the table clearance" in out and "Support both" not in out
 
+
+
+# ------------------------------------------------------------------ start_real / stop_real stages
+
+HOME = {"left_arm": (90.0, 0.2, 0.5, -3.2, 0.9, -1.1), "right_arm": (-90.0, 0.3, 0.3, -5.4, -1.5, -4.1)}
+
+
+def _status_with_joints(left, right) -> str:
+    fmt = lambda q: ",".join(f"{v:.1f}" for v in q)  # noqa: E731
+    return STATUS_OK + f" joints_deg=[left_arm=({fmt(left)}) right_arm=({fmt(right)})]"
+
+
+def test_joints_are_read_from_the_status_line() -> None:
+    status = _status_with_joints(HOME["left_arm"], HOME["right_arm"])
+    assert preflight.joints_deg(status)["right_arm"][0] == -90.0
+    assert preflight.home_problems(status, HOME) == []
+    assert preflight.parse_status(status)["obs_hz"] == 30.0  # the joints do not break the rest
+
+
+def test_stop_needs_both_arms_within_5_deg_of_home_in_a_fresh_status(capsys, tmp_path) -> None:
+    log = tmp_path / "hardware.log"
+    off = list(HOME["right_arm"])
+    off[1] += 7.0
+    cases = [
+        (_status_with_joints(HOME["left_arm"], HOME["right_arm"]), EPOCH + 6, None),
+        (_status_with_joints(HOME["left_arm"], [v + 4.0 for v in HOME["right_arm"]]), EPOCH + 6, None),
+        (_status_with_joints(HOME["left_arm"], off), EPOCH + 6, "右臂: J2 离零位 7.0°"),
+        (STATUS_OK, EPOCH + 6, "左臂: 状态里没有关节角"),
+        (_status_with_joints(HOME["left_arm"], HOME["right_arm"]), EPOCH + 60, "无法确认"),
+    ]
+    for status, now, expected in cases:
+        log.write_text(_run_log(*GOOD[:3], (5, status)))
+        report = preflight.Report()
+        preflight.check_at_home(report, PID, now=now, log=log, home=HOME)
+        out = capsys.readouterr().out
+        if expected is None:
+            assert report.failures == 0, out
+        else:
+            assert report.failures == 1 and expected in out and "--force" in out, out
+    report = preflight.Report()
+    preflight.check_at_home(report, 999, now=EPOCH + 6, log=log, home=HOME)  # another pid's log
+    assert report.failures == 1
+    capsys.readouterr()
+
+
+def _wait(tmp_path, text, *, alive=True, ticks=5, **kwargs):
+    log = tmp_path / "hardware.log"
+    log.write_text(text)
+    clock = iter(range(0, 10_000, 10))
+    report = preflight.Report()
+    preflight.wait_node(report, PID, log=log, alive=lambda pid: alive, clock=lambda: next(clock),
+                        sleep=lambda s: None, **kwargs)
+    return report
+
+
+def test_wait_node_passes_only_on_home_verified_by_this_pid(capsys, tmp_path) -> None:
+    assert _wait(tmp_path, _run_log(*GOOD)).failures == 0
+    assert _wait(tmp_path, _run_log(*GOOD, pid=PID + 1), alive=False).failures == 1
+    moving = (2, "ARX X5 auto HOME: moving ['right_arm'] to HOME")
+    refused = (3, "MANUAL INTERVENTION: Automatic HOME refused: right_arm blocked. The arms are held")
+    report = _wait(tmp_path, _run_log(GOOD[0], moving, refused))
+    out = capsys.readouterr().out
+    assert report.failures == 1 and "right_arm blocked" in out and "stop_real.sh --force" in out
+    assert _wait(tmp_path, _run_log(*FAILED)).failures == 1
+    # Started but never verified: a timeout, not a pass; never started and gone: a failure.
+    report = _wait(tmp_path, _run_log(GOOD[0], moving), ready_timeout_s=50)
+    assert report.failures == 1 and "仍未确认零位" in capsys.readouterr().out
+    report = _wait(tmp_path, "", alive=False)
+    assert report.failures == 1 and "已退出" in capsys.readouterr().out
+    report = _wait(tmp_path, "", start_timeout_s=50)
+    assert report.failures == 1 and "没有启动" in capsys.readouterr().out
+
+
+def test_the_new_stages_need_a_pid(capsys) -> None:
+    for stage in ("wait-node", "at-home"):
+        assert preflight.main([stage]) == 1
+    assert "需要硬件节点的 pid" in capsys.readouterr().out
+
+
+STATUS_WARMING = (
+    "Hardware status: arms=[left_arm=online right_arm=online] "
+    "cameras=[cam_high=online cam_left_wrist=online(age=0.0s) cam_right_wrist=online] "
+    "rates=[obs=0.5Hz actions=0.0Hz]"
+)
+
+
+def test_wait_node_waits_for_cameras_and_observations_after_home(capsys, tmp_path) -> None:
+    """2026-11-06 19:02:25: HOME verified, the first status had two cameras without a
+    frame yet and obs 0.5 Hz; start_stack's check read it and stopped. One second later
+    everything was fine. wait-node now waits for a healthy status."""
+    verified = GOOD[:3]
+    assert _wait(tmp_path, _run_log(*verified, (5, STATUS_WARMING), (6, STATUS_OK))).failures == 0
+    report = _wait(tmp_path, _run_log(*verified, (5, STATUS_WARMING)), warmup_s=50)
+    out = capsys.readouterr().out
+    assert report.failures == 1 and "状态仍不正常" in out and "观测发布 0.5 Hz" in out
+
+
+def test_start_real_resumes_with_the_node_it_started(sandbox) -> None:
+    """A re-run after a later step failed reuses the running node: no second self-check
+    or connection, and a failure after that still never stops it."""
+    tmp_path = sandbox
+    root, environ = _sandbox(tmp_path, {"stack": 1})
+    run = root / "robodojo" / "run"
+    run.mkdir(parents=True)
+    node = _live_session("examples/hardware/arx_x5/node.py")
+    try:
+        (run / "hardware.pid").write_text(f"{node.pid}\n")
+        environ["STUB_LISTEN"] = "5555 5556"
+        result = subprocess.run(["bash", str(root / "robodojo" / "start_real.sh")], env=environ,
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 1 and "遥操作服务没有启动" in result.stderr, result.stderr
+        assert "已在运行" in result.stdout
+        calls = _calls(tmp_path)
+        assert not any(c.endswith("preflight.py hardware") for c in calls), calls
+        assert any(c.endswith(f"preflight.py wait-node {node.pid}") for c in calls), calls
+        assert any(c.endswith("preflight.py stack") for c in calls), calls
+        assert node.poll() is None  # still holding
+        assert "cd ~/arx-x5-teleop && bash robodojo/start_real.sh" in result.stderr
+    finally:
+        node.kill()
+        node.wait()

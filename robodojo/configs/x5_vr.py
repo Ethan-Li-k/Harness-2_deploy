@@ -11,8 +11,9 @@ Safety is the PhysRSI real-arm rule set (physrsi_real/config.json safety, CLAUDE
   path from its measured pose: the key points (link2..link6 origins, the fingertip
   13 cm along link6 +x, and the two finger edges 0.07 m either side along link6 y)
   stay at z >= 0 in the base frame (table 10 mm below plus 10 mm clearance) and the
-  two arms' key points stay >= 0.10 m apart; a command that makes either worse than
-  the measured state holds that arm (an arm already too low may still rise);
+  two arms' key points stay >= 0.08 m apart, except gripper point to gripper point
+  (handovers); a command that makes either worse than the measured state holds that
+  arm (an arm already too low may still rise);
 - the client's tool_floor applies the same table clearance to the target, so the
   target slides along the table instead of the arm being held: a level gripper may
   go down to link6 z = 0.05 m, one pointing straight down stops at 0.13 m.
@@ -38,14 +39,16 @@ collection = dict(
             feedback_tolerance_rad=0.004,
             reset_max_qpos_step=0.01,
             reset_max_velocity_rad_s=0.15,
-            # Joint speed cap: 0.05 rad/tick = 1.5 rad/s at 30 Hz (r4: 0.03, upstream EVA
-            # real X5: 0.08; x5_vr_fast.py). Near the folded HOME a 15 cm reach needs
-            # ~1.5 rad of J2, so this cap, not the IK, sets how fast the arm keeps up.
-            max_qpos_step=0.05,
+            # Joint speed cap: 0.10 rad/tick = 3 rad/s at 30 Hz, the CLAUDE.md maximum for
+            # one joint step (user, 2026-11-06: "默认最高跟随", following first;
+            # x5_vr_slow.py is the opt-in downgrade). Near the folded HOME a 15 cm reach
+            # needs ~1.5 rad of J2, so this cap sets how fast the upper arm keeps up.
+            max_qpos_step=0.10,
             # Hold an arm (and re-anchor it) only when the best reachable pose is this
-            # far from the target, e.g. beyond reach or at the wrist limits.
-            max_position_error_m=0.05,
-            max_orientation_error_rad=0.35,
+            # far from the target, e.g. beyond reach or at the wrist limits (upstream
+            # EVA values; 0.05 / 0.35 held the arms ~25 times in one session).
+            max_position_error_m=0.08,
+            max_orientation_error_rad=0.5,
             # The IK keeps joint limits as a soft constraint. Any overshoot is projected
             # back inside the 5 deg margin below; the pose-error limits above then decide
             # whether the projected pose is close enough to move to.
@@ -66,10 +69,22 @@ collection = dict(
             # The wrist gets 0.24: the J1 stall numbers above do not apply to its smaller
             # motors, and a blocked joint of any kind is yielded by the node within 0.25 s
             # (robot.py StallYield, 0.05 rad ahead), before the SDK's 0.5 s stall lock.
-            max_command_lead_rad=[0.12, 0.12, 0.12, 0.24, 0.24, 0.24],
+            # 2026-11-06 (following first): J1-J3 0.16 (+ 0.02 hold slack ~22 Nm on J1,
+            # under the 27 Nm limit), wrist 0.30.
+            max_command_lead_rad=[0.16, 0.16, 0.16, 0.30, 0.30, 0.30],
             # Checked on every command, independent of the client (see the docstring).
             # Values: physrsi_real/config.json safety (tip_offset_m, table_z_m +
-            # table_clearance_m, min_arm_distance_m) and station.BASE_XYZ_M / BASE_YAW_DEG.
+            # table_clearance_m) and station.BASE_XYZ_M / BASE_YAW_DEG.
+            # Arm-to-arm distance per key point pair (2026-11-06). The handover task brings
+            # the grippers together, so gripper point to gripper point (tip and finger
+            # edges of both arms) is not checked (min_gripper_distance_m 0); every pair
+            # with a link origin (link2..link6, i.e. elbow, forearm, wrist) keeps 0.08 m.
+            # With the check off, the left wrist (link5) pressed into the right fingers
+            # (3.6 cm between those key points) and the right J1 overheated. 0.08 m (not
+            # PhysRSI's 0.10) leaves room for a crosswise handover: a fingertip 2 cm from
+            # the other gripper puts its finger edge ~8 cm from the other link6 origin.
+            # These are estimates; check them in the first handovers. The hardware node's
+            # startup auto-HOME checks every pair at 0.10 m (node.py).
             clearance=dict(
                 links=["link2", "link3", "link4", "link5", "link6"],
                 tool_link="link6",
@@ -84,14 +99,39 @@ collection = dict(
                     right_arm=dict(base_xyz_m=[0.0, -0.3, 0.0], base_yaw_deg=90.0),
                 ),
                 min_z_m=0.0,
-                min_arm_distance_m=0.10,
+                min_arm_distance_m=0.08,
+                min_gripper_distance_m=0.0,
             ),
         ),
         client=dict(
+            # ===== 跟随调参 (following tuning, 2026-11-06) =====
+            # 手移动多少、夹爪移动多少: 1.0 = 1:1。<1 动作更小更稳。
             position_scale=1.0,
-            # EMA weight per 30 Hz tick: 0.85 is a ~18 ms time constant, ~6 ms behind a
-            # steady hand motion (0.6 was ~22 ms, upstream 0.1 ~0.3 s); it still takes
-            # the edge off the controller's sub-mm jitter.
+            # 手转多少、夹爪转多少: 1.0 = 1:1;0.5 = 手转 30° 夹爪转 15°(更平缓)。范围 0~2。
+            rotation_scale=1.0,
+            # 旋转中心(link6 坐标系, m):手腕转动时绕夹爪指尖附近转,而不是绕 link6 原点
+            # (原来绕 link6 原点,指尖会横扫 13 cm x 角度,看起来平移和旋转都对不上)。
+            # 指尖在 link6 +x 0.13 m;[0, 0, 0] = 旧行为。
+            pivot_offset_m=[0.12, 0.0, 0.0],
+            # "前方"对齐:mode="headset" 时,每次在两只手都未跟随的状态下握住握把,
+            # 以过去 average_s 秒头显朝向的平均为前方(进入 MR 时没正对工位也没关系;
+            # 握住时请看向工位正前方)。mode="session" = 旧行为(进入 MR 那一刻的朝向)。
+            # offset_deg: 人工微调(+ = 向左转)。eva.log 有 "VR heading: ..." 记录实际用的角度。
+            heading=dict(mode="headset", average_s=1.0, offset_deg=0.0),
+            # One Euro 自适应滤波(取代下面的 eef_filter_alpha):手慢或静止时强滤波(去抖、稳),
+            # 手快时弱滤波(延迟小)。
+            #   min_cutoff_hz: 静止/慢速时的截止频率,越小越稳、慢速时越"拖";1.0 Hz 约 160 ms。
+            #   beta: 速度每 1 m/s 截止频率增加多少 Hz,越大快速运动延迟越小(0.5 m/s 时约 45 ms)。
+            #   rotation_*: 同上,用于旋转(每 1 rad/s)。d_cutoff_hz: 速度估计的平滑。
+            # 想更跟手: 增大 beta / min_cutoff_hz;想更平缓: 减小它们。
+            one_euro=dict(
+                min_cutoff_hz=1.0,
+                beta=5.0,
+                rotation_min_cutoff_hz=1.0,
+                rotation_beta=0.8,
+                d_cutoff_hz=2.0,
+            ),
+            # 不用 one_euro 时的旧 EMA 滤波(每 30 Hz 一拍的权重,1.0 = 不滤波)。
             eef_filter_alpha=0.85,
             tool_floor=dict(
                 length_m=0.13,
@@ -106,11 +146,11 @@ collection = dict(
             workspace_mode="clamp",
             # Each grip engagement (and each re-anchor after an unreachable target)
             # starts at the measured pose. A command may leave link6 up to
-            # max_position_error_m (0.05) outside the box and the real arm trails its
-            # command by a few mm, so an anchor may start 0.07 m out; the target then
+            # max_position_error_m (0.08) outside the box and the real arm trails its
+            # command by a few mm, so an anchor may start 0.10 m out; the target then
             # starts on the nearest box point. Farther out (e.g. after a policy moved the
             # arm) the engagement is refused: RESET to HOME first.
-            workspace_anchor_tolerance_m=0.07,
+            workspace_anchor_tolerance_m=0.10,
             arms=dict(
                 left_arm=dict(
                     base_from_xr_rotation=[
@@ -118,7 +158,9 @@ collection = dict(
                         [0.0, 0.0, -1.0],
                         [0.0, 1.0, 0.0],
                     ],
-                    workspace=dict(min=[-0.30, 0.03, 0.05], max=[0.30, 0.50, 0.45]),
+                    # Base x +-0.45 lets link6 cross the station midline (base x 0.30) for
+                    # handovers.
+                    workspace=dict(min=[-0.45, 0.03, 0.05], max=[0.45, 0.55, 0.45]),
                 ),
                 right_arm=dict(
                     base_from_xr_rotation=[
@@ -126,7 +168,7 @@ collection = dict(
                         [0.0, 0.0, 1.0],
                         [0.0, 1.0, 0.0],
                     ],
-                    workspace=dict(min=[-0.30, -0.50, 0.05], max=[0.30, -0.03, 0.45]),
+                    workspace=dict(min=[-0.45, -0.55, 0.05], max=[0.45, -0.03, 0.45]),
                 ),
             ),
         ),

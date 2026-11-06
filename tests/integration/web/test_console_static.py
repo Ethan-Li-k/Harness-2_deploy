@@ -270,7 +270,17 @@ def test_rl_policy_selection_waits_for_backend_confirmation_before_auto_setup():
 def test_rl_tab_does_not_force_generic_sim_mode_before_rl_setup():
     html = console_source()
 
-    assert 'S.ACTIVE_TAB !== "rl" && (!S.STATUS || !S.STATUS.cli_mode' in html
+    assert 'S.ACTIVE_TAB !== "rl" && S.CFG.modes.includes("sim")' in html
+
+
+def test_console_never_pushes_a_mode_blind_or_while_teleop_is_armed():
+    """2026-11-06: a reload pushed select_mode sim before any status, mid-teleop."""
+    html = console_source()
+
+    assert "if (!s || collectionTeleopLive(s)) return;" in html
+    assert "!!status.collection_teleop_armed || !!status.collection_teleop_active" in html
+    assert "// renderConfig() above ran before any status, so it pushed no default mode." in html
+    assert 'if (tab !== "collect" && collectionTeleopLive(S.STATUS)) {' in html
 
 
 def test_rl_saved_data_render_is_keyed_instead_of_rebuilt_on_every_status_poll():

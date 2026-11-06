@@ -104,7 +104,8 @@ class EefLowPassFilter:
     def reset(self) -> None:
         self._previous = None
 
-    def apply(self, target: np.ndarray) -> np.ndarray:
+    def apply(self, target: np.ndarray, dt: float | None = None) -> np.ndarray:
+        """``dt`` is accepted for the common filter interface; the EMA is per update."""
         value = np.asarray(target, dtype=np.float64)
         if value.shape != (8,) or not np.all(np.isfinite(value)):
             raise ValueError(f"EEF filter target must be finite shape (8,), got {value.shape}")
@@ -127,6 +128,94 @@ class EefLowPassFilter:
 
     def replace(self, value: np.ndarray) -> None:
         """Make ``value`` the filter state (after the caller corrected its output)."""
+        self._previous = np.asarray(value, dtype=np.float64).copy()
+
+
+def _one_euro_alpha(cutoff_hz: float, dt: float) -> float:
+    tau = 1.0 / (2.0 * np.pi * cutoff_hz)
+    return float(1.0 / (1.0 + tau / dt))
+
+
+@dataclasses.dataclass(frozen=True)
+class OneEuroConfig:
+    """One Euro filter (Casiez et al. 2012): heavy smoothing while the hand is slow or
+    still (jitter gone), light smoothing while it moves fast (little lag).
+
+    ``min_cutoff_hz``: cutoff at rest; lower = steadier, more lag at slow speeds.
+    ``beta``: how fast the cutoff rises with speed (per m/s for position, per rad/s for
+    rotation); higher = less lag in fast motions, a little more jitter.
+    ``d_cutoff_hz``: smoothing of the speed estimate itself.
+    """
+
+    min_cutoff_hz: float = 1.0
+    beta: float = 4.0
+    rotation_min_cutoff_hz: float = 1.0
+    rotation_beta: float = 1.0
+    d_cutoff_hz: float = 2.0
+
+    def __post_init__(self) -> None:
+        for name in ("min_cutoff_hz", "beta", "rotation_min_cutoff_hz", "rotation_beta", "d_cutoff_hz"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value < 0.0 or (name.endswith("hz") and value <= 0.0):
+                raise ValueError(f"one_euro.{name} must be finite and positive")
+
+
+class OneEuroEefFilter:
+    """One Euro filter for an EEF pose [x, y, z, qw, qx, qy, qz, gripper]; the gripper
+    passes through unfiltered. ``apply(target, dt)``; ``dt`` is the time since the last
+    update (s)."""
+
+    def __init__(self, config: OneEuroConfig) -> None:
+        self._config = config
+        self._previous: np.ndarray | None = None
+        self._velocity = np.zeros(3)
+        self._angular_speed = 0.0
+
+    def reset(self) -> None:
+        self._previous = None
+        self._velocity = np.zeros(3)
+        self._angular_speed = 0.0
+
+    def apply(self, target: np.ndarray, dt: float | None = None) -> np.ndarray:
+        value = np.asarray(target, dtype=np.float64)
+        if value.shape != (8,) or not np.all(np.isfinite(value)):
+            raise ValueError(f"EEF filter target must be finite shape (8,), got {value.shape}")
+        if self._previous is None:
+            self._previous = value.copy()
+            return value.astype(np.float32)
+        step = 1.0 / 30.0 if dt is None or not np.isfinite(dt) or dt <= 1e-4 else min(float(dt), 0.2)
+        cfg = self._config
+        previous = self._previous
+        filtered = previous.copy()
+        # Position: per-axis speed estimate, one cutoff from the speed magnitude.
+        raw_velocity = (value[:3] - previous[:3]) / step
+        a_d = _one_euro_alpha(cfg.d_cutoff_hz, step)
+        self._velocity = self._velocity + a_d * (raw_velocity - self._velocity)
+        cutoff = cfg.min_cutoff_hz + cfg.beta * float(np.linalg.norm(self._velocity))
+        a = _one_euro_alpha(cutoff, step)
+        filtered[:3] = previous[:3] + a * (value[:3] - previous[:3])
+        # Orientation: slerp toward the target with a cutoff from the angular speed.
+        quaternion = value[3:7].copy()
+        if float(np.dot(quaternion, previous[3:7])) < 0.0:
+            quaternion *= -1.0
+        prev_rot = Rotation.from_quat([previous[4], previous[5], previous[6], previous[3]])
+        new_rot = Rotation.from_quat([quaternion[1], quaternion[2], quaternion[3], quaternion[0]])
+        delta = (new_rot * prev_rot.inv()).as_rotvec()
+        angle = float(np.linalg.norm(delta))
+        self._angular_speed += a_d * (angle / step - self._angular_speed)
+        rot_cutoff = cfg.rotation_min_cutoff_hz + cfg.rotation_beta * self._angular_speed
+        a_r = _one_euro_alpha(rot_cutoff, step)
+        blended = Rotation.from_rotvec(a_r * delta) * prev_rot
+        qx, qy, qz, qw = blended.as_quat()
+        out = np.asarray([qw, qx, qy, qz])
+        if float(np.dot(out, previous[3:7])) < 0.0:
+            out = -out
+        filtered[3:7] = out
+        filtered[7] = value[7]
+        self._previous = filtered.copy()
+        return filtered.astype(np.float32)
+
+    def replace(self, value: np.ndarray) -> None:
         self._previous = np.asarray(value, dtype=np.float64).copy()
 
 
@@ -154,6 +243,9 @@ class ArmRetargeter:
         anchor_tolerance_m: float = 0.0,
         eef_filter_alpha: float = 1.0,
         tool_floor: ToolFloor | None = None,
+        one_euro: OneEuroConfig | None = None,
+        rotation_scale: float = 1.0,
+        pivot_offset: np.ndarray | None = None,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
         if rotation.shape != (3, 3):
@@ -177,7 +269,22 @@ class ArmRetargeter:
         self._workspace_mode = workspace_mode
         self._anchor_tolerance_m = float(anchor_tolerance_m)
         self._tool_floor = tool_floor
-        self._eef_filter = EefLowPassFilter(eef_filter_alpha)
+        # Smoothing runs on the pivot pose (see pivot_offset) so a filtered rotation
+        # does not swing the pivot. One Euro when configured, else the EMA.
+        self._eef_filter: EefLowPassFilter | OneEuroEefFilter = (
+            OneEuroEefFilter(one_euro) if one_euro is not None else EefLowPassFilter(eef_filter_alpha)
+        )
+        if not np.isfinite(rotation_scale) or not 0.0 <= rotation_scale <= 2.0:
+            raise ValueError("rotation_scale must be in [0, 2]")
+        self._rotation_scale = float(rotation_scale)
+        # Rotations of the hand turn the gripper about this point (in the EEF link
+        # frame), e.g. the fingertips 0.13 m along link6 +x, instead of about the link6
+        # origin, which swung the fingertips 13 cm x angle sideways when the wrist turned.
+        offset = np.zeros(3) if pivot_offset is None else np.asarray(pivot_offset, dtype=np.float64)
+        if offset.shape != (3,) or not np.all(np.isfinite(offset)) or np.linalg.norm(offset) > 0.5:
+            raise ValueError("pivot_offset must be a finite 3D vector shorter than 0.5 m")
+        self._pivot = offset
+        self._last_update_at: float | None = None
         self._home_eef: np.ndarray | None = None
         self._last_target: np.ndarray | None = None
         self._grip_engaged = False
@@ -203,6 +310,7 @@ class ArmRetargeter:
         self._accumulated_position = np.zeros(3, dtype=np.float64)
         self._accumulated_rotation = np.eye(3, dtype=np.float64)
         self._eef_filter.reset()
+        self._last_update_at = None
 
     @staticmethod
     def _measured(value: np.ndarray) -> np.ndarray:
@@ -240,22 +348,33 @@ class ArmRetargeter:
         measured_eef: np.ndarray,
         *,
         rebase: bool = False,
+        now: float | None = None,
     ) -> ArmRetargetStatus:
-        """Advance one tick; ``rebase`` re-anchors an engaged arm at ``measured_eef``."""
+        """Advance one tick; ``rebase`` re-anchors an engaged arm at ``measured_eef``.
+        ``now`` (monotonic s) times the One Euro filter; without it 1/30 s is assumed."""
         measured = self._measured(measured_eef)
+        dt = None
+        if now is not None:
+            if self._last_update_at is not None:
+                dt = float(now) - self._last_update_at
+            self._last_update_at = float(now)
         gripper = self._gripper_command(controller, float(measured[7]))
         if not controller.grip_engaged:
             self._grip_engaged = False
             self._reference_position = None
             self._reference_rotation = None
+            # Released: hold the last target (the filter output, so no further easing).
             target = measured.copy() if self._last_target is None else self._last_target.copy()
             target[7] = gripper
-            filtered = self._eef_filter.apply(target)
-            self._last_target = filtered.astype(np.float64)
-            return ArmRetargetStatus(filtered, latched=False, active=False)
+            self._last_target = target.copy()
+            return ArmRetargetStatus(target.astype(np.float32), latched=False, active=False)
         if not controller.valid or controller.pose is None:
             raise ValueError(f"VR {controller.hand} controller is not tracked")
-        return self._retarget(controller, measured, gripper, rebase=rebase)
+        return self._retarget(controller, measured, gripper, rebase=rebase, dt=dt)
+
+    @staticmethod
+    def _matrix(wxyz: np.ndarray) -> np.ndarray:
+        return Rotation.from_quat([wxyz[1], wxyz[2], wxyz[3], wxyz[0]]).as_matrix()
 
     def _anchor(self, measured: np.ndarray) -> np.ndarray:
         """Return the anchor pose for a new engagement at ``measured``."""
@@ -280,6 +399,7 @@ class ArmRetargeter:
         gripper: float,
         *,
         rebase: bool,
+        dt: float | None = None,
     ) -> ArmRetargetStatus:
         assert controller.pose is not None
         position_xr = np.asarray(controller.pose.position, dtype=np.float64)
@@ -302,59 +422,68 @@ class ArmRetargeter:
             self._reference_position = position_xr.copy()
             self._reference_rotation = rotation_xr.copy()
         self._grip_engaged = True
-        target_position = self._home_eef[:3] + self._position_scale * (
-            self._base_from_xr @ self._accumulated_position
-        )
+        base_from_xr, scale, pivot = self._base_from_xr, self._position_scale, self._pivot
+        home_rotation = self._matrix(self._home_eef[3:7])
+        hand_rotation = self._accumulated_rotation
+        if self._rotation_scale != 1.0:
+            rotvec = Rotation.from_matrix(hand_rotation).as_rotvec()
+            hand_rotation = Rotation.from_rotvec(self._rotation_scale * rotvec).as_matrix()
+        # The hand's rotation since the engagement, about world (XR) axes, mapped into
+        # the arm base: the gripper keeps the pose offset it had to the controller.
+        target_rotation = base_from_xr @ hand_rotation @ base_from_xr.T @ home_rotation
+        home_pivot = self._home_eef[:3] + home_rotation @ pivot
+        pivot_target = home_pivot + scale * (base_from_xr @ self._accumulated_position)
+        target_position = pivot_target - target_rotation @ pivot
+
+        def drop_excess(link_position: np.ndarray) -> None:
+            # Stop on a box face / the floor and drop the hand motion beyond it, so
+            # reversing moves the arm back at once instead of first retracing the excess.
+            self._accumulated_position = base_from_xr.T @ (
+                (link_position + target_rotation @ pivot - home_pivot) / scale
+            )
+
         if self._workspace is not None and not self._workspace.contains(target_position):
             if self._workspace_mode != "clamp":
                 raise ValueError(f"VR target outside workspace: {target_position.tolist()}")
-            # Stop on the box face and drop the hand motion beyond it, so reversing
-            # moves the arm back at once instead of first retracing the excess.
             target_position = self._workspace.clip(target_position)
-            self._accumulated_position = self._base_from_xr.T @ (
-                (target_position - self._home_eef[:3]) / self._position_scale
-            )
-        delta_rotation_base = self._base_from_xr @ self._accumulated_rotation @ self._base_from_xr.T
-        home_wxyz = self._home_eef[3:7]
-        home_rotation = Rotation.from_quat(
-            [home_wxyz[1], home_wxyz[2], home_wxyz[3], home_wxyz[0]]
-        ).as_matrix()
-        target_rotation = delta_rotation_base @ home_rotation
+            drop_excess(target_position)
         if self._tool_floor is not None:
             floor_z = self._tool_floor.min_origin_z(target_rotation)
             if target_position[2] < floor_z:
-                # Stop on the floor and drop the hand motion below it, like a box face.
                 target_position = target_position.copy()
                 target_position[2] = floor_z
-                self._accumulated_position = self._base_from_xr.T @ (
-                    (target_position - self._home_eef[:3]) / self._position_scale
-                )
+                drop_excess(target_position)
         qx, qy, qz, qw = Rotation.from_matrix(target_rotation).as_quat()
         target_quaternion = np.asarray([qw, qx, qy, qz], dtype=np.float64)
         if self._last_target is not None and np.dot(target_quaternion, self._last_target[3:7]) < 0:
             target_quaternion = -target_quaternion
-        target = np.concatenate(
-            [target_position, target_quaternion, np.asarray([gripper], dtype=np.float64)]
-        ).astype(np.float32)
-        filtered = self._eef_filter.apply(target)
+        # Smooth the pivot pose, then place link6 behind the smoothed pivot.
+        pivot_pose = np.concatenate(
+            [target_position + target_rotation @ pivot, target_quaternion, [gripper]]
+        )
+        smoothed = np.asarray(self._eef_filter.apply(pivot_pose, dt), dtype=np.float64)
+        smoothed_rotation = self._matrix(smoothed[3:7])
+        filtered = smoothed.copy()
+        filtered[:3] = smoothed[:3] - smoothed_rotation @ pivot
         if self._tool_floor is not None:
             # Blending positions and orientations can dip below the floor of the blended
             # orientation (rotating a gripper down at the table): clamp the output too.
-            w, x, y, z = (float(v) for v in filtered[3:7])
-            rotation = Rotation.from_quat([x, y, z, w]).as_matrix()
-            floor_z = self._tool_floor.min_origin_z(rotation)
+            floor_z = self._tool_floor.min_origin_z(smoothed_rotation)
             if filtered[2] < floor_z:
-                filtered = filtered.copy()
                 filtered[2] = floor_z
-                self._eef_filter.replace(filtered)
-        self._last_target = filtered.astype(np.float64)
-        return ArmRetargetStatus(filtered, latched, active=True)
+                corrected = filtered.copy()
+                corrected[:3] = filtered[:3] + smoothed_rotation @ pivot
+                self._eef_filter.replace(corrected)
+        self._last_target = filtered.copy()
+        return ArmRetargetStatus(filtered.astype(np.float32), latched, active=True)
 
 
 __all__ = [
     "ArmRetargetStatus",
     "ArmRetargeter",
     "EefLowPassFilter",
+    "OneEuroConfig",
+    "OneEuroEefFilter",
     "GripperMapping",
     "VrControllerState",
     "VrPose",

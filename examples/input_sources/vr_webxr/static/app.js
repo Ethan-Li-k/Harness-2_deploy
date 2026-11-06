@@ -274,6 +274,10 @@ function sendFrame(timestamp, frame) {
       controllers[source.handedness] = controllerValue(source, frame);
     }
   }
+  // Headset pose: EVA takes the operator's facing from it to align "forward" with the
+  // workstation front (collection.teleop.client.heading), however MR was entered.
+  const viewer = frame.getViewerPose ? frame.getViewerPose(referenceSpace) : null;
+  const headset = viewer ? { valid: true, ...poseValue(viewer) } : { valid: false };
   socket.send(JSON.stringify({
     type: "frame",
     version: 1,
@@ -281,6 +285,7 @@ function sendFrame(timestamp, frame) {
     client_time_ms: timestamp,
     reference_space: referenceSpaceType,
     controllers,
+    headset,
   }));
 }
 

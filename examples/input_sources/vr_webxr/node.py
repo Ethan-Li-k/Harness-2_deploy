@@ -425,19 +425,22 @@ def normalize_browser_frame(
         controllers[hand], face[hand] = normalize_controller(
             hand, raw_controllers.get(hand, {"valid": False, "buttons": [], "profiles": []})
         )
-    return (
-        {
-            "protocol": PROTOCOL,
-            "version": PROTOCOL_VERSION,
-            "type": "frame",
-            "session_id": session_id,
-            "seq": seq,
-            "client_time_ms": _finite(raw.get("client_time_ms"), "client_time_ms"),
-            "reference_space": reference_space,
-            "controllers": controllers,
-        },
-        face,
-    )
+    normalized: dict[str, object] = {
+        "protocol": PROTOCOL,
+        "version": PROTOCOL_VERSION,
+        "type": "frame",
+        "session_id": session_id,
+        "seq": seq,
+        "client_time_ms": _finite(raw.get("client_time_ms"), "client_time_ms"),
+        "reference_space": reference_space,
+        "controllers": controllers,
+    }
+    # Optional headset (viewer) pose: EVA aligns the operator's facing with the
+    # workstation front from it (collection.teleop.client.heading).
+    headset = raw.get("headset")
+    if isinstance(headset, Mapping) and headset.get("valid", False):
+        normalized["headset"] = {"valid": True, **_pose(headset, "headset")}
+    return normalized, face
 
 
 @dataclasses.dataclass
@@ -469,12 +472,24 @@ class _HandGripState:
         return toggled
 
 
-class GripToggleEncoder:
-    """Add debounced per-hand grip-toggle state to absolute controller poses."""
+GRIP_MODES = ("toggle", "hold")
 
-    def __init__(self, *, long_press_ms: float = 1000.0) -> None:
+
+class GripToggleEncoder:
+    """Add per-hand grip permission to absolute controller poses.
+
+    ``toggle``: a long press (``long_press_ms``) switches the arm on, the next one off.
+    ``hold``: the arm follows while the grip is held and stops the moment it is
+    released (a dead-man switch); every new squeeze re-anchors at the arm's pose, so the
+    hand can be repositioned (clutched) at once instead of two long presses.
+    """
+
+    def __init__(self, *, long_press_ms: float = 1000.0, mode: str = "toggle") -> None:
         if not 0.0 < float(long_press_ms) < float("inf"):
             raise ValueError("long_press_ms must be positive and finite")
+        if mode not in GRIP_MODES:
+            raise ValueError(f"grip mode must be one of {GRIP_MODES}, got {mode!r}")
+        self._mode = mode
         self._long_press_ms = float(long_press_ms)
         self._hands = {hand: _HandGripState() for hand in HANDS}
         self._toggled_hands: tuple[str, ...] = ()
@@ -483,8 +498,9 @@ class GripToggleEncoder:
         """Clear per-arm grip permissions when the global ARM gate is toggled."""
         for state in self._hands.values():
             state.grip_engaged = False
-            state.press_started_ms = None
-            state.long_press_fired = False
+            # hold mode: a grip held across the toggle must be released first
+            state.long_press_fired = self._mode == "hold" and state.press_started_ms is not None
+            state.press_started_ms = None if self._mode != "hold" else state.press_started_ms
         self._toggled_hands = ()
 
     def _encode_controller(
@@ -526,8 +542,24 @@ class GripToggleEncoder:
         encoded = dict(frame)
         controllers: dict[str, dict[str, object]] = {}
         for hand in HANDS:
-            if self._hands[hand].update_permission(
-                grip_pressed=bool(face_buttons[hand].get("grip", False)),
+            grip_pressed = bool(face_buttons[hand].get("grip", False))
+            if self._mode == "hold":
+                state = self._hands[hand]
+                # Engage only on a fresh squeeze of a tracked controller; an ARM toggle
+                # clears the permission, so a grip still held from before stays off
+                # until it is released and squeezed again.
+                valid = bool(raw_controllers[hand].get("valid", False))
+                fresh = grip_pressed and state.press_started_ms is None
+                if fresh and valid and not state.long_press_fired:
+                    state.grip_engaged = True
+                    toggled_hands.append(hand)
+                if not grip_pressed or not valid:
+                    state.grip_engaged = False
+                state.press_started_ms = client_time_ms if grip_pressed else None
+                if not grip_pressed:
+                    state.long_press_fired = False
+            elif self._hands[hand].update_permission(
+                grip_pressed=grip_pressed,
                 client_time_ms=client_time_ms,
                 long_press_ms=self._long_press_ms,
             ):
@@ -555,9 +587,13 @@ class GripToggleEncoder:
                 continue
             control = f"{hand}.grip"
             pressed.append(control)
-            progress[control] = min(
-                1.0,
-                max(0.0, (float(client_time_ms) - state.press_started_ms) / self._long_press_ms),
+            progress[control] = (
+                1.0
+                if self._mode == "hold"
+                else min(
+                    1.0,
+                    max(0.0, (float(client_time_ms) - state.press_started_ms) / self._long_press_ms),
+                )
             )
         return {"pressed": pressed, "hold_progress": progress}
 
@@ -842,7 +878,11 @@ class WebXrNode:
         bridge: ZmqBridge,
         long_press_ms: float = 1000.0,
         stats_interval_s: float = 0.25,
+        grip_mode: str = "toggle",
     ) -> None:
+        if grip_mode not in GRIP_MODES:
+            raise ValueError(f"grip mode must be one of {GRIP_MODES}, got {grip_mode!r}")
+        self.grip_mode = grip_mode
         if bool(tls_cert) != bool(tls_key):
             raise ValueError("TLS certificate and key must be configured together")
         self.host = host
@@ -955,11 +995,16 @@ class WebXrNode:
         self._session_id = uuid.uuid4().hex
         event_mapper = OperatorEventMapper(long_press_ms=self.long_press_ms)
         event_mapper.reset()
-        grip_encoder = GripToggleEncoder(long_press_ms=self.long_press_ms)
+        grip_encoder = GripToggleEncoder(long_press_ms=self.long_press_ms, mode=self.grip_mode)
         monitor = FrameConsoleMonitor(interval_s=self.stats_interval_s)
         rtt_task = asyncio.create_task(self._probe_rtt(socket, monitor))
         self.bridge.set_browser(True, self._session_id)
-        logger.info("WebXR connected session=%s remote=%s", self._session_id, socket.remote_address)
+        logger.info(
+            "WebXR connected session=%s remote=%s grip_mode=%s",
+            self._session_id,
+            socket.remote_address,
+            self.grip_mode,
+        )
         error = ""
         try:
             async for payload in socket:
@@ -1074,6 +1119,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--long-press-ms", type=float, default=1000.0)
     parser.add_argument(
+        "--grip-mode",
+        choices=GRIP_MODES,
+        default="toggle",
+        help="toggle: long-press grip switches an arm on/off; hold: follow while held",
+    )
+    parser.add_argument(
         "--stats-interval-s",
         type=float,
         default=0.25,
@@ -1104,6 +1155,7 @@ def main() -> None:
         bridge=bridge,
         long_press_ms=args.long_press_ms,
         stats_interval_s=args.stats_interval_s,
+        grip_mode=args.grip_mode,
     )
     try:
         asyncio.run(node.serve_forever())

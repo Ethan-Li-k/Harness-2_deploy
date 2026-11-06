@@ -192,6 +192,10 @@ def load_disabled_cameras(config_path: str) -> tuple[str, ...]:
     return tuple(str(name) for name in disabled)
 
 
+# physrsi_real/config.json min_arm_distance_m.
+HOME_PATH_MIN_ARM_DISTANCE_M = 0.10
+
+
 def load_clearance(config_path: str) -> Any:
     """The EVA config's teleop clearance check (table height, arm distance), or None."""
     if not config_path:
@@ -203,9 +207,20 @@ def load_clearance(config_path: str) -> Any:
     value = cfg.get("collection", {}).get("teleop", {}).get("safety", {}).get("clearance")
     if not value:
         return None
+    import dataclasses
+
     from core.app.handlers.clearance import StationClearance
 
-    return StationClearance.from_config(value, GROUP_NAMES)
+    check = StationClearance.from_config(value, GROUP_NAMES)
+    # Teleop lets the grippers meet for handovers (x5_vr.py min_gripper_distance_m) and
+    # may use a smaller link distance; the automatic startup HOME moves with nobody
+    # steering, so its path keeps the PhysRSI distance for every key point pair.
+    if check is not None:
+        home = max(check.min_arm_distance_m, HOME_PATH_MIN_ARM_DISTANCE_M)
+        if check.min_gripper_distance_m is not None:
+            home = max(home, check.min_gripper_distance_m)
+        check = dataclasses.replace(check, min_arm_distance_m=home, min_gripper_distance_m=None)
+    return check
 
 
 def format_status(status: dict[str, str]) -> str:

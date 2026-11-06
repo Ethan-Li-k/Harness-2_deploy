@@ -362,4 +362,9 @@ def handle_teleop_operator_event(
                 else:
                     message = session.last_error or "Collection recording state did not change"
     session.last_error = "" if accepted else message
+    # VR buttons (A record, B ARM, X HOME) were not in eva.log, so a press that did not
+    # start a recording could not be told from no press at all.
+    (logger.info if accepted else logger.warning)(
+        "[OPERATOR] source=vr intent=%s accepted=%s: %s", event.intent, accepted, message
+    )
     acknowledge_teleop_event(runtime, event, accepted=accepted, message=message)

@@ -146,7 +146,10 @@ def test_tab_switch_clears_collection_replay(console):
     assert console.runtime.collection_replay_episode is None
 
 
-def test_tab_switch_away_from_collect_stops_armed_teleop():
+def test_tab_switch_away_from_collect_after_arm_off_stops_teleop():
+    """An explicit tab switch still stops a collection stream that is no longer armed;
+    while ARM is on the switch is refused (test_handler
+    test_console_cannot_leave_collect_while_arm_is_on)."""
     calls = []
 
     class _Transport:
@@ -160,7 +163,9 @@ def test_tab_switch_away_from_collect_stops_armed_teleop():
         replay_source=None,
         collection_replay_qpos=None,
         collection_replay_episode=None,
-        collection_teleop_active=True,
+        collection_teleop_active=False,
+        collection_teleop_armed=False,
+        console_ctx=None,
         transport=_Transport(),
         episode_logger=None,
         infer_strategy=None,
@@ -175,9 +180,25 @@ def test_tab_switch_away_from_collect_stops_armed_teleop():
 
     app.handle_command("web:tab_switch:manual", config, cast(RuntimeState, runtime), session)
 
-    assert calls == ["set_hil_relay_enabled:False", "stop_collection"]
     assert runtime.collection_teleop_active is False
     assert session.mode is SessionMode.SELECT
+
+
+def test_tab_switch_away_from_collect_is_refused_while_arm_is_on():
+    runtime = SimpleNamespace(
+        collection_teleop_active=True,
+        collection_teleop_armed=True,
+        console_ctx=SimpleNamespace(active_tab="manual"),  # the server set it already
+        web_phase="idle",
+    )
+    session = SessionState(mode=SessionMode.COLLECT, status=SessionStatus.READY)
+
+    app.handle_command("web:tab_switch:manual", ConfigDict(), cast(RuntimeState, runtime), session)
+
+    assert runtime.collection_teleop_active is True and runtime.collection_teleop_armed is True
+    assert runtime.console_ctx.active_tab == "collect"
+    assert session.mode is SessionMode.COLLECT and session.status is SessionStatus.READY
+    assert session.last_error == app.COLLECT_MODE_LOCKED_ERROR
 
 
 @pytest.mark.parametrize(

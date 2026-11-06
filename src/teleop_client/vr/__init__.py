@@ -9,8 +9,8 @@ from typing import Any, cast
 import numpy as np
 
 from teleop_client.base import TeleopClient, ToolFloor
-from teleop_client.vr.client import VrTeleopClient
-from teleop_client.vr.retarget import WORKSPACE_MODES
+from teleop_client.vr.client import HEADING_MODES, VrTeleopClient
+from teleop_client.vr.retarget import WORKSPACE_MODES, OneEuroConfig
 
 
 @dataclasses.dataclass(frozen=True)
@@ -20,6 +20,7 @@ class _VrClientConfig:
     input_timeout_s: float
     heartbeat_timeout_s: float
     arms: tuple[dict[str, object], ...]
+    heading: dict[str, object] = dataclasses.field(default_factory=dict)
 
 
 def _mapping(value: object, field: str) -> Mapping[str, object]:
@@ -55,6 +56,55 @@ def _filter_alpha(value: object, field: str) -> float:
     if not 0.0 < parsed <= 1.0:
         raise ValueError(f"{field} must be in (0, 1]")
     return parsed
+
+
+def _one_euro(value: object, field: str) -> dict[str, float] | None:
+    if value is None or (isinstance(value, Mapping) and not value):
+        return None
+    raw = _mapping(value, field)
+    known = {"min_cutoff_hz", "beta", "rotation_min_cutoff_hz", "rotation_beta", "d_cutoff_hz"}
+    unknown = set(raw) - known
+    if unknown:
+        raise ValueError(f"{field} has unknown keys {sorted(unknown)}")
+    parsed = {str(key): _finite(item, f"{field}.{key}") for key, item in raw.items()}
+    OneEuroConfig(**parsed)  # range checks
+    return parsed
+
+
+def _rotation_scale(value: object, field: str) -> float:
+    parsed = _finite(value, field)
+    if not 0.0 <= parsed <= 2.0:
+        raise ValueError(f"{field} must be in [0, 2]")
+    return parsed
+
+
+def _pivot(value: object, field: str) -> list[float] | None:
+    if value is None:
+        return None
+    try:
+        vector = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{field} must be a 3D vector") from error
+    if vector.shape != (3,) or not np.all(np.isfinite(vector)) or np.linalg.norm(vector) > 0.5:
+        raise ValueError(f"{field} must be a finite 3D vector shorter than 0.5 m")
+    return vector.tolist()
+
+
+def _heading(value: object, field: str) -> dict[str, object]:
+    if value is None:
+        return {}
+    raw = _mapping(value, field)
+    mode = str(raw.get("mode", "session"))
+    if mode not in HEADING_MODES:
+        raise ValueError(f"{field}.mode must be one of {list(HEADING_MODES)}")
+    average = _positive(raw.get("average_s", 1.0), f"{field}.average_s")
+    if average > 10.0:
+        raise ValueError(f"{field}.average_s must be <= 10")
+    return {
+        "mode": mode,
+        "offset_deg": _finite(raw.get("offset_deg", 0.0), f"{field}.offset_deg"),
+        "average_s": average,
+    }
 
 
 def _rotation(value: object, field: str) -> np.ndarray:
@@ -154,6 +204,9 @@ def _parse_client_config(
     # clamp mode: how far outside the box an engagement may anchor (then starts on it).
     shared_anchor_tolerance = config.get("workspace_anchor_tolerance_m", 0.0)
     shared_tool_floor = config.get("tool_floor")
+    shared_one_euro = config.get("one_euro")
+    shared_rotation_scale = config.get("rotation_scale", 1.0)
+    shared_pivot = config.get("pivot_offset_m")
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -207,6 +260,13 @@ def _parse_client_config(
                     raw.get("eef_filter_alpha", shared_filter_alpha),
                     f"{field}.eef_filter_alpha",
                 ),
+                "one_euro": _one_euro(raw.get("one_euro", shared_one_euro), f"{field}.one_euro"),
+                "rotation_scale": _rotation_scale(
+                    raw.get("rotation_scale", shared_rotation_scale), f"{field}.rotation_scale"
+                ),
+                "pivot_offset_m": _pivot(
+                    raw.get("pivot_offset_m", shared_pivot), f"{field}.pivot_offset_m"
+                ),
                 "gripper": _gripper(
                     {**shared_gripper, **arm_gripper},
                     f"{field}.gripper",
@@ -228,6 +288,7 @@ def _parse_client_config(
             "collection.teleop.client.heartbeat_timeout_s",
         ),
         arms=tuple(arms),
+        heading=_heading(config.get("heading"), "collection.teleop.client.heading"),
     )
 
 
@@ -253,6 +314,7 @@ def build_client(
         input_timeout_s=parsed.input_timeout_s,
         heartbeat_timeout_s=parsed.heartbeat_timeout_s,
         arms=parsed.arms,
+        heading=parsed.heading,
     )
 
 

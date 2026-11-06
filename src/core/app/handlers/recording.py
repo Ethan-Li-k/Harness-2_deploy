@@ -1162,6 +1162,34 @@ def collect_stop_teleop(config: ConfigDict, runtime: RuntimeState, session: Sess
     deactivate_teleop(config, runtime, session)
 
 
+def _ensure_collect_task(config: ConfigDict, session: SessionState) -> bool:
+    """A collection episode always carries a configured task (2026-11-06: recording from
+    the PICO A button without picking a task in the Console saved it as task "unset" in
+    a dataset named "unset"). With exactly one configured task it is selected here;
+    with several, the operator must pick one first."""
+    if session.selected_collect_task:
+        return True
+    tasks = [
+        (str(dataset), index, str(entry[0]))
+        for dataset, entries in (config.collection.get("tasks") or {}).items()
+        for index, entry in enumerate(entries)
+    ]
+    if len(tasks) != 1:
+        session.last_error = (
+            "Select a collection task in the Console first"
+            if tasks
+            else "No collection task is configured"
+        )
+        logger.warning("collect_start refused: %s", session.last_error)
+        return False
+    dataset, index, task = tasks[0]
+    session.selected_collect_task = task
+    session.selected_collect_set = dataset
+    session.selected_collect_task_index = index
+    logger.info("Collection task selected automatically (the only one): %s / %s", dataset, task)
+    return True
+
+
 def collect_start(config: ConfigDict, runtime: RuntimeState, session: SessionState) -> bool:
     """Begin one teleop collection episode. Backpressure: refuse to start when the
     async save queue is full so we never grow memory unbounded. Returns True when
@@ -1176,6 +1204,8 @@ def collect_start(config: ConfigDict, runtime: RuntimeState, session: SessionSta
     runtime.collection_replay_qpos = None
     runtime.collection_replay_episode = None
     if runtime.episode_logger.is_collection_enabled:
+        if not _ensure_collect_task(config, session):
+            return False
         if not activate_teleop(config, runtime, session):
             return False
         logger_obj = runtime.episode_logger

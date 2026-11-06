@@ -8,6 +8,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = REPO_ROOT / "examples" / "hardware" / "arx_x5" / "run_hardware.sh"
 ROBODOJO = REPO_ROOT / "robodojo" / "run_hardware.sh"
 FAKE = REPO_ROOT / "robodojo" / "start_stack.sh"
+START_REAL = REPO_ROOT / "robodojo" / "start_real.sh"
+STOP_REAL = REPO_ROOT / "robodojo" / "stop_real.sh"
+STOP_STACK = REPO_ROOT / "robodojo" / "stop_stack.sh"
 
 
 def _code_lines(path: Path) -> list[str]:
@@ -42,7 +45,8 @@ def test_robodojo_launcher_uses_station_settings() -> None:
     ):
         assert flag in script, flag
     assert "ref/repo/ARX5_beta" in script
-    assert 'read -r -p \'Type "yes" to continue: \'' in script
+    # User, 2026-11-06: no interactive confirmation; the warnings are information only.
+    assert "read -r" not in script and 'Type "yes"' not in script
 
 
 def test_robodojo_launcher_never_configures_can_or_moves_at_startup() -> None:
@@ -100,3 +104,38 @@ def test_webxr_token_is_passed_with_equals_since_it_may_start_with_a_dash() -> N
     text = FAKE.read_text()
     assert '--token="$(cat "$ROBODOJO_RUN_DIR/vr_token")"' in text
     assert '--token "' not in text
+
+
+def test_start_real_runs_the_hardware_launcher_in_its_own_session_and_never_the_sdk() -> None:
+    code = "\n".join(_code_lines(START_REAL))
+    assert "setsid python -c" in code and "signal.SIG_DFL" in code
+    assert 'bash "$ROBODOJO_DIR/run_hardware.sh"' in code  # every preflight check runs
+    assert 'preflight.py" wait-node "$HW_PID"' in code
+    assert code.index("wait-node") < code.index("start_stack.sh\" real") < code.index("connect_pico.sh")
+    for forbidden in ("bimanual", "eva-x5", "slcand", "sudo", "read -r", "kill -TERM", "kill -9"):
+        assert forbidden not in code, forbidden
+
+
+def test_stop_real_checks_home_before_stopping_and_stop_stack_never_touches_the_node() -> None:
+    code = "\n".join(_code_lines(STOP_REAL))
+    assert 'preflight.py" at-home "$HW_PID"' in code
+    assert code.index("at-home") < code.index('kill -INT -- "-$HW_PID"')
+    assert code.index('stop_stack.sh"\nsay') < code.index('kill -INT -- "-$HW_PID"')
+    assert "kill -TERM" not in code and "kill -9" not in code
+    assert "hardware" not in "\n".join(_code_lines(STOP_STACK)).replace("hardware node", "")
+
+
+def test_the_webxr_grip_mode_is_validated_and_passed_only_if_the_node_has_it() -> None:
+    text = FAKE.read_text()
+    assert 'GRIP_MODE="${GRIP_MODE:-hold}"' in text
+    assert text.index("GRIP_MODE must be hold or toggle") < text.index("start_service fake")
+    assert "grep -q -- '--grip-mode' examples/input_sources/vr_webxr/node.py" in text
+    assert '"${WEBXR_EXTRA[@]}"' in text
+
+
+def test_start_real_opens_the_console_in_firefox_after_eva_and_before_the_headset() -> None:
+    """User, 2026-11-06: backend first, then the front ends; the console in Firefox."""
+    code = "\n".join(_code_lines(START_REAL))
+    opened = code.index('setsid firefox --new-tab "$EVA_URL"')
+    assert code.index('start_stack.sh" real') < opened < code.index("connect_pico.sh")
+    assert "xdg-open" not in code

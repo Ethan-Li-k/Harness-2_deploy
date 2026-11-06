@@ -6,7 +6,10 @@ fingertip (``tool.length_m`` along ``tool.axis`` of ``tool_link``); here the two
 finger edges (``tool.half_span_m`` either side along ``tool.finger_axis``) are added.
 In the common station frame (z up) every key point must stay at or above
 ``min_z_m``, and every pair of points of different arms at least
-``min_arm_distance_m`` apart. As in PhysRSI, a command may not make any violation
+``min_arm_distance_m`` apart, except that a pair of two gripper points (fingertip and
+finger edges of both arms) needs only ``min_gripper_distance_m`` (default: the same),
+so grippers may meet for a handover while links stay apart from everything (2026-11-06:
+the left wrist link5 pressed into the right fingers). As in PhysRSI, a command may not make any violation
 worse than it is now (measured), beyond a fixed ``_TOLERANCE_M`` that does not
 accumulate from tick to tick; an arm already inside a band may move out of it.
 
@@ -77,6 +80,8 @@ class StationClearance:
     station_from_base: tuple[np.ndarray, ...]  # per arm, 4x4
     min_z_m: float
     min_arm_distance_m: float
+    # Pairs of two gripper points (tip and finger edges); None = min_arm_distance_m.
+    min_gripper_distance_m: float | None = None
 
     @classmethod
     def from_config(cls, value: object, arm_names: Sequence[str]) -> StationClearance | None:
@@ -121,7 +126,23 @@ class StationClearance:
             min_arm_distance_m=_number(
                 value.get("min_arm_distance_m", 0.0), f"{field}.min_arm_distance_m", minimum=0.0
             ),
+            min_gripper_distance_m=(
+                None
+                if value.get("min_gripper_distance_m") is None
+                else _number(
+                    value["min_gripper_distance_m"], f"{field}.min_gripper_distance_m", minimum=0.0
+                )
+            ),
         )
+
+    def pair_limits(self) -> np.ndarray:
+        """[k, k] minimum distance per key point pair (left point, right point). The last
+        three key points of an arm are its gripper points (tip and the two finger edges)."""
+        count = len(self.links) + 3
+        limits = np.full((count, count), self.min_arm_distance_m)
+        gripper = self.min_arm_distance_m if self.min_gripper_distance_m is None else self.min_gripper_distance_m
+        limits[-3:, -3:] = gripper
+        return limits
 
     def arm_points(self, solver: Any, arm_index: int, qpos: np.ndarray) -> np.ndarray:
         """Key points [k, 3] of one arm in the station frame, for a full qpos."""
@@ -215,12 +236,26 @@ class StationClearance:
                     f"a key point would be {float(np.max(low)):.4f} m below the table clearance "
                     f"(z >= {self.min_z_m:.3f} m)"
                 )
-        if len(paths) != 2 or self.min_arm_distance_m <= 0.0:
+        if len(paths) != 2 or float(np.max(self.pair_limits())) <= 0.0:
             return sorted(found.items())
         now = [path[:1] for path in paths]
         ends = [path[-1] for path in paths]
         shortfall_now = self._shortfall(now[0], now[1])  # [k0, k1]
-        per_pair = np.maximum(shortfall_now, _TOLERANCE_M)
+        # The baseline for new commands: the arms now, with an arm that is not given a new
+        # command (held on its last command, or fixed) on its own path to that command.
+        # That path was judged on its own above (worst depth), so it is not charged to the
+        # other arm. Before (2026-11-06, 00:12): a held arm resting a few mrad short of its
+        # last command, on the side of the other arm, made every command of that other arm
+        # "closer" — pulling straight back out included — and both arms stayed held for a
+        # minute 9.6 cm apart. Moving toward that held path still fails: the baseline is
+        # the distance to it from where the arm is now, so it cannot shrink tick by tick.
+        standing = [now[index] if index in new_commands else paths[index] for index in arms]
+        baseline = (
+            self._shortfall(standing[0], standing[1])
+            if new_commands and len(new_commands) < len(paths)
+            else shortfall_now
+        )
+        per_pair = np.maximum(np.maximum(shortfall_now, baseline), _TOLERANCE_M)
         worst_now = float(np.max(shortfall_now))
         end_allowed = np.minimum(per_pair, np.maximum(self._close(last[0], last[1]), _TOLERANCE_M))
 
@@ -239,6 +274,8 @@ class StationClearance:
             )
             alone = [i for i in free if worse(*alone_cases[i], i in new_commands)]
             message = f"the arms would come closer than {self.min_arm_distance_m:.2f} m"
+            if self.min_gripper_distance_m is not None:
+                message += f" (gripper to gripper {self.min_gripper_distance_m:.2f} m)"
             for index in alone or new_commands or free:
                 found.setdefault(index, message)
         return sorted(found.items())
@@ -246,13 +283,14 @@ class StationClearance:
     def _close(self, first: np.ndarray, second: np.ndarray) -> np.ndarray:
         """[k0, k1]: how far each key point pair of two poses [k, 3] is inside the band."""
         gap = np.linalg.norm(first[:, None, :] - second[None, :, :], axis=-1)
-        return np.maximum(0.0, self.min_arm_distance_m - gap)
+        return np.maximum(0.0, self.pair_limits() - gap)
 
     def _shortfall(self, first: np.ndarray, second: np.ndarray) -> np.ndarray:
         """[k0, k1]: how far each key point pair gets inside the arm distance, over the
         two piecewise-linear paths [s0, k0, 3] and [s1, k1, 3] (any timing)."""
-        gap = _path_gap(first, second, self.min_arm_distance_m)
-        return np.maximum(0.0, self.min_arm_distance_m - gap)
+        limits = self.pair_limits()
+        gap = _path_gap(first, second, float(np.max(limits)))
+        return np.maximum(0.0, limits - gap)
 
 
 def _segments(path: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

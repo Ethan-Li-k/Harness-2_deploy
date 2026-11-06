@@ -576,13 +576,9 @@ def test_select_mode_stops_teleop_but_keeps_input_worker(monkeypatch) -> None:
     assert runtime.transport.stopped == 1
 
 
-@pytest.mark.parametrize(
-    ("entrypoint", "stop_module"),
-    [
-        ("select_mode", control),
-        ("tab_switch", app_run),
-    ],
-)
+# Only the select_mode function itself: the console select_mode/tab_switch commands are
+# refused while ARM is on (run.py _refuse_leaving_collect, tested below).
+@pytest.mark.parametrize(("entrypoint", "stop_module"), [("select_mode", control)])
 @pytest.mark.parametrize("message", ["capture stop failed", "episode finalize failed"])
 def test_collection_exit_deactivates_when_collection_stop_raises(
     monkeypatch,
@@ -621,7 +617,6 @@ def test_collection_exit_deactivates_when_collection_stop_raises(
     ("command", "reset_message"),
     [
         ("web:collect_arm:off", "ARM OFF must not reset robot"),
-        ("web:tab_switch:manual", "tab switch must not reset robot"),
     ],
 )
 def test_collection_exit_saves_and_stops_teleop_without_robot_reset(
@@ -1927,3 +1922,59 @@ def test_a_raising_log_handler_never_loses_a_published_action(monkeypatch) -> No
     published = teleop.step_teleop(_config(), runtime, _session(), now=1.0)
     assert published is not None and len(runtime.transport.published) == 1
     assert "right_arm held" in state.last_fault
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["web:select_mode:sim", "web:select_mode:manual", "web:tab_switch:manual", "web:tab_switch:debug"],
+)
+def test_console_cannot_leave_collect_while_arm_is_on(monkeypatch, command: str) -> None:
+    """2026-11-06 17:19:28: a console reload pushed select_mode sim mid-teleop, which
+    stopped teleop and left the ARM flag on (HOME then refused). Leaving COLLECT from
+    the console is refused while ARM is on; nothing changes."""
+    runtime = _runtime(_Client([]))
+    session = _session()
+    session.status = SessionStatus.RUNNING
+    calls: list[str] = []
+    monkeypatch.setattr(app_run, "collect_stop", lambda *_args: calls.append("save"))
+    monkeypatch.setattr(app_run, "collect_stop_teleop", lambda *_args: calls.append("stop"))
+    monkeypatch.setattr(control, "collect_stop", lambda *_args: calls.append("save"))
+    monkeypatch.setattr(control, "collect_stop_teleop", lambda *_args: calls.append("stop"))
+
+    app_run.handle_command(command, _config(), runtime, session)
+
+    assert calls == []
+    assert runtime.collection_teleop_armed is True
+    assert runtime.collection_teleop_active is True
+    assert runtime.teleop_execution.active is True
+    assert session.mode is SessionMode.COLLECT
+    assert session.status is SessionStatus.RUNNING
+    assert session.last_error == app_run.COLLECT_MODE_LOCKED_ERROR
+
+
+def test_console_mode_switch_works_after_arm_off(monkeypatch) -> None:
+    runtime = _runtime(_Client([]))
+    session = _session()
+
+    def stop(*_args) -> None:
+        runtime.collection_teleop_active = False
+        runtime.teleop_execution.active = False
+
+    monkeypatch.setattr(app_run, "collect_stop_teleop", stop)
+    app_run.handle_command("web:select_mode:sim", _config(), runtime, session)
+    assert session.mode is SessionMode.COLLECT  # refused while ARM on
+
+    app_run.handle_command("web:collect_arm:off", _config(), runtime, session)
+    assert runtime.collection_teleop_armed is False and session.mode is SessionMode.SELECT
+    app_run.handle_command("web:select_mode:sim", _config(), runtime, session)
+    assert session.mode is SessionMode.SIM
+    assert session.last_error == ""
+
+
+def test_console_may_reselect_collect_while_arm_is_on() -> None:
+    runtime = _runtime(_Client([]))
+    session = _session()
+    app_run.handle_command("web:select_mode:collect", _config(), runtime, session)
+    assert session.mode is SessionMode.COLLECT
+    assert runtime.collection_teleop_active is True
+    assert session.last_error == ""

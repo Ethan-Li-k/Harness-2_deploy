@@ -100,6 +100,30 @@ class SingleArm:
         gripper = self._arm._ctrl.gripper
         return str(gripper.decode_error(gripper.feedback.error))
 
+    def motor_temperatures(self) -> list[dict[str, Any]]:
+        """Cached feedback of the six joint motors and the gripper motor; sends nothing on
+        CAN. The fields Robodojo physrsi_real/hardware.py ``temperatures()`` reads:
+        ``timestamp`` is the SDK's time.time() stamp of the motor's last feedback."""
+        ctrl = self._arm._ctrl
+        motors = list(ctrl.motors)
+        if len(motors) != 6 or ctrl.gripper is None:
+            raise RuntimeError("SDK must provide six joint motors and a gripper motor")
+        rows = []
+        for motor in [*motors, ctrl.gripper]:
+            feedback = motor.feedback
+            error = int(feedback.error)
+            rows.append(
+                {
+                    "motor_id": int(feedback.motor_id),
+                    "temperature_c": float(feedback.temperature),
+                    "rotor_c": float(feedback.temp_rotor),
+                    "timestamp": float(feedback.ts),
+                    "error": error,
+                    "error_name": str(motor.decode_error(error)) if error else "",
+                }
+            )
+        return rows
+
     def get_gripper_pos(self) -> float:
         return float(self._arm.get_gripper_pos())
 
