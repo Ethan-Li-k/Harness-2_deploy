@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from teleop_client.base import ToolFloor
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,6 +79,11 @@ _PITCH_MODES = ("roll_pitch", "roll_pitch_yaw")
 # so the executed fingers can sit a fraction of a mm off it; this keeps the target that
 # far above the floor instead of being held at the clearance line tick after tick.
 _ROLL_FLOOR_MARGIN_M = 0.002
+
+
+def _soft_deadband(angle: float, deadband: float) -> float:
+    """0 inside +-deadband, then continuous (angle minus the deadband)."""
+    return float(np.sign(angle) * max(0.0, abs(angle) - deadband))
 
 
 def twist_angle(rotation: np.ndarray, axis: np.ndarray) -> float:
@@ -289,6 +297,11 @@ class ArmRetargeter:
         yaw_controller_axis: np.ndarray | None = None,
         yaw_sign: float = 1.0,
         yaw_scale: float = 1.0,
+        coupling_deadband_deg: float = 0.0,
+        roll_coupling: float = 0.0,
+        hand_pivot_offset_m: np.ndarray | None = None,
+        yaw_pivot_offset_m: np.ndarray | None = None,
+        label: str = "",
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
         if rotation.shape != (3, 3):
@@ -360,6 +373,38 @@ class ArmRetargeter:
             raise ValueError("yaw_scale must be in [0, 2]")
         self._yaw_sign, self._yaw_scale = float(yaw_sign), float(yaw_scale)
         self._yaw_axis: np.ndarray | None = None  # in the arm base, fixed per engagement
+        # Roll leaking into pitch/yaw (2026-11-06: a hand roll also turned J5): the real
+        # wrist roll axis is not exactly the grip -Z, so a roll decomposes partly into
+        # pitch/yaw. Pitch and yaw pass through a soft deadband of
+        # coupling_deadband_deg + roll_coupling x |roll| (a pure pitch/yaw only sees the
+        # small fixed part).
+        if not (np.isfinite(coupling_deadband_deg) and 0.0 <= coupling_deadband_deg <= 30.0):
+            raise ValueError("coupling_deadband_deg must be in [0, 30]")
+        if not (np.isfinite(roll_coupling) and 0.0 <= roll_coupling <= 1.0):
+            raise ValueError("roll_coupling must be in [0, 1]")
+        self._coupling_deadband = float(np.radians(coupling_deadband_deg))
+        self._roll_coupling = float(roll_coupling)
+        # The point of the hand (controller frame, m) whose motion is the position input:
+        # e.g. the wrist, so turning the hand about the wrist does not also move the arm
+        # (2026-11-06: a hand yaw dragged J1 along). [0, 0, 0] = the grip origin.
+        hand = np.zeros(3) if hand_pivot_offset_m is None else np.asarray(hand_pivot_offset_m, dtype=np.float64)
+        if hand.shape != (3,) or not np.all(np.isfinite(hand)) or np.linalg.norm(hand) > 0.3:
+            raise ValueError("hand_pivot_offset_m must be a finite 3D vector shorter than 0.3 m")
+        self._hand_pivot = hand
+        # roll_pitch_yaw: the point (link6 frame) the yaw turns about; None = pivot_offset.
+        # The X5's J5 axis is ~16 cm from the fingertip, so a yaw about the fingertip needs
+        # the wrist swung on that radius by J1 (0.4 rad yaw: J5 37 deg, J1 16 deg); about
+        # the J6 origin it is J5 (26 deg) with J1 3 deg, the fingertip swinging like a hand.
+        if yaw_pivot_offset_m is None:
+            self._yaw_pivot = None
+        else:
+            yaw_pivot = np.asarray(yaw_pivot_offset_m, dtype=np.float64)
+            if yaw_pivot.shape != (3,) or not np.all(np.isfinite(yaw_pivot)) or np.linalg.norm(yaw_pivot) > 0.5:
+                raise ValueError("yaw_pivot_offset_m must be a finite 3D vector shorter than 0.5 m")
+            self._yaw_pivot = yaw_pivot
+        self._label = label or "arm"
+        self._last_diag_at: float | None = None
+        self._diag = ""
         self._engaged_rotation: np.ndarray | None = None
         self._roll = 0.0
         self._pitch_axis: np.ndarray | None = None  # in the arm base, fixed per engagement
@@ -452,7 +497,12 @@ class ArmRetargeter:
             return ArmRetargetStatus(target.astype(np.float32), latched=False, active=False)
         if not controller.valid or controller.pose is None:
             raise ValueError(f"VR {controller.hand} controller is not tracked")
-        return self._retarget(controller, measured, gripper, rebase=rebase, dt=dt)
+        status = self._retarget(controller, measured, gripper, rebase=rebase, dt=dt)
+        if self._diag and now is not None and (self._last_diag_at is None or now - self._last_diag_at >= 1.0):
+            # Calibration aid: how the hand rotation decomposes (eva.log).
+            logger.info("VR %s %s", self._label, self._diag)
+            self._last_diag_at = float(now)
+        return status
 
     def _floor_z(self, rotation: np.ndarray, measured: np.ndarray) -> float:
         """Lowest link6 origin height for ``rotation``. Roll modes: EVA sets J6 itself, so
@@ -523,8 +573,8 @@ class ArmRetargeter:
         dt: float | None = None,
     ) -> ArmRetargetStatus:
         assert controller.pose is not None
-        position_xr = np.asarray(controller.pose.position, dtype=np.float64)
         rotation_xr = Rotation.from_quat(controller.pose.orientation_xyzw).as_matrix()
+        position_xr = np.asarray(controller.pose.position, dtype=np.float64) + rotation_xr @ self._hand_pivot
         latched = not self._grip_engaged or rebase or self._home_eef is None
         if latched:
             # A failed anchor raises before any state changes: the next tick retries.
@@ -549,6 +599,7 @@ class ArmRetargeter:
         self._grip_engaged = True
         base_from_xr, scale, pivot = self._base_from_xr, self._position_scale, self._pivot
         home_rotation = self._matrix(self._home_eef[3:7])
+        yaw_noyaw: np.ndarray | None = None
         if self._rotation_mode in _ROLL_MODES:
             assert self._engaged_rotation is not None
             # The hand rotation since the engagement in the controller's own frame; its
@@ -565,16 +616,28 @@ class ArmRetargeter:
                 # the controller's +Y is the yaw (ignored in roll_pitch).
                 swing = local @ Rotation.from_rotvec(twist * self._roll_controller_axis).as_matrix().T
                 raw_pitch = twist_angle(swing, self._pitch_controller_axis)
-                pitch = self._pitch_sign * self._pitch_scale * raw_pitch
+                deadband = self._coupling_deadband + self._roll_coupling * min(abs(self._roll), np.pi)
+                pitch = self._pitch_sign * self._pitch_scale * _soft_deadband(raw_pitch, deadband)
                 if self._pitch_axis is None:
                     self._pitch_axis = self._tool_pitch_axis(home_rotation)
+                raw_yaw = yaw = 0.0
+                noyaw_rotation = None
                 if self._rotation_mode == "roll_pitch_yaw":
                     rest = swing @ Rotation.from_rotvec(raw_pitch * self._pitch_controller_axis).as_matrix().T
-                    yaw = self._yaw_sign * self._yaw_scale * twist_angle(rest, self._yaw_controller_axis)
+                    raw_yaw = twist_angle(rest, self._yaw_controller_axis)
+                    yaw = self._yaw_sign * self._yaw_scale * _soft_deadband(raw_yaw, deadband)
                     if self._yaw_axis is None:
                         self._yaw_axis = self._tool_yaw_axis(home_rotation, self._pitch_axis)
+                    noyaw_rotation = Rotation.from_rotvec(pitch * self._pitch_axis).as_matrix() @ target_rotation
                     target_rotation = Rotation.from_rotvec(yaw * self._yaw_axis).as_matrix() @ target_rotation
                 target_rotation = Rotation.from_rotvec(pitch * self._pitch_axis).as_matrix() @ target_rotation
+                yaw_noyaw = noyaw_rotation
+                moved = 1000.0 * float(np.linalg.norm(self._accumulated_position))
+                self._diag = (
+                    f"hand since grip: roll {np.degrees(self._roll):+.1f} pitch {np.degrees(raw_pitch):+.1f} "
+                    f"yaw {np.degrees(raw_yaw):+.1f} deg (applied pitch {np.degrees(pitch):+.1f} "
+                    f"yaw {np.degrees(yaw):+.1f}), moved {moved:.0f} mm"
+                )
         else:
             hand_rotation = self._accumulated_rotation
             if self._rotation_scale != 1.0:
@@ -586,13 +649,22 @@ class ArmRetargeter:
         home_pivot = self._home_eef[:3] + home_rotation @ pivot
         pivot_target = home_pivot + scale * (base_from_xr @ self._accumulated_position)
         target_position = pivot_target - target_rotation @ pivot
+        if yaw_noyaw is not None and self._yaw_pivot is not None:
+            # The yaw turns about yaw_pivot instead of the pivot: place link6 as if the
+            # gripper first took its no-yaw pose about the pivot, then yawed about that point.
+            target_position = (
+                pivot_target - yaw_noyaw @ pivot + yaw_noyaw @ self._yaw_pivot
+                - target_rotation @ self._yaw_pivot
+            )
 
         def drop_excess(link_position: np.ndarray) -> None:
             # Stop on a box face / the floor and drop the hand motion beyond it, so
             # reversing moves the arm back at once instead of first retracing the excess.
-            self._accumulated_position = base_from_xr.T @ (
-                (link_position + target_rotation @ pivot - home_pivot) / scale
-            )
+            if yaw_noyaw is not None and self._yaw_pivot is not None:
+                reached = link_position + yaw_noyaw @ pivot - yaw_noyaw @ self._yaw_pivot + target_rotation @ self._yaw_pivot
+            else:
+                reached = link_position + target_rotation @ pivot
+            self._accumulated_position = base_from_xr.T @ ((reached - home_pivot) / scale)
 
         if self._workspace is not None and not self._workspace.contains(target_position):
             if self._workspace_mode != "clamp":

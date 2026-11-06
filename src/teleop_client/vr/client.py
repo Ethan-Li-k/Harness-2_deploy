@@ -359,6 +359,19 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
             ),
             yaw_sign=float(cast(float, value.get("yaw_sign", 1.0))),
             yaw_scale=float(cast(float, value.get("yaw_scale", 1.0))),
+            coupling_deadband_deg=float(cast(float, value.get("coupling_deadband_deg", 0.0))),
+            roll_coupling=float(cast(float, value.get("roll_coupling", 0.0))),
+            hand_pivot_offset_m=(
+                None
+                if value.get("hand_pivot_offset_m") is None
+                else np.asarray(value.get("hand_pivot_offset_m"), dtype=np.float64)
+            ),
+            yaw_pivot_offset_m=(
+                None
+                if value.get("yaw_pivot_offset_m") is None
+                else np.asarray(value.get("yaw_pivot_offset_m"), dtype=np.float64)
+            ),
+            label=f"{hand}",
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
             anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),

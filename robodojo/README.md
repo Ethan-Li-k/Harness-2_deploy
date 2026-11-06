@@ -111,7 +111,10 @@ bash robodojo/stop_real.sh           # 停止:先在 EVA 里 HOME;不在零位�
 | `roll_sign` | 1.0 | 滚转方向反了改成 -1.0 |
 | `pitch_sign` / `pitch_scale` | 1.0 / 1.0 | 俯仰方向反了改成 -1.0;手俯仰 : 夹爪俯仰(0~2)。折叠零位附近 J2/J3 在下限,向上抬时 J6 原点会被带走约 3 cm,先把臂伸出来再抬 |
 | `yaw_sign` / `yaw_scale` | 1.0 / 1.0 | 偏航方向反了改成 -1.0;手偏航 : 夹爪偏航(0~2)。偏航 0.4 rad 时 J5 约 26°、J1 约 3° 配合,J6 不动 |
-| `pivot_offset_m` | [0, 0, 0] | 跟踪点:J6 原点(link6 原点,在 J6 轴上);[0.12, 0, 0] = 指尖附近 |
+| `pivot_offset_m` | [0.13, 0, 0] | 指尖为原点:位置跟随指尖,俯仰绕指尖(指尖在 J6 轴上,滚转仍只转 J6);[0,0,0] = J6 原点 |
+| `yaw_pivot_offset_m` | [0, 0, 0] | 偏航的转动中心:J6 原点 = 主要靠 J5(0.4 rad 时 J5 24°、J1 3°,指尖像手一样跟着摆);[0.13,0,0] = 绕指尖(J5 37°、J1 16°) |
+| `coupling_deadband_deg` / `roll_coupling` | 2 / 0.5 | 滚转串到俯仰/偏航的抑制:软死区 = 2° + 0.5×|滚转角|。滚转时 J5 还动就加大 roll_coupling |
+| `hand_pivot_offset_m` | [0, 0, 0] | 手上作为位置输入的点(手柄坐标系),设成手腕可避免转手时手臂平移;按 eva.log 的 "VR ... moved N mm" 标定 |
 | `heading.mode` | headset | 每次重新握住时以头显朝向为"前方";session = 旧行为(进入 MR 时的朝向) |
 | `heading.offset_deg` | 0 | 前方方向人工微调(+ 向左) |
 | `one_euro.min_cutoff_hz` | 1.5 | 静止/慢速时的平滑,越小越稳 |

@@ -90,6 +90,13 @@ def _pivot(value: object, field: str) -> list[float] | None:
     return vector.tolist()
 
 
+def _bounded(value: object, field: str, low: float, high: float) -> float:
+    parsed = _finite(value, field)
+    if not low <= parsed <= high:
+        raise ValueError(f"{field} must be in [{low}, {high}]")
+    return parsed
+
+
 def _rotation_mode(value: object, field: str) -> str:
     mode = str(value)
     if mode not in ROTATION_MODES:
@@ -243,6 +250,10 @@ def _parse_client_config(
     shared_yaw_axis = config.get("yaw_controller_axis")
     shared_yaw_sign = config.get("yaw_sign", 1.0)
     shared_yaw_scale = config.get("yaw_scale", 1.0)
+    shared_deadband = config.get("coupling_deadband_deg", 0.0)
+    shared_roll_coupling = config.get("roll_coupling", 0.0)
+    shared_hand_pivot = config.get("hand_pivot_offset_m")
+    shared_yaw_pivot = config.get("yaw_pivot_offset_m")
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -324,6 +335,16 @@ def _parse_client_config(
                 ),
                 "yaw_sign": _roll_sign(raw.get("yaw_sign", shared_yaw_sign), f"{field}.yaw_sign"),
                 "yaw_scale": _rotation_scale(raw.get("yaw_scale", shared_yaw_scale), f"{field}.yaw_scale"),
+                "coupling_deadband_deg": _bounded(
+                    raw.get("coupling_deadband_deg", shared_deadband), f"{field}.coupling_deadband_deg", 0.0, 30.0
+                ),
+                "roll_coupling": _bounded(raw.get("roll_coupling", shared_roll_coupling), f"{field}.roll_coupling", 0.0, 1.0),
+                "hand_pivot_offset_m": _pivot(
+                    raw.get("hand_pivot_offset_m", shared_hand_pivot), f"{field}.hand_pivot_offset_m"
+                ),
+                "yaw_pivot_offset_m": _pivot(
+                    raw.get("yaw_pivot_offset_m", shared_yaw_pivot), f"{field}.yaw_pivot_offset_m"
+                ),
                 "pitch_scale": _rotation_scale(
                     raw.get("pitch_scale", shared_pitch_scale), f"{field}.pitch_scale"
                 ),
