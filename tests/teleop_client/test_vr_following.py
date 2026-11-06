@@ -222,7 +222,9 @@ def test_robodojo_config_enables_the_following_options() -> None:
     assert client.heading.mode == "headset"
     # 2026-11-06: the tracked point is the J6 origin (link6 origin), roll-only rotation.
     assert list(client.pivot_offset_m) == [0.0, 0.0, 0.0]
-    assert client.rotation_mode == "roll_only" and client.roll_sign == 1.0
+    assert client.rotation_mode == "roll_pitch" and client.roll_sign == 1.0
+    assert client.pitch_sign == 1.0 and client.pitch_scale == 1.0
+    assert list(client.pitch_controller_axis) == [1.0, 0.0, 0.0]
     assert list(client.roll_tool_axis) == [1.0, 0.0, 0.0]
     assert client.one_euro.min_cutoff_hz > 0 and client.rotation_scale == 1.0
 
@@ -298,3 +300,83 @@ def test_roll_only_end_to_end_j6_is_the_roll_and_j1_j5_the_position() -> None:
     assert np.abs(moved[7:12] - rolled[7:12]).max() > 0.05  # J1-J5 follow the position
     assert abs(moved[7] - rolled[7]) > 0.02  # J1 among them
     assert moved[12] == pytest.approx(rolled[12], abs=0.01)  # J6 keeps the roll
+
+
+def _tool_direction(target) -> np.ndarray:
+    return _rotation(target).apply([1.0, 0.0, 0.0])
+
+
+def test_roll_pitch_tilts_the_tool_axis_by_the_hand_pitch_and_keeps_the_roll() -> None:
+    """2026-11-06: pitch (about the controller's +X) tilts the tool axis up/down about a
+    horizontal axis fixed at the engagement; roll stays J6's; yaw is ignored."""
+    for pitch in (0.4, -0.4):
+        arm = _retargeter(rotation_mode="roll_pitch")
+        arm.update(_controller([0, 1, 0]), HOME)  # tool axis = base +x, horizontal
+        status = arm.update(_controller([0, 1, 0], rotvec=_turned([1, 0, 0], pitch)), HOME)
+        d = _tool_direction(status.target_eef)
+        assert np.degrees(np.arcsin(d[2])) == pytest.approx(np.degrees(pitch), abs=0.01)
+        assert abs(d[1]) < 1e-6  # tilted straight up/down, no sideways swing
+        assert status.tool_roll == pytest.approx(0.0, abs=1e-6)
+        np.testing.assert_allclose(status.target_eef[:3], HOME[:3], atol=1e-6)
+    # Roll then pitch: the roll is still the J6 roll, the pitch still the tilt.
+    arm = _retargeter(rotation_mode="roll_pitch")
+    arm.update(_controller([0, 1, 0]), HOME)
+    both = Rotation.from_rotvec(_turned([0, 0, -1], 0.3)) * Rotation.from_rotvec(_turned([1, 0, 0], 0.4))
+    status = arm.update(_controller([0, 1, 0], rotvec=both.as_rotvec()), HOME)
+    assert status.tool_roll == pytest.approx(0.3, abs=0.02)
+    assert np.arcsin(_tool_direction(status.target_eef)[2]) == pytest.approx(0.4, abs=0.03)
+    # Yaw is ignored.
+    arm = _retargeter(rotation_mode="roll_pitch")
+    arm.update(_controller([0, 1, 0]), HOME)
+    target = arm.update(_controller([0, 1, 0], rotvec=_turned([0, 1, 0], 0.5)), HOME).target_eef
+    assert _rotation(target).magnitude() < 1e-6
+    # pitch_sign / pitch_scale.
+    arm = _retargeter(rotation_mode="roll_pitch", pitch_sign=-1.0, pitch_scale=0.5)
+    arm.update(_controller([0, 1, 0]), HOME)
+    target = arm.update(_controller([0, 1, 0], rotvec=_turned([1, 0, 0], 0.4)), HOME).target_eef
+    assert np.arcsin(_tool_direction(target)[2]) == pytest.approx(-0.2, abs=1e-5)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("pitch", [0.4, -0.4], ids=["up", "down"])
+def test_roll_pitch_end_to_end_is_mainly_j4(side, pitch) -> None:
+    """Through EVA on the real config, from a working pose: a 0.4 rad hand pitch tilts the
+    tool axis 0.4 rad, J4 turns most, J1-J3 keep the J6 origin, J5 and J6 stay."""
+    import logging
+
+    from core.app.handlers import teleop
+    from tests.teleop_client import test_robodojo_teleop_loop as loop_
+    from tests.teleop_client.test_robodojo_station import UPSTREAM_WS_FROM_XR
+
+    config, runtime, hand = loop_._make_loop(REAL_CFG)
+    loop_._restart(runtime, hand, side)
+    index = 0 if side == "left" else 1
+    joints = slice(0, 6) if side == "left" else slice(7, 13)
+
+    def pose():
+        eef = teleop.forward_canonical_eef(config, runtime, runtime.transport.q).reshape(-1)
+        return eef[index * 8 : index * 8 + 8].astype(float)
+
+    logging.disable(logging.WARNING)
+    try:
+        reach = UPSTREAM_WS_FROM_XR.T @ np.asarray([0.12, 0.0, 0.10])  # off the folded HOME
+        loop_._run(config, runtime, hand, 2.5, lambda f: hand.position.__setitem__(side, reach * min(1.0, f * 1.5)))
+        hand.engaged[side] = False
+        loop_._run(config, runtime, hand, 0.3, lambda f: None)
+        hand.engaged[side] = True
+        loop_._run(config, runtime, hand, 0.3, lambda f: None)
+        q0, p0 = runtime.transport.q.astype(float).copy(), pose()
+
+        def tilt(fraction):
+            hand.rotation[side] = Rotation.from_rotvec([pitch * min(1.0, fraction * 1.5), 0, 0])
+
+        loop_._run(config, runtime, hand, 2.5, tilt)
+        q1, p1 = runtime.transport.q.astype(float), pose()
+    finally:
+        logging.disable(logging.NOTSET)
+    dq = (q1 - q0)[joints]
+    elevation = np.arcsin(_tool_direction(p1)[2]) - np.arcsin(_tool_direction(p0)[2])
+    assert elevation == pytest.approx(pitch, abs=0.02)
+    assert int(np.argmax(np.abs(dq))) == 3 and abs(dq[3]) >= abs(pitch)  # J4 leads
+    assert abs(dq[4]) < 0.01 and abs(dq[5]) < 0.01  # J5, J6 stay
+    assert np.linalg.norm(p1[:3] - p0[:3]) < 0.005  # J1-J3 keep the J6 origin

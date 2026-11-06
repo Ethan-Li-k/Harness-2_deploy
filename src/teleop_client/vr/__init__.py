@@ -237,6 +237,9 @@ def _parse_client_config(
     shared_roll_controller_axis = config.get("roll_controller_axis")
     shared_roll_tool_axis = config.get("roll_tool_axis")
     shared_roll_sign = config.get("roll_sign", 1.0)
+    shared_pitch_axis = config.get("pitch_controller_axis")
+    shared_pitch_sign = config.get("pitch_sign", 1.0)
+    shared_pitch_scale = config.get("pitch_scale", 1.0)
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -308,6 +311,14 @@ def _parse_client_config(
                     raw.get("roll_tool_axis", shared_roll_tool_axis), f"{field}.roll_tool_axis"
                 ),
                 "roll_sign": _roll_sign(raw.get("roll_sign", shared_roll_sign), f"{field}.roll_sign"),
+                "pitch_controller_axis": _axis(
+                    raw.get("pitch_controller_axis", shared_pitch_axis),
+                    f"{field}.pitch_controller_axis",
+                ),
+                "pitch_sign": _roll_sign(raw.get("pitch_sign", shared_pitch_sign), f"{field}.pitch_sign"),
+                "pitch_scale": _rotation_scale(
+                    raw.get("pitch_scale", shared_pitch_scale), f"{field}.pitch_scale"
+                ),
                 "gripper": _gripper(
                     {**shared_gripper, **arm_gripper},
                     f"{field}.gripper",

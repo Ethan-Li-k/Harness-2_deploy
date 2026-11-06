@@ -571,9 +571,14 @@ class ArxX5DualArm:
         if currents is not None:
             self._guard_overload(group_name, arm, arm_qpos.astype(np.float64), currents)
         self._check_temperatures(group_name, arm)
-        # The seventh EVA state dimension is the normalized gripper position.
+        # The seventh EVA state dimension is the normalized gripper position: the measured
+        # one (2026-11-06: it was the cached command, so the recorded state echoed the
+        # action; the delivery spec rejects that). The cached value only if unreadable.
         cached = self._cached_group_qpos(group_name)
-        return np.concatenate([arm_qpos, [cached[GRIPPER_INDEX]]], axis=0).astype(np.float32)
+        gripper_state = float(cached[GRIPPER_INDEX])
+        if positions.shape[0] > ARM_DOF and np.isfinite(positions[ARM_DOF]):
+            gripper_state = self._gripper_pos_to_scalar(float(positions[ARM_DOF]))
+        return np.concatenate([arm_qpos, [gripper_state]], axis=0).astype(np.float32)
 
     def _read_group_currents(self, group_name: str, arm: Any) -> np.ndarray | None:
         try:

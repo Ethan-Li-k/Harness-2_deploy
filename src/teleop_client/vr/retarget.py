@@ -59,7 +59,17 @@ WORKSPACE_MODES = ("reject", "clamp")
 # (on the X5: link6 +x = the J6 axis, so a pure roll is J6 alone); the hand's pitch and
 # yaw are ignored, and the gripper keeps the orientation it had at the engagement while
 # the position (J1-J5) follows the hand.
-ROTATION_MODES = ("full", "roll_only")
+# "roll_pitch": roll_only plus the hand's pitch (about the controller's +X, the
+# pointing axis tilting up or down): the gripper's tool axis tilts by the same angle
+# about a horizontal axis fixed at the engagement (tool axis x up, in the arm base). On
+# the X5 with J5 near 0 that axis is parallel to J4's, so the IK does the pitch mainly
+# with J4 while J1-J3 keep the J6 origin in place; J6 still carries the roll alone.
+ROTATION_MODES = ("full", "roll_only", "roll_pitch")
+_ROLL_MODES = ("roll_only", "roll_pitch")
+# Roll modes: J1-J5 do not turn the frame exactly as the minimal swing estimate below,
+# so the executed fingers can sit a fraction of a mm off it; this keeps the target that
+# far above the floor instead of being held at the clearance line tick after tick.
+_ROLL_FLOOR_MARGIN_M = 0.002
 
 
 def twist_angle(rotation: np.ndarray, axis: np.ndarray) -> float:
@@ -267,6 +277,9 @@ class ArmRetargeter:
         roll_controller_axis: np.ndarray | None = None,
         roll_tool_axis: np.ndarray | None = None,
         roll_sign: float = 1.0,
+        pitch_controller_axis: np.ndarray | None = None,
+        pitch_sign: float = 1.0,
+        pitch_scale: float = 1.0,
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
         if rotation.shape != (3, 3):
@@ -323,8 +336,16 @@ class ArmRetargeter:
         if roll_sign not in (1.0, -1.0):
             raise ValueError("roll_sign must be +1 or -1")
         self._roll_sign = float(roll_sign)
+        # WebXR grip space: +X; a positive angle about it tilts the pointing axis up.
+        self._pitch_controller_axis = unit(pitch_controller_axis, [1.0, 0.0, 0.0])
+        if pitch_sign not in (1.0, -1.0):
+            raise ValueError("pitch_sign must be +1 or -1")
+        if not np.isfinite(pitch_scale) or not 0.0 <= pitch_scale <= 2.0:
+            raise ValueError("pitch_scale must be in [0, 2]")
+        self._pitch_sign, self._pitch_scale = float(pitch_sign), float(pitch_scale)
         self._engaged_rotation: np.ndarray | None = None
         self._roll = 0.0
+        self._pitch_axis: np.ndarray | None = None  # in the arm base, fixed per engagement
         self._home_eef: np.ndarray | None = None
         self._last_target: np.ndarray | None = None
         self._grip_engaged = False
@@ -353,6 +374,7 @@ class ArmRetargeter:
         self._last_update_at = None
         self._engaged_rotation = None
         self._roll = 0.0
+        self._pitch_axis = None
 
     @staticmethod
     def _measured(value: np.ndarray) -> np.ndarray:
@@ -414,6 +436,34 @@ class ArmRetargeter:
             raise ValueError(f"VR {controller.hand} controller is not tracked")
         return self._retarget(controller, measured, gripper, rebase=rebase, dt=dt)
 
+    def _floor_z(self, rotation: np.ndarray, measured: np.ndarray) -> float:
+        """Lowest link6 origin height for ``rotation``. Roll modes: EVA sets J6 itself, so
+        the fingers end up where the arm holds them now (measured), only swung onto the
+        target tool axis, not at the target's world roll; take the higher floor of both
+        (2026-11-06: grippers pitched down into the table were held over and over by
+        finger edges 0.2-0.4 mm under the clearance)."""
+        assert self._tool_floor is not None
+        floor = self._tool_floor.min_origin_z(rotation)
+        if self._rotation_mode not in _ROLL_MODES:
+            return floor
+        now = self._matrix(measured[3:7])
+        axis_now, axis_target = now @ self._roll_tool_axis, rotation @ self._roll_tool_axis
+        swing, _ = Rotation.align_vectors([axis_target], [axis_now])
+        executed = self._tool_floor.min_origin_z(swing.as_matrix() @ now)
+        return max(floor, executed) + _ROLL_FLOOR_MARGIN_M
+
+    def _tool_pitch_axis(self, home_rotation: np.ndarray) -> np.ndarray:
+        """The base-frame axis a positive pitch turns the tool axis about: horizontal,
+        perpendicular to the tool axis, so that the tool axis tilts up. A gripper within
+        ~12 deg of vertical has no such axis: its link6 y axis is used instead."""
+        tool = home_rotation @ self._roll_tool_axis
+        axis = np.cross(tool, [0.0, 0.0, 1.0])
+        norm = float(np.linalg.norm(axis))
+        if norm < 0.2:
+            axis = home_rotation @ np.asarray([0.0, 1.0, 0.0])
+            norm = float(np.linalg.norm(axis))
+        return axis / norm
+
     @staticmethod
     def _matrix(wxyz: np.ndarray) -> np.ndarray:
         return Rotation.from_quat([wxyz[1], wxyz[2], wxyz[3], wxyz[0]]).as_matrix()
@@ -457,6 +507,7 @@ class ArmRetargeter:
             self._eef_filter.reset()
             self._engaged_rotation = rotation_xr.copy()
             self._roll = 0.0
+            self._pitch_axis = None
         else:
             assert self._reference_position is not None and self._reference_rotation is not None
             incremental_position = position_xr - self._reference_position
@@ -468,7 +519,7 @@ class ArmRetargeter:
         self._grip_engaged = True
         base_from_xr, scale, pivot = self._base_from_xr, self._position_scale, self._pivot
         home_rotation = self._matrix(self._home_eef[3:7])
-        if self._rotation_mode == "roll_only":
+        if self._rotation_mode in _ROLL_MODES:
             assert self._engaged_rotation is not None
             # The hand rotation since the engagement in the controller's own frame; its
             # twist about the pointing axis, unwrapped so a roll past 180 deg does not jump.
@@ -478,6 +529,14 @@ class ArmRetargeter:
             self._roll += step
             roll = self._roll_sign * self._rotation_scale * self._roll
             target_rotation = home_rotation @ Rotation.from_rotvec(roll * self._roll_tool_axis).as_matrix()
+            if self._rotation_mode == "roll_pitch":
+                # The rest of the hand rotation (swing) after the roll; its part about the
+                # controller's +X is the pitch, the remaining yaw is ignored.
+                swing = local @ Rotation.from_rotvec(twist * self._roll_controller_axis).as_matrix().T
+                pitch = self._pitch_sign * self._pitch_scale * twist_angle(swing, self._pitch_controller_axis)
+                if self._pitch_axis is None:
+                    self._pitch_axis = self._tool_pitch_axis(home_rotation)
+                target_rotation = Rotation.from_rotvec(pitch * self._pitch_axis).as_matrix() @ target_rotation
         else:
             hand_rotation = self._accumulated_rotation
             if self._rotation_scale != 1.0:
@@ -503,7 +562,7 @@ class ArmRetargeter:
             target_position = self._workspace.clip(target_position)
             drop_excess(target_position)
         if self._tool_floor is not None:
-            floor_z = self._tool_floor.min_origin_z(target_rotation)
+            floor_z = self._floor_z(target_rotation, measured)
             if target_position[2] < floor_z:
                 target_position = target_position.copy()
                 target_position[2] = floor_z
@@ -523,7 +582,7 @@ class ArmRetargeter:
         if self._tool_floor is not None:
             # Blending positions and orientations can dip below the floor of the blended
             # orientation (rotating a gripper down at the table): clamp the output too.
-            floor_z = self._tool_floor.min_origin_z(smoothed_rotation)
+            floor_z = self._floor_z(smoothed_rotation, measured)
             if filtered[2] < floor_z:
                 filtered[2] = floor_z
                 corrected = filtered.copy()
@@ -531,7 +590,7 @@ class ArmRetargeter:
                 self._eef_filter.replace(corrected)
         self._last_target = filtered.copy()
         tool_roll = None
-        if self._rotation_mode == "roll_only":
+        if self._rotation_mode in _ROLL_MODES:
             # The roll of the smoothed orientation, unwrapped around the raw roll.
             reference = self._roll_sign * self._rotation_scale * self._roll
             twist = twist_angle(home_rotation.T @ smoothed_rotation, self._roll_tool_axis)

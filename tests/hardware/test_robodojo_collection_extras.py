@@ -34,6 +34,19 @@ def test_collection_records_at_25_fps_with_the_charger_task(path) -> None:
     assert prompts == [TASK]
 
 
+def test_the_gripper_state_is_the_measured_position_not_the_command(monkeypatch) -> None:
+    """2026-11-06 delivery spec (gripper.echo): the 7th state value was the cached
+    command; it is now the measured SDK gripper position, normalised."""
+    robot, arms = _build_robot(monkeypatch)
+    robot.read_state()
+    open_pos, close_pos = robot._gripper_open_pos, robot._gripper_close_pos
+    halfway = close_pos + 0.25 * (open_pos - close_pos)
+    arms[0].positions = np.asarray([0, 0, 0, 0, 0, 0, halfway])
+    assert robot.read_state()["left_arm"][6] == pytest.approx(0.25, abs=1e-6)
+    arms[0].positions = np.asarray([0, 0, 0, 0, 0, 0, open_pos + 1.0])  # past open: clipped
+    assert robot.read_state()["left_arm"][6] == pytest.approx(1.0)
+
+
 def test_robot_reports_currents_and_the_measured_gripper_of_the_last_read(monkeypatch) -> None:
     robot, arms = _build_robot(monkeypatch)
     robot.read_state()  # connects the fake arms

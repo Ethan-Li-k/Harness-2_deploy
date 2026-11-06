@@ -345,6 +345,13 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
                 else np.asarray(value.get("roll_tool_axis"), dtype=np.float64)
             ),
             roll_sign=float(cast(float, value.get("roll_sign", 1.0))),
+            pitch_controller_axis=(
+                None
+                if value.get("pitch_controller_axis") is None
+                else np.asarray(value.get("pitch_controller_axis"), dtype=np.float64)
+            ),
+            pitch_sign=float(cast(float, value.get("pitch_sign", 1.0))),
+            pitch_scale=float(cast(float, value.get("pitch_scale", 1.0))),
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
             anchor_tolerance_m=float(cast(float, value.get("workspace_anchor_tolerance_m", 0.0))),
