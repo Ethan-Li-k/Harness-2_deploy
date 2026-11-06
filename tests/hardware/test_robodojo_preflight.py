@@ -1037,3 +1037,67 @@ def test_start_real_resumes_with_the_node_it_started(sandbox) -> None:
     finally:
         node.kill()
         node.wait()
+
+
+# ------------------------------------------------------------------ power loss (2026-11-06)
+
+LOW_VOLTAGE = ("Hardware status: arms=[left_arm=fault(电机故障: 关节 joint1 (CAN ID 1) 故障码 0x4 (电压过低)) "
+               "right_arm=fault(电机故障: 关节 joint1 (CAN ID 1) 故障码 0x4 (电压过低))] "
+               "cameras=[cam_high=online(age=0.0s) cam_left_wrist=online(age=0.0s) cam_right_wrist=online(age=0.0s)] "
+               "rates=[obs=30.0Hz actions=0.0Hz]")
+
+
+def test_a_low_voltage_fault_is_explained_as_a_power_loss_with_the_recovery() -> None:
+    problems = preflight.status_problems(LOW_VOLTAGE, ["left_arm", "right_arm"], [])
+    hints = [p for p in problems if "掉电" in p]
+    assert len(hints) == 1  # once, not per arm
+    assert "stop_real.sh --force" in hints[0] and "check_hw.sh" in hints[0] and "start_real.sh" in hints[0]
+    assert any("过热" in h for h in preflight.fault_hints("故障码 0x1 (电机过热)"))
+    assert preflight.fault_hints("online") == []
+
+
+def test_the_last_run_reports_a_power_loss_and_lost_cameras(capsys, tmp_path) -> None:
+    log = tmp_path / "hardware.log"
+    log.write_text(_run_log(*GOOD, (60, LOW_VOLTAGE),
+                            (90, "examples.hardware.arx_x5.camera: RealSense camera cam_left_wrist stopped; "
+                                 "retrying in 5.0 s: No device connected")))
+    session = preflight.parse_node_session(log.read_text())
+    assert session.power_loss_at == pytest.approx(EPOCH + 60, abs=2)
+    assert session.cameras_lost == ["cam_left_wrist"]
+    report = preflight.Report()
+    preflight.check_last_run(report, log=log)
+    out = capsys.readouterr().out
+    assert report.failures == 0 and report.warnings == 2
+    assert "机械臂掉电" in out and "cam_left_wrist" in out
+    log.write_text(_run_log(*GOOD))
+    report = preflight.Report()
+    preflight.check_last_run(report, log=log)
+    assert report.warnings == 0 and "没有掉电" in capsys.readouterr().out
+
+
+def test_diagnose_is_read_only_and_allows_bus_traffic_while_the_node_runs(monkeypatch, capsys) -> None:
+    calls = []
+    monkeypatch.setattr(preflight, "node_pids", lambda procs: [PID])
+    monkeypatch.setattr(preflight, "processes", lambda: [])
+    monkeypatch.setattr(preflight, "check_conflicts", lambda r, allow_node: calls.append(("conflicts", allow_node)))
+    monkeypatch.setattr(preflight, "check_can", lambda r, idle_required=True: calls.append(("can", idle_required)))
+    monkeypatch.setattr(preflight, "check_cameras", lambda r: calls.append(("cameras",)))
+    monkeypatch.setattr(preflight, "check_node", lambda r: calls.append(("node",)))
+    monkeypatch.setattr(preflight, "check_pico", lambda r, serial: calls.append(("pico",)))
+    assert preflight.main(["diagnose"]) == 0
+    assert ("conflicts", True) in calls and ("can", False) in calls and ("node",) in calls
+    monkeypatch.setattr(preflight, "node_pids", lambda procs: [])
+    monkeypatch.setattr(preflight, "check_last_run", lambda r: calls.append(("last",)))
+    calls.clear()
+    assert preflight.main(["diagnose"]) == 0
+    assert ("can", True) in calls and ("last",) in calls and ("node",) not in calls
+    capsys.readouterr()
+
+
+def test_check_hw_script_runs_the_diagnosis_and_gives_the_recovery_steps() -> None:
+    text = (ROOT / "robodojo" / "check_hw.sh").read_text()
+    assert 'preflight.py" diagnose' in text
+    for step in ("stop_real.sh --force", "setup_arx_can.sh --up-only", "check_hw.sh", "start_real.sh"):
+        assert step in text, step
+    for forbidden in ("bimanual", "slcand -", "ip link set", "run_hardware.sh"):
+        assert forbidden not in text.split("set -uo pipefail", 1)[1], forbidden

@@ -104,6 +104,7 @@ if ! python "$ROBODOJO_DIR/preflight.py" wait-node "$HW_PID"; then
   fi
   rm -f "$HW_PID_FILE"
   die "硬件节点没有启动成功,已退出(见上方输出和 robodojo/logs/hardware.log)。
+    完整诊断(只读): cd ~/arx-x5-teleop && bash robodojo/check_hw.sh
     若臂处于阻尼(无力),请托住。 / The node exited; if an arm is limp (damping), support it."
 fi
 stop_tail

@@ -11,6 +11,8 @@ never sends a command to an arm, so anyone may run it, also while the arms are o
                                                    connect_pico.sh, after opening the page
     python robodojo/preflight.py wait-node PID     start_real.sh: wait for HOME verified
     python robodojo/preflight.py at-home PID       stop_real.sh: both arms within 5 deg of HOME
+    python robodojo/preflight.py diagnose          check_hw.sh: read-only connection diagnosis
+                                                   (power loss, CAN, cameras, node, headset)
 
 Each check prints [通过] / [失败] / [注意] with the concrete reason and what to do.
 Exit status 1 if anything failed: the calling script then stops.
@@ -408,7 +410,7 @@ def _clock(t: float) -> str:
     return dt.datetime.fromtimestamp(t).strftime("%m-%d %H:%M:%S")
 
 
-def check_can(report: Report) -> None:
+def check_can(report: Report, *, idle_required: bool = True) -> None:
     try:
         expected = parse_can_map(SETUP_CAN.read_text())
     except OSError as error:
@@ -459,7 +461,8 @@ def check_can(report: Report) -> None:
         changed = os.stat(tty).st_ctime
         if stale_slcand(started, changed):
             report.fail(title, f"slcand(pid {pids[0]})启动于 {_clock(started)},早于适配器 {tty} "
-                        f"重新枚举的时间 {_clock(changed)},挂在已失效的设备上",
+                        f"重新枚举的时间 {_clock(changed)},挂在已失效的设备上"
+                        "(USB-CAN 适配器断开重连过,通常是断电、急停或拔线)",
                         f"sudo kill {pids[0]}\nip -br link show {iface}   # 应提示设备不存在\n{restart}")
             continue
         flags_path = Path(f"/sys/class/net/{iface}/flags")
@@ -472,7 +475,8 @@ def check_can(report: Report) -> None:
             continue
         report.ok(title, f"{device} -> {tty}(序列号 {serial}),slcand pid {pids[0]},网卡 UP")
         healthy.append(iface)
-    check_can_idle(report, healthy)
+    if idle_required:
+        check_can_idle(report, healthy)
 
 
 def _udev_serial(tty: str) -> str | None:
@@ -635,6 +639,9 @@ class NodeSession:
     home: list[str] = dataclasses.field(default_factory=list)
     homing: bool = False  # the startup auto HOME began
     manual: str = ""  # why the auto HOME needs a person (node logged MANUAL INTERVENTION)
+    power_loss_at: float | None = None  # epoch of the first motor low-voltage fault (0x4)
+    power_loss: str = ""  # its text
+    cameras_lost: list[str] = dataclasses.field(default_factory=list)  # "No device connected"
 
 
 def parse_node_session(text: str, pid: int | None = None) -> NodeSession:
@@ -660,10 +667,19 @@ def parse_node_session(text: str, pid: int | None = None) -> NodeSession:
         return None if stamp is None else stamp + offset
 
     end = next((i for i, _m in starts if i > start), len(lines))
+    last_when = epoch
     for index in range(start + 1, end):
         line = lines[index]
         if _NODE_START.search(line):
             break
+        last_when = when(line) or last_when
+        if session.power_loss_at is None and ("电压过低" in line or "under voltage" in line.lower()):
+            session.power_loss_at = last_when
+            session.power_loss = line.split("Hardware status:", 1)[-1].strip()[:240]
+        if "stopped; retrying" in line and "No device connected" in line:
+            match = re.search(r"camera (\w+) stopped", line)
+            if match and match.group(1) not in session.cameras_lost:
+                session.cameras_lost.append(match.group(1))
         if "verified at HOME and holding position" in line:
             session.verified = True
         elif "ARX X5 auto HOME: moving" in line:
@@ -729,6 +745,26 @@ def parse_status(status: str) -> dict[str, dict[str, str] | float]:
     return out
 
 
+POWER_RECOVERY = (
+    "托住两臂 → cd ~/arx-x5-teleop && bash robodojo/stop_real.sh --force → 检查并恢复机械臂供电"
+    "(电源适配器、电源线、急停) → bash robodojo/check_hw.sh(按提示处理 CAN) → bash robodojo/start_real.sh"
+)
+
+
+def fault_hints(state: str) -> list[str]:
+    """What an arm fault text means and what to do (2026-11-06: a power loss showed up only
+    as "故障码 0x4 (电压过低)" on J1-J3 and was taken for a software problem)."""
+    hints = []
+    if "电压过低" in state or "0x4" in state:
+        hints.append("故障码 0x4 电压过低 = 机械臂掉电或供电不足。SDK 已锁定在阻尼(不抗重力、不会自动恢复),"
+                     "必须重启硬件节点: " + POWER_RECOVERY)
+    if "过热" in state or "0x1" in state:
+        hints.append("故障码 0x1 电机过热: 停止使用,断电冷却后再启动;查看是否有关节长时间顶住")
+    if "不在线" in state or "offline" in state or "不应答" in state:
+        hints.append("电机不应答: 机械臂没上电、急停被按下,或 CAN 线松动;恢复后重启硬件节点")
+    return hints
+
+
 def status_problems(status: str, arms: Sequence[str], cameras: Sequence[str]) -> list[str]:
     parts = parse_status(status)
     problems = []
@@ -737,6 +773,9 @@ def status_problems(status: str, arms: Sequence[str], cameras: Sequence[str]) ->
         state = states.get(group, "状态里没有这台臂")
         if not (state == "online" or state.startswith("online(")):
             problems.append(f"{ARM_NAMES.get(group, group)}: {state}")
+            for hint in fault_hints(state):
+                if hint not in problems:
+                    problems.append(hint)
     cams = dict(parts.get("cameras", {}))
     for name in cameras:
         state = cams.get(name, "未启动")
@@ -1266,6 +1305,55 @@ def load_station():
     return module
 
 
+def check_last_run(report: Report, *, log: Path | None = None) -> None:
+    """No node running: what the last run ended with (power loss, lost cameras)."""
+    log = LOG_DIR / "hardware.log" if log is None else log
+    try:
+        text = log.read_text(errors="replace")
+    except OSError:
+        report.ok("上次运行", "没有 hardware.log(还没运行过硬件节点)")
+        return
+    session = parse_node_session(text)
+    if not session.started:
+        report.ok("上次运行", "日志里没有硬件节点的运行记录")
+        return
+    when = _clock(session.started_at) if session.started_at else "?"
+    if session.power_loss_at is not None:
+        report.warn("上次运行", f"pid {session.pid}(启动于 {when})在 {_clock(session.power_loss_at)} "
+                    f"出现机械臂掉电(电机电压过低,故障码 0x4),之后一直处于阻尼:\n         {session.power_loss}",
+                    "确认两臂已恢复供电、急停已松开;上面的 CAN 检查失败就按提示重拉 CAN;然后 start_real.sh")
+    if session.cameras_lost:
+        report.warn("上次运行相机", "运行中断开过: " + ", ".join(session.cameras_lost)
+                    + "(USB 断开,常与断电或线缆松动同时出现)", "确认上面的相机检查通过")
+    if session.power_loss_at is None and not session.cameras_lost:
+        report.ok("上次运行", f"pid {session.pid}(启动于 {when})没有掉电或相机断开的记录")
+
+
+def check_services(report: Report) -> None:
+    names = {"eva": "bin/eva", "webxr": "vr_webxr/node.py"}
+    running = [name for name, mark in names.items()
+               if any(mark in " ".join(argv) for _pid, argv in processes())]
+    if running:
+        report.ok("遥操作服务", "在运行: " + ", ".join(running))
+    else:
+        report.ok("遥操作服务", "没有在运行(start_real.sh 会启动)")
+
+
+def diagnose(report: Report) -> None:
+    """Read-only: why a start fails or the arms do not answer (check_hw.sh)."""
+    node_running = bool(node_pids(processes()))
+    check_conflicts(report, allow_node=True)
+    check_can(report, idle_required=not node_running)
+    check_cameras(report)
+    if node_running:
+        check_node(report)
+    else:
+        report.ok("硬件节点", "没有在运行")
+        check_last_run(report)
+    check_services(report)
+    check_pico(report, None)
+
+
 STAGES = {
     "tests": ("离线软件测试", lambda r, a: check_tests(r, force="--force" in a)),
     "hardware": ("使能机械臂前", lambda r, a: (check_tests(r), check_conflicts(r, allow_node=False),
@@ -1277,6 +1365,7 @@ STAGES = {
     "pico-connected": ("打开 PICO 页面后", lambda r, a: check_pico_connected(r, _since(a))),
     "wait-node": ("等待硬件节点确认零位", lambda r, a: wait_node(r, _pid_arg(a))),
     "at-home": ("停止硬件节点前", lambda r, a: check_at_home(r, _pid_arg(a))),
+    "diagnose": ("连接诊断(只读,不使能机械臂)", lambda r, a: diagnose(r)),
 }
 
 

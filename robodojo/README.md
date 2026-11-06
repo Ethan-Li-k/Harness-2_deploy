@@ -85,6 +85,20 @@ bash robodojo/stop_real.sh           # 停止:先在 EVA 里 HOME;不在零位�
 - 中途 Ctrl+C 只停止脚本,硬件节点继续保持两臂。出现 MANUAL INTERVENTION 或超时,节点继续保持:先托住两臂,再 `stop_real.sh --force`。任何异常先断电。
 - ARM 开着时,EVA 控制台不允许切换模式或页签(之前刷新网页会把遥操作切掉),先关 ARM。
 
+### 连接诊断 / 断电恢复(2026-11-06)
+
+随时可运行(只读,不使能机械臂、不发 CAN):`cd ~/arx-x5-teleop && bash robodojo/check_hw.sh`。
+检查其他控制程序、can1/can3(适配器、slcand 是否挂在当前设备上、网卡 UP、总线空闲)、三台相机、
+硬件节点(在运行就看状态;没运行就看上次运行是否掉电 / 相机断开)、WebXR/EVA、PICO。每项失败都给处理命令。
+
+机械臂掉电的表现:状态里电机故障码 **0x4(电压过低)**,SDK 锁定阻尼、不会自动恢复;USB-CAN 适配器常随之
+重新枚举,下次启动时自检报 "slcand ... 挂在已失效的设备上"。恢复顺序:
+1. 托住两臂;节点还在跑就 `cd ~/arx-x5-teleop && bash robodojo/stop_real.sh --force`
+2. 检查电源适配器、电源线、急停,恢复供电
+3. 按诊断提示 `sudo kill <旧 slcand>`,再 `sudo bash ~/Robodojo/scripts/setup_arx_can.sh --up-only`
+4. `bash robodojo/check_hw.sh` 全部通过
+5. `bash robodojo/start_real.sh`
+
 ### 跟随调参
 
 全部在 `robodojo/configs/x5_vr.py` 的 `client=dict(...)` 开头("跟随调参"一段),改完重启 EVA 生效:
