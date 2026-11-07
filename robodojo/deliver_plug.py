@@ -2,7 +2,7 @@
 """Build a plug_in_charger delivery (spec v1, lzk5090:/lizekai/RSIws/data/real/_spec/
 validate_plug_delivery.py) from a Robodojo collection dataset. Offline only.
 
-    python robodojo/deliver_plug.py <raw_dataset_dir> <out_dir> [--trim-tail] [--force]
+    python robodojo/deliver_plug.py <raw_dataset_dir> <out_dir> [--episodes 3,4] [--trim-tail] [--force]
 
 Run it in the conda env lerobot044 (lerobot==0.4.4, av, pyarrow, numpy, pillow): the
 v2.1 -> v3.0 step is lerobot's own converter. Steps:
@@ -142,6 +142,9 @@ def build_v21(raw: Path, out: Path, args) -> list[dict]:
     ffmpeg = args.ffmpeg or find_ffmpeg()
     for source in episodes:
         i = int(source["episode_index"])
+        if getattr(args, "episodes", None) is not None and i not in args.episodes:
+            report.append(f"skip episode {i}: not in --episodes")
+            continue
         verdict = outcome(raw, i)
         if verdict != "success":
             report.append(f"skip episode {i}: {verdict}")
@@ -261,6 +264,9 @@ def main() -> None:
     ap.add_argument("--gripper-close", type=float, default=0.0, help="SDK gripper position of EVA 0.0 (GRIPPER_CLOSE_POS)")
     ap.add_argument("--ffmpeg", default="", help="ffmpeg with libx264 (default: PATH or an imageio_ffmpeg binary)")
     ap.add_argument("--force", action="store_true", help="replace an existing out dir")
+    ap.add_argument("--episodes", type=lambda v: {int(x) for x in v.split(",") if x.strip()}, default=None,
+                    help="only these raw episode indices, e.g. 3,4,5 (still only success-annotated ones); "
+                         "use it to leave out episodes recorded before the 2026-11-06 tail-loss fix")
     args = ap.parse_args()
     raw, out = args.raw.resolve(), args.out.resolve()
     if out.exists():
