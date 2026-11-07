@@ -61,6 +61,7 @@ from core.app.handlers import (
     run_init_move,
     run_one_chunk_on_sim,
     run_pending_chunk_on_real,
+    run_collect_home_paused,
     run_reset,
     run_setup,
     run_warmup_and_start,
@@ -70,6 +71,7 @@ from core.app.handlers import (
     select_mode,
     select_task,
     set_gripper_immediate,
+    set_collection_teleop_paused,
     set_gripper_open_close,
     set_manual_qpos,
     set_replay_fps,
@@ -990,7 +992,10 @@ def _handle_web_command(
                 session.last_error = "ARM ON rejected during HOME; enable ARM after reset completes"
                 return
             if runtime.collection_teleop_armed and runtime.collection_teleop_active:
+                if runtime.collection_teleop_paused:  # ARM ON while paused = resume
+                    set_collection_teleop_paused(runtime, False)
                 return
+            runtime.collection_teleop_paused = False
             prewarm_teleop_ik(config, runtime)
             runtime.collection_teleop_armed = True
             if runtime.console_ctx is not None:
@@ -1000,6 +1005,7 @@ def _handle_web_command(
             return
 
         runtime.collection_teleop_armed = False
+        runtime.collection_teleop_paused = False
         errors: list[str] = []
         if session.mode is SessionMode.COLLECT and session.status is SessionStatus.RUNNING:
             try:
@@ -1075,15 +1081,46 @@ def _handle_web_command(
         manual_home(config, runtime, session)
         return
 
+    if verb == "collect_pause":
+        pause = arg.strip().lower() in {"1", "true", "on"}
+        if not (
+            runtime.collection_teleop_armed
+            and runtime.collection_teleop_active
+            and session.mode is SessionMode.COLLECT
+        ):
+            session.last_error = "Teleop pause requires COLLECT with ARM ON"
+            logger.warning(session.last_error)
+            return
+        if runtime.collection_reset_active:
+            session.last_error = "Teleop pause rejected during HOME"
+            return
+        set_collection_teleop_paused(runtime, pause)
+        session.last_error = ""
+        return
+
     if verb == "collect_home":
         teleop_execution = getattr(runtime, "teleop_execution", None)
+        if (
+            runtime.collection_teleop_paused
+            and runtime.collection_teleop_armed
+            and runtime.collection_teleop_active
+            and session.mode is SessionMode.COLLECT
+            and not runtime.collection_reset_active
+        ):
+            # B then X: HOME while the arms are not following; a recording continues.
+            run_collect_home_paused(config, runtime, session)
+            return
         if (
             runtime.collection_reset_active
             or runtime.collection_teleop_armed
             or runtime.collection_teleop_active
             or bool(getattr(teleop_execution, "active", False))
         ):
-            session.last_error = "Collection HOME requires ARM OFF"
+            session.last_error = (
+                "Press B to pause teleop first, then X for HOME (the recording continues)"
+                if session.mode is SessionMode.COLLECT and session.status is SessionStatus.RUNNING
+                else "Collection HOME requires ARM OFF"
+            )
             logger.warning("Collection HOME rejected while teleop is armed or active")
             return
         # Explicit COLLECT HOME addresses the collection transport, preserves the
@@ -1607,7 +1644,11 @@ def run(
                 and runtime.collection_teleop_active
                 and runtime.teleop_client is not None
             )
-            if client_teleop_active:
+            if client_teleop_active and runtime.collection_teleop_paused:
+                # Paused (B): nothing is published, the arms hold; keep recording.
+                if session.status is SessionStatus.RUNNING:
+                    drain_client_collection_snapshots(runtime)
+            elif client_teleop_active:
                 published = step_teleop(effective, runtime, session)
                 if published is not None and session.status is SessionStatus.RUNNING:
                     ingest_client_teleop_action(

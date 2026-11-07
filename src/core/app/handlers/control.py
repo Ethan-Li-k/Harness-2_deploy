@@ -7,6 +7,7 @@ import logging
 import queue
 import time
 from functools import partial
+from collections.abc import Callable
 from typing import Any, cast
 
 import numpy as np
@@ -25,12 +26,14 @@ from core.app.handlers.io import (
 )
 from core.app.handlers.recording import (
     collect_stop,
+    ingest_client_teleop_action,
     collect_stop_teleop,
     end_episode,
     mark_rollout_save_ready,
     record_executed_action,
     start_rollout_intervention,
 )
+from core.app.handlers.teleop import PublishedTeleopAction, reset_teleop
 from core.app.handlers.utils import (
     _format_diag_vector,
     is_offline_transport,
@@ -708,8 +711,11 @@ def reset_with_setup(
     session: SessionState,
     output_target: OutputTarget,
     *, home_only: bool = False,
+    on_step: Callable[[np.ndarray], None] | None = None,
 ) -> bool:
     """Move the robot to its home pose by streaming a reset trajectory to one target.
+
+    ``on_step`` receives every action after it was published (the recorded HOME).
 
     Waits up to 3 s for joint feedback (a real target with no feedback fails; a sim
     target skips the trajectory), then publishes a velocity-bounded, eased move to home. For a
@@ -768,6 +774,8 @@ def reset_with_setup(
                 return False
         else:
             publish_action(runtime, action, target=output_target.value)
+        if on_step is not None:
+            on_step(np.asarray(action, dtype=np.float32))
         rate.sleep()
     # Also consume/reject ARM requests received during the final sleep.
     if output_target is OutputTarget.REAL and poll_motion_commands(config, runtime, session):
@@ -988,6 +996,53 @@ def run_reset(config: ConfigDict, runtime: RuntimeState, session: SessionState,
         logger.exception("HOME failed; no further reset commands will be published")
     finally:
         set_setup_stage(runtime, "")
+
+
+def run_collect_home_paused(config: ConfigDict, runtime: RuntimeState, session: SessionState) -> None:
+    """PICO X after B (teleop paused): drive both arms HOME through the usual smooth reset
+    trajectory without ending the recording. With an open episode every HOME step is
+    recorded as the action and the observations keep flowing in, so the episode covers
+    HOME -> task -> HOME. The session mode/status are kept (the plain HOME resets them)."""
+    recording = (
+        session.mode is SessionMode.COLLECT
+        and session.status is SessionStatus.RUNNING
+        and bool(getattr(runtime.episode_logger, "has_active_episode", False))
+    )
+    record_errors: list[str] = []
+
+    def record(action: np.ndarray) -> None:
+        if not recording or record_errors:
+            return
+        try:
+            ingest_client_teleop_action(config, runtime, PublishedTeleopAction(qpos=action))
+        except Exception as error:  # never stop the arms halfway for a recording problem
+            record_errors.append(str(error))
+            logger.exception("Recording the HOME motion failed; HOME continues")
+
+    mode, status = session.mode, session.status
+    runtime.collection_reset_active = True
+    set_setup_stage(runtime, "HOME (recording)" if recording else "HOME")
+    logger.info("Collection HOME with teleop paused (recording=%s)", recording)
+    try:
+        done = reset_with_setup(config, runtime, session, OutputTarget.REAL, home_only=True, on_step=record)
+        if done:
+            reset_ik_solver(config, runtime)
+            session.last_error = f"HOME recorded with errors: {record_errors[0]}" if record_errors else ""
+            logger.info("Collection HOME complete; teleop still paused%s",
+                        ", recording continues" if recording else "")
+        elif not session.last_error:
+            session.last_error = "HOME interrupted before reaching the home position"
+    except Exception as error:
+        session.last_error = f"HOME failed: {error}"
+        logger.exception("Collection HOME (teleop paused) failed; no further HOME commands")
+    finally:
+        runtime.collection_reset_finished_at = time.monotonic()
+        runtime.collection_reset_active = False
+        set_setup_stage(runtime, "")
+        if session.status is not SessionStatus.EXIT:
+            session.mode, session.status = mode, status
+        # The arms moved under the paused teleop: fresh anchors, grip released first.
+        reset_teleop(runtime, require_neutral=True)
 
 
 def _resolve_init_pose(
@@ -1482,6 +1537,7 @@ def select_task(
 
 
 __all__ = [
+    "run_collect_home_paused",
     "_MOTION_INTERRUPTING_VERBS",
     "MANUAL_MAX_QPOS_STEP",
     "apply_gripper_control_overrides",

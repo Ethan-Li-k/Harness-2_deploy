@@ -1099,6 +1099,7 @@ def _serialize_status(ctx: ConsoleContext) -> dict:
         "collection_teleop_armed": r.collection_teleop_armed,
         "collection_reset_active": r.collection_reset_active,
         "collection_teleop_active": r.collection_teleop_active,
+        "collection_teleop_paused": bool(getattr(r, "collection_teleop_paused", False)),
         "teleop": teleop_status(r),
         "rollout_intervention_active": r.rollout_intervention_active,
         "rollout_intervention_enabled": r.rollout_intervention_enabled,

@@ -28,6 +28,7 @@ from core.app.handlers.teleop import (
     activate_teleop,
     deactivate_rollout_teleop,
     deactivate_teleop,
+    reset_teleop,
 )
 from core.app.handlers.utils import _resolve_runtime_path
 from core.app.rl import record_rl_sample
@@ -1167,7 +1168,21 @@ def collect_start_teleop(config: ConfigDict, runtime: RuntimeState, session: Ses
 
 def collect_stop_teleop(config: ConfigDict, runtime: RuntimeState, session: SessionState) -> None:
     """Leave collect teleoperation; callers close any active recording episode first."""
+    runtime.collection_teleop_paused = False
     deactivate_teleop(config, runtime, session)
+
+
+def set_collection_teleop_paused(runtime: RuntimeState, paused: bool) -> None:
+    """PICO B while recording: stop (or resume) following the controllers; the recording
+    and the collection stream keep running. The arms hold the last command. Either way
+    the controller anchors are dropped and following needs the grip released first, so
+    a resume never jumps to where the hand went in the meantime (or after a HOME)."""
+    runtime.collection_teleop_paused = bool(paused)
+    reset_teleop(runtime, require_neutral=True)
+    logger.info(
+        "Collection teleop %s",
+        "paused: the arms hold, recording continues" if paused else "resumed: release and grip to follow",
+    )
 
 
 def _ensure_collect_task(config: ConfigDict, session: SessionState) -> bool:
@@ -1216,6 +1231,8 @@ def collect_start(config: ConfigDict, runtime: RuntimeState, session: SessionSta
             return False
         if not activate_teleop(config, runtime, session):
             return False
+        if getattr(runtime, "collection_teleop_paused", False):
+            set_collection_teleop_paused(runtime, False)  # a new episode follows again
         logger_obj = runtime.episode_logger
         try:
             collection_min_capture_time = runtime.transport.clear_collection_backlog()
@@ -1510,6 +1527,7 @@ def record_executed_action(
 
 
 __all__ = [
+    "set_collection_teleop_paused",
     "COLLECT_STEP_MAX_RAW_SNAPSHOTS",
     "ROLLOUT_STEP_MAX_RAW_SNAPSHOTS",
     "start_collection_capture",

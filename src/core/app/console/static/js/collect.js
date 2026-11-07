@@ -969,7 +969,8 @@ function renderCollect() {
       }
     }
     const armLabel = $("collect-arm-label");
-    if (armLabel) armLabel.textContent = S.collectArmEnabled ? "ENABLED" : "LOCKED";
+    const paused = !!S.STATUS.collection_teleop_paused;
+    if (armLabel) armLabel.textContent = S.collectArmEnabled ? (paused ? "PAUSED (B)" : "ENABLED") : "LOCKED";
 
     const toggle = $("b-collect-toggle");
     toggle.disabled = toggleBusy ||
@@ -980,7 +981,9 @@ function renderCollect() {
     $("b-collect-cancel").disabled = !collecting;
     const home = $("b-collect-home");
     if (home) {
-      home.disabled = S.collectHomeBusy || S.collectArmEnabled || collecting || !!S.STATUS.setup_stage;
+      // Paused (PICO B): HOME is allowed, also while recording (it is recorded).
+      home.disabled = S.collectHomeBusy || !!S.STATUS.setup_stage ||
+        (paused ? false : (S.collectArmEnabled || collecting));
     }
     const safetyLabel = $("collect-safety-summary");
     const teleopCfg = S.CFG?.collection?.teleop;

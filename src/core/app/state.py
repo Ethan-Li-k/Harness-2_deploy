@@ -238,6 +238,9 @@ class RuntimeState:
     episode_logger: EpisodeLogger | None = None
     collection_teleop_armed: bool = False
     collection_teleop_active: bool = False
+    # PICO B while recording: the arms stop following the controllers (they hold), the
+    # recording keeps running, X may then drive HOME into the same episode.
+    collection_teleop_paused: bool = False
     collection_reset_active: bool = False
     collection_reset_finished_at: float = 0.0
     teleop_client: Any | None = None

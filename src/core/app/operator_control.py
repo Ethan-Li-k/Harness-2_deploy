@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from core.app.state import RuntimeState, SessionMode, SessionState, SessionStatus
 from core.config import ConfigDict
@@ -19,6 +20,15 @@ def _collection_recording(runtime: RuntimeState, session: SessionState) -> bool:
         and session.status is SessionStatus.RUNNING
         and logger_obj is not None
         and logger_obj.has_active_episode
+    )
+
+
+def _collection_ready(runtime: RuntimeState, session: SessionState, execution: Any) -> bool:
+    return bool(
+        getattr(execution, "active", False)
+        and runtime.collection_teleop_armed
+        and runtime.collection_teleop_active
+        and session.mode is SessionMode.COLLECT
     )
 
 
@@ -203,6 +213,62 @@ def _dispatch_teleop_command(
     return None
 
 
+def _record_intent(
+    event: TeleopOperatorEvent,
+    config: ConfigDict,
+    runtime: RuntimeState,
+    session: SessionState,
+    execution: Any,
+    dispatch: Callable[[str, ConfigDict, RuntimeState, SessionState], None],
+) -> tuple[bool, str]:
+    """PICO A: short = start / stop and save, long = cancel (the episode is discarded).
+
+    While recording A works whatever the ARM / pause state (after B and X the arms are
+    paused at HOME and A must still save). A with ARM OFF turns ARM on first; the arms
+    then follow only while a grip is held."""
+    recording = _collection_recording(runtime, session)
+    if not recording:
+        if event.intent == "record_cancel":
+            return False, "No recording to cancel"
+        if not _collection_ready(runtime, session, execution):
+            message = _dispatch_teleop_command(
+                "web:collect_arm:on",
+                config,
+                runtime,
+                session,
+                dispatch,
+                error_log="Teleop ARM dispatch before recording failed",
+            )
+            if message is not None:
+                return False, message
+            if not _collection_ready(runtime, session, execution):
+                return False, session.last_error or "Collection ARM did not turn on"
+    action = "cancel" if event.intent == "record_cancel" else ("accept" if recording else "start")
+    command = resolve_operator_action(runtime, session, action, source="teleop_client")
+    if command is None:
+        return False, session.last_error or "Operator intent is invalid in the current state"
+    message = _dispatch_teleop_command(
+        command,
+        config,
+        runtime,
+        session,
+        dispatch,
+        error_log=f"Teleop operator dispatch failed for {event.intent}",
+    )
+    if message is not None:
+        return False, message
+    accepted = (_collection_recording(runtime, session) == (action == "start")) and not bool(
+        session.last_error
+    )
+    if not accepted:
+        return False, session.last_error or "Collection recording state did not change"
+    return True, {
+        "start": "Collection recording started",
+        "accept": "Collection episode saved",
+        "cancel": "Collection recording cancelled",
+    }[action]
+
+
 def handle_teleop_operator_event(
     event: TeleopOperatorEvent,
     config: ConfigDict,
@@ -232,6 +298,38 @@ def handle_teleop_operator_event(
         "record_cancel",
     }:
         message = "Collection VR controls are unavailable in the RL workspace"
+    elif event.intent == "arm_toggle" and (
+        bool(getattr(runtime, "collection_teleop_paused", False))
+        or (
+            _collection_recording(runtime, session)
+            and runtime.collection_teleop_armed
+            and runtime.collection_teleop_active
+        )
+    ):
+        # B while recording: pause following (the arms hold, the recording continues);
+        # B again: follow again. ARM itself stays on, so A still saves / cancels.
+        pause = not bool(getattr(runtime, "collection_teleop_paused", False))
+        message = _dispatch_teleop_command(
+            f"web:collect_pause:{'on' if pause else 'off'}",
+            config,
+            runtime,
+            session,
+            dispatch,
+            error_log="Teleop pause dispatch failed",
+        )
+        if message is None:
+            accepted = bool(getattr(runtime, "collection_teleop_paused", False)) is pause
+            recording = _collection_recording(runtime, session)
+            if not accepted:
+                message = session.last_error or "Teleop pause state did not change"
+            elif pause:
+                message = (
+                    "Teleop paused, recording continues: X = HOME, A = save"
+                    if recording
+                    else "Teleop paused: X = HOME, B = follow again"
+                )
+            else:
+                message = "Teleop resumed: release and grip again to follow"
     elif event.intent == "arm_toggle":
         enabled = not bool(runtime.collection_teleop_armed)
         message = _dispatch_teleop_command(
@@ -248,6 +346,23 @@ def handle_teleop_operator_event(
                 f"Collection ARM {'enabled' if enabled else 'disabled'}"
                 if accepted
                 else (session.last_error or "Collection ARM state did not change")
+            )
+    elif event.intent == "home" and bool(getattr(runtime, "collection_teleop_paused", False)):
+        recording = _collection_recording(runtime, session)
+        message = _dispatch_teleop_command(
+            "web:collect_home",
+            config,
+            runtime,
+            session,
+            dispatch,
+            error_log="Teleop HOME dispatch failed",
+        )
+        if message is None:
+            accepted = not bool(session.last_error)
+            message = (
+                ("HOME done, recording continues: A = save, hold A = cancel" if recording else "HOME done")
+                if accepted
+                else session.last_error
             )
     elif event.intent == "home":
         message = _dispatch_teleop_command(
@@ -323,46 +438,12 @@ def handle_teleop_operator_event(
                             else (session.last_error or "RL intervention state did not change")
                         )
                     )
-    elif (
-        not execution.active
-        or not runtime.collection_teleop_armed
-        or not runtime.collection_teleop_active
-        or session.mode is not SessionMode.COLLECT
-    ):
-        message = "Teleop command requires COLLECT with ARM ON"
     elif event.intent not in {"record_toggle", "record_cancel"}:
         message = f"Unsupported V1 teleop operator intent: {event.intent!r}"
     else:
-        recording = _collection_recording(runtime, session)
-        action = (
-            "cancel" if event.intent == "record_cancel" else ("accept" if recording else "start")
-        )
-        command = resolve_operator_action(runtime, session, action, source="teleop_client")
-        if command is None:
-            message = session.last_error or "Operator intent is invalid in the current state"
-        else:
-            message = _dispatch_teleop_command(
-                command,
-                config,
-                runtime,
-                session,
-                dispatch,
-                error_log=f"Teleop operator dispatch failed for {event.intent}",
-            )
-            if message is None:
-                now_recording = _collection_recording(runtime, session)
-                expected_recording = action == "start"
-                accepted = (now_recording == expected_recording) and not bool(session.last_error)
-                if accepted:
-                    message = {
-                        "start": "Collection recording started",
-                        "accept": "Collection episode saved",
-                        "cancel": "Collection recording cancelled",
-                    }[action]
-                else:
-                    message = session.last_error or "Collection recording state did not change"
+        accepted, message = _record_intent(event, config, runtime, session, execution, dispatch)
     session.last_error = "" if accepted else message
-    # VR buttons (A record, B ARM, X HOME) were not in eva.log, so a press that did not
+    # VR buttons (A record, B ARM / pause, X HOME) were not in eva.log, so a press that did not
     # start a recording could not be told from no press at all.
     (logger.info if accepted else logger.warning)(
         "[OPERATOR] source=vr intent=%s accepted=%s: %s", event.intent, accepted, message

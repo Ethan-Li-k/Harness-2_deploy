@@ -53,6 +53,7 @@ _COMMANDS = (
     ("manual_send", "web:manual_send", ("bm-send",)),
     ("manual_home", "web:manual_home", ("bm-home",)),
     ("collect_home", "web:collect_home", ("b-collect-home",)),
+    ("collect_pause", "web:collect_pause:{enabled}", ()),
     ("collect_start", "web:collect_start", ()),
     ("collect_stop", "web:collect_stop", ()),
     ("collect_cancel", "web:collect_cancel", ("b-collect-cancel",)),
