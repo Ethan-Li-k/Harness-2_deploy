@@ -223,9 +223,9 @@ def _record_intent(
 ) -> tuple[bool, str]:
     """PICO A: short = start / stop and save, long = cancel (the episode is discarded).
 
-    While recording A works whatever the ARM / pause state (after B and X the arms are
-    paused at HOME and A must still save). A with ARM OFF turns ARM on first; the arms
-    then follow only while a grip is held."""
+    Recording is independent of enabling (B) and HOME (X): A works in every control
+    state and never changes it. A with ARM OFF opens the collection stream (ARM on)
+    with control disabled; B enables it."""
     recording = _collection_recording(runtime, session)
     if not recording:
         if event.intent == "record_cancel":
@@ -243,6 +243,17 @@ def _record_intent(
                 return False, message
             if not _collection_ready(runtime, session, execution):
                 return False, session.last_error or "Collection ARM did not turn on"
+            # Recording does not enable control: the arms follow only after B.
+            message = _dispatch_teleop_command(
+                "web:collect_pause:on",
+                config,
+                runtime,
+                session,
+                dispatch,
+                error_log="Teleop disable before recording failed",
+            )
+            if message is not None or not getattr(runtime, "collection_teleop_paused", False):
+                return False, message or session.last_error or "Control could not be disabled"
     action = "cancel" if event.intent == "record_cancel" else ("accept" if recording else "start")
     command = resolve_operator_action(runtime, session, action, source="teleop_client")
     if command is None:
@@ -300,14 +311,11 @@ def handle_teleop_operator_event(
         message = "Collection VR controls are unavailable in the RL workspace"
     elif event.intent == "arm_toggle" and (
         bool(getattr(runtime, "collection_teleop_paused", False))
-        or (
-            _collection_recording(runtime, session)
-            and runtime.collection_teleop_armed
-            and runtime.collection_teleop_active
-        )
+        or (runtime.collection_teleop_armed and runtime.collection_teleop_active)
     ):
-        # B while recording: pause following (the arms hold, the recording continues);
-        # B again: follow again. ARM itself stays on, so A still saves / cancels.
+        # B = enable / disable control (2026-11-07). Once ARM is on, B only pauses and
+        # resumes following: the arms hold, the collection stream and any recording keep
+        # running (recording is A's business alone), and X may HOME while disabled.
         pause = not bool(getattr(runtime, "collection_teleop_paused", False))
         message = _dispatch_teleop_command(
             f"web:collect_pause:{'on' if pause else 'off'}",
@@ -324,12 +332,12 @@ def handle_teleop_operator_event(
                 message = session.last_error or "Teleop pause state did not change"
             elif pause:
                 message = (
-                    "Teleop paused, recording continues: X = HOME, A = save"
+                    "Control disabled, recording continues: X = HOME, B = enable"
                     if recording
-                    else "Teleop paused: X = HOME, B = follow again"
+                    else "Control disabled: X = HOME, B = enable"
                 )
             else:
-                message = "Teleop resumed: release and grip again to follow"
+                message = "Control enabled: release and grip again to follow"
     elif event.intent == "arm_toggle":
         enabled = not bool(runtime.collection_teleop_armed)
         message = _dispatch_teleop_command(
@@ -443,7 +451,7 @@ def handle_teleop_operator_event(
     else:
         accepted, message = _record_intent(event, config, runtime, session, execution, dispatch)
     session.last_error = "" if accepted else message
-    # VR buttons (A record, B ARM / pause, X HOME) were not in eva.log, so a press that did not
+    # VR buttons (A record, B enable / disable, X HOME) were not in eva.log, so a press that did not
     # start a recording could not be told from no press at all.
     (logger.info if accepted else logger.warning)(
         "[OPERATOR] source=vr intent=%s accepted=%s: %s", event.intent, accepted, message

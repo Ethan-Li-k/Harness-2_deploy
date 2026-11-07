@@ -1173,8 +1173,8 @@ def collect_stop_teleop(config: ConfigDict, runtime: RuntimeState, session: Sess
 
 
 def set_collection_teleop_paused(runtime: RuntimeState, paused: bool) -> None:
-    """PICO B while recording: stop (or resume) following the controllers; the recording
-    and the collection stream keep running. The arms hold the last command. Either way
+    """PICO B: disable (or enable) following the controllers; the collection stream and
+    any recording keep running. The arms hold the last command. Either way
     the controller anchors are dropped and following needs the grip released first, so
     a resume never jumps to where the hand went in the meantime (or after a HOME)."""
     runtime.collection_teleop_paused = bool(paused)
@@ -1231,8 +1231,6 @@ def collect_start(config: ConfigDict, runtime: RuntimeState, session: SessionSta
             return False
         if not activate_teleop(config, runtime, session):
             return False
-        if getattr(runtime, "collection_teleop_paused", False):
-            set_collection_teleop_paused(runtime, False)  # a new episode follows again
         logger_obj = runtime.episode_logger
         try:
             collection_min_capture_time = runtime.transport.clear_collection_backlog()

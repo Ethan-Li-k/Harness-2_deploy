@@ -55,6 +55,7 @@ def _runtime() -> tuple[RuntimeState, SessionState]:
         rollout_intervention_active=False,
         rollout_intervention_enabled=False,
         transport=_Transport(),
+        collection_teleop_paused=False,
     )
     session = SessionState(mode=SessionMode.COLLECT, status=SessionStatus.READY)
     return cast(RuntimeState, runtime), session
@@ -103,6 +104,8 @@ def _dispatch(command, _config, runtime, session) -> None:
         runtime.collection_teleop_active = True
         runtime.teleop_execution.active = True
         session.mode = SessionMode.COLLECT
+    elif command.startswith("web:collect_pause:"):
+        runtime.collection_teleop_paused = command.endswith(":on")
     elif command == "web:collect_home":
         session.last_error = ""
     elif command == "web:halt":
@@ -140,13 +143,20 @@ def test_dispatch_failure_is_rejected_and_acknowledged_once() -> None:
 
 
 def test_arm_toggle_uses_the_shared_collect_arm_command_while_inactive() -> None:
+    """2026-11-07: B = enable / disable control. With ARM on it only disables (pause)
+    and enables; ARM OFF -> ON still goes through the shared collect_arm command."""
     runtime, session = _runtime()
 
     _handle(runtime, session, 4, "arm_toggle")
     assert runtime.teleop_client.acks[-1][:2] == ("arm_toggle", True)
-    assert not runtime.collection_teleop_armed
+    assert runtime.collection_teleop_armed and runtime.collection_teleop_paused
 
     _handle(runtime, session, 5, "arm_toggle")
+    assert runtime.teleop_client.acks[-1][:2] == ("arm_toggle", True)
+    assert runtime.collection_teleop_armed and not runtime.collection_teleop_paused
+
+    _dispatch("web:collect_arm:off", None, runtime, session)
+    _handle(runtime, session, 6, "arm_toggle")
     assert runtime.teleop_client.acks[-1][:2] == ("arm_toggle", True)
     assert runtime.collection_teleop_armed
 

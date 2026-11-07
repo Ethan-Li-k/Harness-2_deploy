@@ -335,7 +335,10 @@ def test_collect_control_panel_renders_configured_input_hints_and_motion_states(
     assert 'id="collect-hint-record-toggle"' in html
     assert 'id="collect-hint-record-cancel"' in html
     assert 'id="collect-hint-home"' in html
-    assert 'armLabel.textContent = S.collectArmEnabled ? "ENABLED" : "LOCKED";' in html
+    assert (
+        'armLabel.textContent = S.collectArmEnabled ? (paused ? "DISABLED (B)" : "ENABLED") : "LOCKED";'
+        in html
+    )
     assert 'state = "unavailable"' in html
     assert 'state = "disabled"' in html
     assert 'state = "active"' in html

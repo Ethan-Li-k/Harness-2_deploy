@@ -1107,7 +1107,7 @@ def _handle_web_command(
             and session.mode is SessionMode.COLLECT
             and not runtime.collection_reset_active
         ):
-            # B then X: HOME while the arms are not following; a recording continues.
+            # Control disabled (B), then X: HOME; a recording continues and keeps it.
             run_collect_home_paused(config, runtime, session)
             return
         if (
@@ -1117,8 +1117,8 @@ def _handle_web_command(
             or bool(getattr(teleop_execution, "active", False))
         ):
             session.last_error = (
-                "Press B to pause teleop first, then X for HOME (the recording continues)"
-                if session.mode is SessionMode.COLLECT and session.status is SessionStatus.RUNNING
+                "Press B to disable control first, then X for HOME (a recording continues)"
+                if session.mode is SessionMode.COLLECT and runtime.collection_teleop_armed
                 else "Collection HOME requires ARM OFF"
             )
             logger.warning("Collection HOME rejected while teleop is armed or active")

@@ -1,6 +1,7 @@
-"""PICO recording flow (2026-11-07): A starts, B pauses following while the recording
-keeps running, X then drives HOME into the same episode, A saves (long A cancels).
-The saved episode covers HOME -> task -> HOME.
+"""PICO flow (2026-11-07, second version): B enables / disables control; X drives HOME
+only while disabled and a running recording keeps it; recording is a separate line:
+A starts, A again stops and saves, long A cancels, in every control state. An episode
+can so cover HOME -> task -> HOME.
 
 Goes through the real operator routing (handle_teleop_operator_event) with the real
 command dispatcher (run.handle_command) and the real HOME trajectory (reset_with_setup).
@@ -94,20 +95,21 @@ def _press(config, runtime, session, intent: str) -> tuple[bool, str]:
     return acks[0]
 
 
-def test_b_pauses_x_homes_into_the_recording_a_saves() -> None:
-    config, runtime, session, client = _setup()
+def test_b_enables_and_disables_x_homes_while_disabled_a_records_throughout() -> None:
+    config, runtime, session, client = _setup()  # ARM on, control enabled
     logger_obj = runtime.episode_logger
     assert _press(config, runtime, session, "record_toggle")[0]
     assert logger_obj.has_active_episode and session.status is SessionStatus.RUNNING
+    assert not runtime.collection_teleop_paused  # A does not change the control state
 
-    # X while still following: refused, nothing moves, the recording goes on.
+    # X while enabled: refused, nothing moves, the recording goes on.
     accepted, message = _press(config, runtime, session, "home")
     assert not accepted and "Press B" in message
     assert runtime.transport.published == [] and logger_obj.has_active_episode
 
-    # B: pause; the recording and ARM stay on, the anchors are dropped (grip released first).
+    # B: disable; the recording and ARM stay on, anchors dropped (grip released first).
     accepted, message = _press(config, runtime, session, "arm_toggle")
-    assert accepted and "recording continues" in message, message
+    assert accepted and "disabled" in message and "recording continues" in message, message
     assert runtime.collection_teleop_paused and runtime.collection_teleop_armed
     assert logger_obj.has_active_episode and session.status is SessionStatus.RUNNING
     assert client.resets[-1] is True
@@ -125,43 +127,65 @@ def test_b_pauses_x_homes_into_the_recording_a_saves() -> None:
     assert session.mode is SessionMode.COLLECT and session.status is SessionStatus.RUNNING
     assert runtime.collection_teleop_paused and not runtime.collection_reset_active
 
-    # A: stop and save, at HOME.
+    # A: stop and save; the control stays disabled.
     accepted, message = _press(config, runtime, session, "record_toggle")
     assert accepted and message == "Collection episode saved"
     assert logger_obj.saved == 1 and not logger_obj.has_active_episode
+    assert runtime.collection_teleop_paused
 
-    # The next A starts a new episode and follows again (after a grip release).
+    # Next episode: A records with control still disabled; B enables.
     assert _press(config, runtime, session, "record_toggle")[0]
-    assert logger_obj.has_active_episode and not runtime.collection_teleop_paused
+    assert logger_obj.has_active_episode and runtime.collection_teleop_paused
+    accepted, message = _press(config, runtime, session, "arm_toggle")
+    assert accepted and "enabled" in message and not runtime.collection_teleop_paused
+    assert logger_obj.has_active_episode
 
 
-def test_long_a_cancels_while_paused_and_b_resumes() -> None:
-    config, runtime, session, client = _setup()
+def test_long_a_cancels_in_any_control_state() -> None:
+    config, runtime, session, _client = _setup()
     logger_obj = runtime.episode_logger
     assert _press(config, runtime, session, "record_toggle")[0]
-    assert _press(config, runtime, session, "arm_toggle")[0]
-    accepted, message = _press(config, runtime, session, "arm_toggle")  # B again: follow again
-    assert accepted and "resumed" in message and not runtime.collection_teleop_paused
-    assert logger_obj.has_active_episode
-    assert _press(config, runtime, session, "arm_toggle")[0]  # paused again
-    accepted, message = _press(config, runtime, session, "record_cancel")
-    assert accepted and message == "Collection recording cancelled"
-    assert logger_obj.cancelled == 1 and logger_obj.saved == 0
+    assert _press(config, runtime, session, "record_cancel") == (True, "Collection recording cancelled")
+    assert _press(config, runtime, session, "arm_toggle")[0]  # disabled
+    assert _press(config, runtime, session, "record_toggle")[0]
+    assert _press(config, runtime, session, "record_cancel") == (True, "Collection recording cancelled")
+    assert logger_obj.cancelled == 2 and logger_obj.saved == 0
+    assert runtime.collection_teleop_paused  # cancelling does not touch the control
     assert _press(config, runtime, session, "record_cancel") == (False, "No recording to cancel")
 
 
-def test_b_without_recording_still_turns_arm_off() -> None:
+def test_x_homes_while_disabled_without_a_recording() -> None:
     config, runtime, session, _client = _setup()
-    assert _press(config, runtime, session, "arm_toggle")[0]
-    assert not runtime.collection_teleop_armed and not runtime.collection_teleop_paused
+    assert _press(config, runtime, session, "arm_toggle")[0]  # disabled, ARM stays on
+    assert runtime.collection_teleop_armed and runtime.collection_teleop_paused
+    accepted, message = _press(config, runtime, session, "home")
+    assert accepted and message == "HOME done", message
+    assert runtime.transport.published and runtime.episode_logger.actions == []
+    assert runtime.collection_teleop_paused  # still disabled after HOME
 
 
-def test_a_with_arm_off_turns_arm_on_and_records(monkeypatch) -> None:
+def test_b_from_arm_off_enables_control() -> None:
+    config, runtime, session, _client = _setup(armed=False)
+    # The shared collect_arm command (prewarm + activation) is covered elsewhere.
+    calls: list[str] = []
+
+    def dispatch(command, _config, rt, _session):
+        calls.append(command)
+        rt.collection_teleop_armed = rt.collection_teleop_active = True
+
+    event = TeleopOperatorEvent("pico", next(_ids), "arm_toggle", 1e9)
+    runtime.teleop_client.acknowledge_event = lambda *_a, **_k: None
+    handle_teleop_operator_event(event, config, runtime, session, dispatch=dispatch)
+    assert calls == ["web:collect_arm:on"] and not runtime.collection_teleop_paused
+
+
+def test_a_with_arm_off_records_with_control_disabled(monkeypatch) -> None:
     monkeypatch.setattr(app_run, "prewarm_teleop_ik", lambda *_args: True)
     config, runtime, session, client = _setup(armed=False)
     accepted, message = _press(config, runtime, session, "record_toggle")
     assert accepted and message == "Collection recording started", message
     assert runtime.collection_teleop_armed and runtime.collection_teleop_active
+    assert runtime.collection_teleop_paused  # recording does not enable control
     assert runtime.episode_logger.has_active_episode
 
 
