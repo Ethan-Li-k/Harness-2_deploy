@@ -621,6 +621,9 @@ def check_cameras(report: Report, devices: list[dict[str, str]] | None = None) -
 
 _STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3}) ")
 _NODE_START = re.compile(r"ARX X5 hardware node starting: pid=(\d+) epoch=([\d.]+)")
+# A log record that begins mid-line: the previous run died (power loss, reboot, kill)
+# before finishing its last line, and the next run's first record was appended to it.
+_GLUED_RECORD = re.compile(r"(?<=.)(?=\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} (?:DEBUG|INFO|WARNING|ERROR|CRITICAL) )")
 
 
 def _stamp(line: str) -> float | None:
@@ -655,7 +658,7 @@ def parse_node_session(text: str, pid: int | None = None) -> NodeSession:
 
     A run starts at the node's "starting: pid=... epoch=..." line. The epoch there gives
     the offset between the node's local time stamps and this process's time zone."""
-    lines = text.splitlines()
+    lines = _GLUED_RECORD.sub("\n", text).splitlines()
     starts = [(i, m) for i, line in enumerate(lines) if (m := _NODE_START.search(line))]
     if pid is not None:
         starts = [(i, m) for i, m in starts if int(m.group(1)) == pid]

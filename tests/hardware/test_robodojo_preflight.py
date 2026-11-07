@@ -1116,3 +1116,22 @@ def test_can_module_not_loaded_after_reboot_means_no_socket(tmp_path) -> None:
         "   can1      000    00000000  0000000000000000  0000000000000000         0  raw\n")
     counts, readable = preflight.can_listeners(proc, module)
     assert readable and counts.get("can1") == 1
+
+
+def test_a_run_appended_to_an_unfinished_line_keeps_its_own_clock() -> None:
+    """2026-11-07: the run before a power loss died mid-line (no newline); the next run's
+    start record was glued to that line, its time offset came from the old stamp, and
+    the fresh status read as 17329 s in the future."""
+    old = _run_log((5, LOW_VOLTAGE), pid=PID + 1, start=EPOCH - 5 * 3600).rstrip("\n")[:-40]  # cut mid-line
+    new = _run_log(*GOOD)
+    session = preflight.parse_node_session(old + new, pid=PID)
+    assert session.started and session.verified
+    assert session.started_at == pytest.approx(EPOCH)
+    assert session.status_time == pytest.approx(EPOCH + 5, abs=0.01)
+    assert session.power_loss_at is None  # the old run's fault is not this run's
+
+
+def test_run_hardware_starts_the_log_on_a_new_line() -> None:
+    text = (ROOT / "robodojo" / "run_hardware.sh").read_text(encoding="utf-8")
+    guard, tee = text.index('tail -c 1 "$ROBODOJO_LOG_DIR/hardware.log"'), text.index("exec tee -a")
+    assert guard < tee

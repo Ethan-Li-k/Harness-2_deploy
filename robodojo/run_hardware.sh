@@ -69,6 +69,10 @@ awk -v o="$GRIPPER_OPEN_POS" -v c="$GRIPPER_CLOSE_POS" 'BEGIN { exit !(o+0 > c+0
 echo "gripper calibration: SDK open=$GRIPPER_OPEN_POS (EVA 1.0) close=$GRIPPER_CLOSE_POS (EVA 0.0)"
 # Log through a tee that ignores Ctrl+C, so the node's shutdown (PROTECT + close) can
 # still write its output instead of hitting a broken pipe.
+# A run killed mid-line (power loss, reboot) leaves no final newline; start on a new line.
+if [[ -s "$ROBODOJO_LOG_DIR/hardware.log" && -n "$(tail -c 1 "$ROBODOJO_LOG_DIR/hardware.log")" ]]; then
+  echo >>"$ROBODOJO_LOG_DIR/hardware.log"
+fi
 exec > >(trap '' INT TERM; exec tee -a "$ROBODOJO_LOG_DIR/hardware.log") 2>&1
 exec "$PY" -X faulthandler examples/hardware/arx_x5/node.py \
   --obs-endpoint tcp://127.0.0.1:5555 \
