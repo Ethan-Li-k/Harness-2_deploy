@@ -488,10 +488,14 @@ def _udev_serial(tty: str) -> str | None:
     return match.group(1) if match else None
 
 
-def can_listeners() -> tuple[dict[str, int], bool]:
+def can_listeners(proc: Path = Path("/proc/net/can"),
+                  module: Path = Path("/sys/module/can")) -> tuple[dict[str, int], bool]:
+    """Receive filters per interface, and whether that is known. Right after a reboot the
+    af_can module (can.ko) is not loaded until the first PF_CAN socket is opened, so
+    /proc/net/can does not exist: then no process can hold a CAN socket, which is known."""
     listeners: dict[str, int] = {}
     readable = False
-    for path in Path("/proc/net/can").glob("rcvlist_*"):
+    for path in proc.glob("rcvlist_*"):
         try:
             text = path.read_text()
         except OSError:
@@ -499,6 +503,8 @@ def can_listeners() -> tuple[dict[str, int], bool]:
         readable = True
         for iface, count in parse_rcvlist(text).items():
             listeners[iface] = listeners.get(iface, 0) + count
+    if not readable and not proc.exists() and not module.exists():
+        return {}, True
     return listeners, readable
 
 
@@ -511,7 +517,7 @@ def check_can_idle(report: Report, ifaces: Sequence[str],
     counts, readable = can_listeners() if listeners is None else listeners
     if not readable:
         report.fail("CAN 无人占用", "读不到 /proc/net/can/rcvlist_*,无法确认没有程序打开了 CAN 套接字",
-                    "ls -l /proc/net/can/   # 需要 can 模块已加载")
+                    "ls -l /proc/net/can/ /sys/module/can   # can 模块已加载但读不到接收列表")
         return
     if counts.get("any"):
         report.fail("CAN 无人占用", f"有程序在所有 CAN 网卡上监听(any,{counts['any']} 条接收过滤)",

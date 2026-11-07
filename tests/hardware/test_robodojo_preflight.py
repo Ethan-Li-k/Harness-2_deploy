@@ -1101,3 +1101,18 @@ def test_check_hw_script_runs_the_diagnosis_and_gives_the_recovery_steps() -> No
         assert step in text, step
     for forbidden in ("bimanual", "slcand -", "ip link set", "run_hardware.sh"):
         assert forbidden not in text.split("set -uo pipefail", 1)[1], forbidden
+
+
+def test_can_module_not_loaded_after_reboot_means_no_socket(tmp_path) -> None:
+    """2026-11-07: after a reboot can.ko is not loaded yet, /proc/net/can is missing; that is
+    not a failure (no process can have a CAN socket). Missing rcvlist with the module loaded is."""
+    proc, module = tmp_path / "proc_net_can", tmp_path / "sys_module_can"
+    assert preflight.can_listeners(proc, module) == ({}, True)
+    module.mkdir()
+    assert preflight.can_listeners(proc, module) == ({}, False)
+    proc.mkdir()
+    (proc / "rcvlist_all").write_text(
+        "receive list 'rx_all':\n  device   can_id   can_mask      function          userdata       matches  ident\n"
+        "   can1      000    00000000  0000000000000000  0000000000000000         0  raw\n")
+    counts, readable = preflight.can_listeners(proc, module)
+    assert readable and counts.get("can1") == 1
