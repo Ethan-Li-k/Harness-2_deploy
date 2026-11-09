@@ -214,12 +214,13 @@ def load_clearance(config_path: str) -> Any:
     check = StationClearance.from_config(value, GROUP_NAMES)
     # Teleop lets the grippers meet for handovers (x5_vr.py min_gripper_distance_m) and
     # may use a smaller link distance; the automatic startup HOME moves with nobody
-    # steering, so its path keeps the PhysRSI distance for every key point pair.
+    # steering, so its path keeps the PhysRSI distance for every key point pair (also for the pairs
+    # teleop relaxes with safety.clearance.pair_limits_m).
     if check is not None:
         home = max(check.min_arm_distance_m, HOME_PATH_MIN_ARM_DISTANCE_M)
         if check.min_gripper_distance_m is not None:
             home = max(home, check.min_gripper_distance_m)
-        check = dataclasses.replace(check, min_arm_distance_m=home, min_gripper_distance_m=None)
+        check = dataclasses.replace(check, min_arm_distance_m=home, min_gripper_distance_m=None, pair_overrides=())
     return check
 
 

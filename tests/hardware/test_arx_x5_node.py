@@ -252,6 +252,21 @@ def test_auto_home_path_keeps_the_arm_distance_teleop_dropped() -> None:
     assert check.min_z_m == 0.0
 
 
+def test_auto_home_path_ignores_the_teleop_pair_relaxation_of_the_steady_preset() -> None:
+    """x5_vr_steady.py lets the left finger edges come to 2 cm of the right link6 in teleop; the
+    unattended startup HOME must still keep 0.10 m for every key point pair."""
+    from pathlib import Path
+
+    from core.config import load_config
+    from examples.hardware.arx_x5 import node as node_mod
+
+    path = Path(__file__).resolve().parents[2] / "robodojo" / "configs" / "x5_vr_steady.py"
+    assert load_config(path).collection.teleop.safety.clearance.pair_limits_m[0].min_m == 0.02
+    check = node_mod.load_clearance(str(path))
+    assert check.pair_overrides == ()
+    assert (check.pair_limits() == 0.10).all()
+
+
 def test_actions_are_applied_on_arrival_between_ticks() -> None:
     """2026-11-06 latency: an EVA action waited up to one 33 ms tick before reaching the
     SDK. Between ticks the node now waits on the action socket and applies at once."""

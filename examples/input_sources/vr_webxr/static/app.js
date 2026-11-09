@@ -324,6 +324,16 @@ window.addEventListener("resize", () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
+// Reconnect safety net: a close event can be missed (half-open TCP, page resumed from suspend),
+// so also check the socket on a timer and whenever the page becomes visible/online again.
+function ensureSocket() {
+  if (!socket || socket.readyState === WebSocket.CLOSED) connect();
+}
+setInterval(ensureSocket, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) ensureSocket(); });
+window.addEventListener("online", ensureSocket);
+window.addEventListener("pageshow", ensureSocket);
+
 if (passthrough) enterButton.textContent = "ENTER MR";
 if (!navigator.xr) errorLabel.textContent = "WEBXR UNAVAILABLE";
 connect();

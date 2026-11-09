@@ -35,6 +35,14 @@ say() { printf '[start_real] %s\n' "$*"; }
 die() { printf '[start_real] 错误 / ERROR: %s\n' "$*" >&2; exit 1; }
 
 HW_PID_FILE="$ROBODOJO_RUN_DIR/hardware.pid"
+# Headset log recorder in the background (robodojo/logs/pico/); stop_real.sh stops it.
+# It waits for the headset and survives headset restarts / adb drops.
+if [[ -f "$ROBODOJO_RUN_DIR/pico_logcat.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/pico_logcat.pid")" 2>/dev/null; then
+  :
+elif command -v adb >/dev/null 2>&1; then
+  setsid bash "$ROBODOJO_DIR/pico_logcat.sh" ${PICO_SERIAL:+"$PICO_SERIAL"} >>"$ROBODOJO_LOG_DIR/pico_logcat.console" 2>&1 </dev/null &
+  echo "$!" >"$ROBODOJO_RUN_DIR/pico_logcat.pid"
+fi
 STOP_HINT="cd ~/arx-x5-teleop && bash robodojo/stop_real.sh"
 running() { [[ -f "$ROBODOJO_RUN_DIR/$1.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/$1.pid")" 2>/dev/null; }
 # A node this script started: the pid leads its own session and runs the launcher/node.
@@ -150,6 +158,6 @@ cat <<EOF
   EVA 控制台: http://127.0.0.1:8080/
   头显: 进入 MR,开 ARM(B),握住 Grip 跟随;握住时看向工位正前方。
   ARM 开着时不要刷新或新开控制台页面(会被拒绝切换,先关 ARM)。
-  日志: $ROBODOJO_LOG_DIR/{hardware,eva,webxr}.log
+  日志: $ROBODOJO_LOG_DIR/{hardware,eva,webxr}.log  头显: $ROBODOJO_LOG_DIR/pico/
   停止: $STOP_HINT   (先 HOME;异常先断电)
 EOF

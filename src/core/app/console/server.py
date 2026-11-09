@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import multiprocessing
 import os
 import random
@@ -2892,8 +2893,9 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
+        saved = {key: record[key] for key in ("labels", "scores") if key in record}
         self._send_json(
-            200, {"ok": True, "episode": episode, "path": str(path.relative_to(dataset_dir))}
+            200, {"ok": True, "episode": episode, "path": str(path.relative_to(dataset_dir)), **saved}
         )
 
     def _requested_dataset_format(self, body: dict) -> str | None:
@@ -3193,6 +3195,44 @@ def collection_annotation_path(dataset_dir: Path, episode_index: int) -> Path:
 
 ANNOTATION_OUTCOMES = ("success", "failure", "invalid")
 _MAX_LABELS = 16
+# Separators of the label field: comma (also the full-width one), slash, semicolon, 、. Nothing is merged:
+# "2,2,3" is three entries (2, 2, 3) in the order typed, and a trailing separator never drops or adds one.
+_LABEL_SEPARATORS = re.compile(r"[,，/／;；、]+")
+
+
+def split_annotation_labels(raw: object) -> tuple[list[str], str]:
+    """The label entries of an annotation request, in order and with repeats, or (``[]``, error).
+
+    Accepts a text ("2,2,3", "2.0/3.0,5.0", "交接, 重试") or a list of such texts / numbers. Before
+    2026-11-08 repeated entries were merged, so a score "2,2,3" was saved as ["2", "3"]."""
+    if isinstance(raw, str):
+        items: list[object] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return [], "labels must be a list or comma-separated text"
+    labels: list[str] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+            return [], "labels must be a list or comma-separated text"
+        labels.extend(token.strip() for token in _LABEL_SEPARATORS.split(str(item)) if token.strip())
+    if len(labels) > _MAX_LABELS or any(len(label) > 64 for label in labels):
+        return [], f"labels: at most {_MAX_LABELS}, each at most 64 characters"
+    return labels, ""
+
+
+def _label_scores(labels: list[str]) -> list[float] | None:
+    """The labels as numbers (same order, repeats kept) when every one is a finite number, else None."""
+    values: list[float] = []
+    for label in labels:
+        try:
+            value = float(label)
+        except ValueError:
+            return None
+        if not math.isfinite(value):
+            return None
+        values.append(value)
+    return values
 
 
 def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
@@ -3223,13 +3263,10 @@ def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
     if outcome not in ANNOTATION_OUTCOMES:
         return {}, "outcome must be success, failure or invalid"
     raw_labels = body.get("labels", [])
-    if isinstance(raw_labels, str):
-        raw_labels = raw_labels.replace("，", ",").split(",")
-    if not isinstance(raw_labels, (list, tuple)):
-        return {}, "labels must be a list or comma-separated text"
-    labels = list(dict.fromkeys(str(item).strip() for item in raw_labels if str(item).strip()))
-    if len(labels) > _MAX_LABELS or any(len(label) > 64 for label in labels):
-        return {}, f"labels: at most {_MAX_LABELS}, each at most 64 characters"
+    labels_text = raw_labels.strip() if isinstance(raw_labels, str) else ""
+    labels, label_error = split_annotation_labels(raw_labels)
+    if label_error:
+        return {}, label_error
     record: dict[str, Any] = {
         "episode_index": episode,
         "stage_id": stage_id,
@@ -3238,6 +3275,11 @@ def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
     }
     if labels:
         record["labels"] = labels
+        if labels_text:
+            record["labels_text"] = labels_text  # exactly what was typed
+        scores = _label_scores(labels)
+        if scores is not None:
+            record["scores"] = scores
     note = str(body.get("note", "") or "").strip()
     if note:
         record["note"] = note

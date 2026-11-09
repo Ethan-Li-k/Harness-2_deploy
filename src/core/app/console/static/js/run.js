@@ -434,7 +434,10 @@ function updateGuide() {
       const enabled = collectEnabled();
       const collecting = !!collect.collecting;
       const hasPrompt = !!collectTaskValue();
-      const queue = collect.queue || [];
+      const allQueue = collect.queue || [];
+      // A job that failed to save stays in the queue for inspection; it is not "converting".
+      const queue = allQueue.filter((row) => row && row.status !== "failed");
+      const failedCount = allQueue.length - queue.length;
       let message = "";
       let hint = "";
       const done = enabled && hasPrompt && S.collectArmEnabled && !collecting && queue.length === 0;
@@ -458,7 +461,9 @@ function updateGuide() {
         hint = "Select a green item, then press REPLAY";
       } else {
         message = "Ready — click <b>START RECORD</b>";
-        hint = "Queue is collapsed by default; expand for details";
+        hint = failedCount
+          ? `${failedCount} episode(s) failed to save — see the queue for the reason`
+          : "Queue is collapsed by default; expand for details";
       }
       if ($("gb-msg")) $("gb-msg").innerHTML = message + collectInputSourceSuffix(s);
       if ($("gb-hint")) $("gb-hint").textContent = hint;

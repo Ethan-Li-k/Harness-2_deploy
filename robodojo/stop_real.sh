@@ -32,6 +32,8 @@ ours() {
   tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q -e 'examples/hardware/arx_x5/node.py' -e 'run_hardware.sh'
 }
 
+stop_pico_logcat() { bash "$ROBODOJO_DIR/stop_pico_logcat.sh" || true; }
+
 # Any process of that session still running (an exited, not yet reaped one does not count).
 session_alive() { ps -o stat= --sid "$1" 2>/dev/null | grep -qv '^Z'; }
 
@@ -52,6 +54,7 @@ if [[ -z "$HW_PID" ]]; then
     say "A hardware node not started by start_real.sh is running: Ctrl+C it in its terminal (HOME first)."
     exit 1
   fi
+  stop_pico_logcat
   say "没有由 start_real.sh 启动的硬件节点 / no hardware node to stop"
   exit 0
 fi
@@ -78,4 +81,5 @@ if session_alive "$HW_PID"; then
   exit 1
 fi
 rm -f "$HW_PID_FILE"
+stop_pico_logcat
 say "全部已停止;两臂处于阻尼 / everything stopped; the arms are in damping."

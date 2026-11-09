@@ -18,6 +18,8 @@ from robots.safety import (clip_within_tolerance, validate_joint_positions, boun
                            limit_toward_measured, clip_to_limits,
     DEFAULT_TELEOP_MAX_QPOS_STEP, DEFAULT_FEEDBACK_TOLERANCE_RAD)
 from teleop_client import build_client
+from robots.smoothing import JointSmoother, JointSmoothingConfig
+from teleop_client.diag import ArmLog, log_dir
 from teleop_client.base import (
     CanonicalEefCommand,
     QposCommand,
@@ -87,6 +89,11 @@ class TeleopExecutionState:
     # arm that trails (or is blocked) does not build up a growing command error. One
     # value for every arm joint, or one per joint of an arm (J1..Jn, same for each arm).
     max_command_lead_rad: float | tuple[float, ...] = 0.0
+    # Opt-in joint-space smoothing of the solved command (safety.command_smoothing), see
+    # robots/smoothing.py; None = off.
+    smoother: JointSmoother | None = None
+    # VR_POSE_LOG_DIR: per-arm log of the IK stages (teleop_client/diag.py), created lazily.
+    arm_logs: dict[int, ArmLog | None] = dataclasses.field(default_factory=dict)
     # Once-per-second follow summary in the log: is the arm limited by the step cap,
     # the lead cap, or its own lag? (See _note_follow.)
     follow_window_start: float = float("-inf")
@@ -188,6 +195,8 @@ def setup_teleop(config: ConfigDict, runtime: RuntimeState) -> None:
         ),
         max_command_lead_rad=_lead_setting(safety.get("max_command_lead_rad", 0.0)),
     )
+    smoothing = JointSmoothingConfig.from_config(safety.get("command_smoothing"))
+    state.smoother = None if smoothing is None else JointSmoother(smoothing)
     for name in ("max_qpos_step", "max_position_error_m", "max_orientation_error_rad"):
         value = getattr(state, name)
         if not np.isfinite(value) or value <= 0:
@@ -839,6 +848,7 @@ def _solve_eef_command(
     solved = _freeze_inactive_arm_joints(runtime, solved, previous, active)
     moving = list(active)
     holds: list[str] = []
+    stages: dict[str, np.ndarray] = {"ik": np.asarray(solved, dtype=np.float64).copy()}  # raw IK + J6 roll
     for arm_index, name in enumerate(names):
         if not moving[arm_index]:
             continue
@@ -856,6 +866,7 @@ def _solve_eef_command(
             moving[arm_index] = False
             holds.append(f"{name} held: {error}")
     solved = _freeze_inactive_arm_joints(runtime, solved, previous, tuple(moving))
+    stages["proj"] = np.asarray(solved, dtype=np.float64).copy()  # inside the command range
     if any(moving):
         try:
             tracked = forward_canonical_eef(config, runtime, solved).reshape(-1)[:expected]
@@ -885,6 +896,7 @@ def _solve_eef_command(
                 holds.append(f"{name} held: IK orientation error {orientation_error:.4f} rad")
     if any(moving):
         solved = _freeze_inactive_arm_joints(runtime, solved, previous, tuple(moving))
+        solved = _smooth_command(runtime, state, solved, previous, moving, command, now)
         candidate = _limit_qpos(runtime, state, solved, previous)
         state.follow_tick_step_capped = _joints_differ(runtime, solved, candidate)
     else:
@@ -897,9 +909,72 @@ def _solve_eef_command(
     held = tuple(on and not m for on, m in zip(engaged, moving, strict=True))
     state.rebase_arms = held if any(held) else ()
     note = "; ".join(holds)
+    stages["cand"] = np.asarray(candidate, dtype=np.float64).copy()
+    _log_arm_stages(runtime, state, now, active, moving, action, raw_qpos, stages, note)
     if not any(moving) and not must_publish and not _hold_changed(runtime, action, previous):
         return None, note  # nothing to change: the arms keep their last command
     return action, note
+
+
+def _smooth_command(
+    runtime: RuntimeState,
+    state: TeleopExecutionState,
+    solved: np.ndarray,
+    previous: np.ndarray,
+    moving: list[bool],
+    command: CanonicalEefCommand,
+    now: float | None,
+) -> np.ndarray:
+    """Opt-in joint smoothing (robots/smoothing.py) of the arms that move this tick. An arm that
+    was just engaged, or was held, restarts from its last command so nothing lags a stale value."""
+    smoother = state.smoother
+    if smoother is None:
+        return solved
+    stamp = time.monotonic() if now is None else float(now)
+    out = np.asarray(solved, dtype=np.float32).copy()
+    for arm_index, joints in enumerate(_arm_joint_indices(runtime)):
+        engaged_now = arm_index < len(command.latched_arms) and command.latched_arms[arm_index]
+        if not moving[arm_index] or engaged_now:
+            smoother.prime(arm_index, np.asarray(previous, dtype=np.float64)[joints], stamp)
+            if not moving[arm_index]:
+                continue
+        out[joints] = smoother.apply(arm_index, np.asarray(solved, dtype=np.float64)[joints], stamp).astype(np.float32)
+    return out
+
+
+def _log_arm_stages(
+    runtime: RuntimeState,
+    state: TeleopExecutionState,
+    now: float | None,
+    active: tuple[bool, ...],
+    moving: list[bool],
+    action: np.ndarray,
+    raw_qpos: np.ndarray,
+    stages: dict[str, np.ndarray],
+    note: str,
+) -> None:
+    """VR_POSE_LOG_DIR diagnosis: one row per engaged arm (never raises into the teleop loop)."""
+    if log_dir() is None:
+        return
+    try:
+        stamp = time.monotonic() if now is None else float(now)
+        names = _arm_names(runtime)
+        for arm_index, joints in enumerate(_arm_joint_indices(runtime)):
+            if not active[arm_index]:
+                continue
+            if arm_index not in state.arm_logs:
+                state.arm_logs[arm_index] = ArmLog.from_env(names[arm_index])
+            log = state.arm_logs[arm_index]
+            if log is None:
+                continue
+            arm_stages = {key: np.asarray(value)[joints] for key, value in stages.items()}
+            arm_stages["act"] = np.asarray(action, dtype=np.float64)[joints]
+            arm_stages["meas"] = np.asarray(raw_qpos, dtype=np.float64)[joints]
+            grip = float(np.asarray(action, dtype=np.float64)[joints[-1] + 1])
+            log.write(stamp, True, bool(moving[arm_index]), bool(state.follow_tick_step_capped), grip, note, arm_stages)
+    except Exception as error:  # noqa: BLE001 - diagnosis must never cost a published action
+        state.arm_logs = {index: None for index in range(8)}
+        logger.warning("VR arm log stopped: %s", error)
 
 
 def _joints_differ(runtime: RuntimeState, first: np.ndarray, second: np.ndarray) -> bool:

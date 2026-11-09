@@ -431,12 +431,15 @@ def test_vnew_pitch_tilts_about_the_fingertip_led_by_j4(side, pitch) -> None:
 def test_vnew_yaw_is_mainly_j5(side, yaw) -> None:
     """Yaw about the J6 origin (yaw_pivot_offset_m [0, 0, 0]): J5 does it, J1 a little."""
     dq, d0, d1, tip = _closed_loop(side, [0, yaw, 0])
-    assert _angle(d0, d1) == pytest.approx(abs(yaw) - DEADBAND, abs=0.02)
+    # The preset's yaw_scale (1.2 since 2026-11-07) multiplies the yaw left after the deadband.
+    scale = float(load_config(REAL_CFG).collection.teleop.client.get("yaw_scale", 1.0))
+    expected = scale * (abs(yaw) - DEADBAND)
+    assert _angle(d0, d1) == pytest.approx(expected, abs=0.02)
     assert int(np.argmax(np.abs(dq))) == 4, np.degrees(dq)  # J5 leads
     assert abs(dq[4]) > 5.0 * abs(dq[0]), np.degrees(dq)  # J1 only assists
     assert abs(dq[5]) < 0.01  # J6 keeps the roll
     # The fingertip swings with the yaw like a hand turning at the wrist (~13 cm x angle).
-    assert tip == pytest.approx(0.13 * 2 * np.sin((abs(yaw) - DEADBAND) / 2), abs=0.01)
+    assert tip == pytest.approx(0.13 * 2 * np.sin(expected / 2), abs=0.01)
 
 
 @pytest.mark.parametrize("side", ["left", "right"])

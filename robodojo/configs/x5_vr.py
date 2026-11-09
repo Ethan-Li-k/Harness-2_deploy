@@ -136,7 +136,12 @@ collection = dict(
             # 偏航:方向反了改成 -1.0;yaw_scale 范围 0~2;手柄偏航轴: WebXR grip 的 +Y
             # (正角度 = 指向轴向左)。
             yaw_sign=1.0,
-            yaw_scale=1.0,
+            # 2026-11-07: 1.0 -> 1.2 (user: yaw does not follow in the charger handover, +20%
+            # sensitivity). Only the yaw channel: roll / pitch / position stay 1:1, so J6, J4
+            # and the reach are unchanged. It scales the angle AFTER the coupling deadband
+            # below, so it does not bring back a yaw that the deadband swallowed (hand roll
+            # >= 60 deg); see tools/vr_pose_compare.py to measure that on a real handover.
+            yaw_scale=1.2,
             yaw_controller_axis=[0.0, 1.0, 0.0],
             # 跟踪点 / 旋转中心(link6 坐标系, m)。2026-11-06 用户:指尖为原点 -> [0.13, 0, 0]
             # (指尖在 link6 +x 0.13 m,也在 J6 轴上,所以滚转仍只转 J6;俯仰/偏航时指尖不动,

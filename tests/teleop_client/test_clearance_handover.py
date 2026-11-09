@@ -157,3 +157,65 @@ def test_teleop_config_checks_links_at_8_cm_and_lets_grippers_meet(x5) -> None:
     assert (limits[mask] == pytest.approx(0.08))
     # The 01:28 contact: left link5 3.6 cm from a right finger edge, a link pair.
     assert limits[check.links.index("link5"), -2] == pytest.approx(0.08)
+
+
+# ---------------------------------------------------------------- pair_limits_m (x5_vr_steady.py)
+STEADY_CFG = "robodojo/configs/x5_vr_steady.py"
+
+
+def test_steady_preset_relaxes_only_left_finger_edges_to_the_right_wrist(x5) -> None:
+    """2026-11-08: the left finger edges may come to 2 cm of the right link6; every other pair keeps 8 cm."""
+    default, steady = _check(REAL_CFG), _check(STEADY_CFG)
+    names = [*steady.links, "tip", "edgeA", "edgeB"]
+    link6 = names.index("link6")
+    a, b = default.pair_limits(), steady.pair_limits()
+    changed = np.argwhere(a != b)
+    assert sorted(map(tuple, changed.tolist())) == [(names.index("edgeA"), link6), (names.index("edgeB"), link6)]
+    assert b[names.index("edgeA"), link6] == pytest.approx(0.02) and b[names.index("edgeB"), link6] == pytest.approx(0.02)
+    assert b[link6, names.index("edgeA")] == pytest.approx(0.08)    # the mirror pair (right edge, left link6) is unchanged
+    assert b[names.index("tip"), link6] == pytest.approx(0.08)
+    assert (b[-3:, -3:] == 0.0).all()                               # the grippers still meet
+
+
+def test_pair_limits_apply_per_pair_not_to_the_whole_arm() -> None:
+    """Head-on point arms: the right link origin swings to 5 cm of the left tip. In this symmetric model the
+    right tip is then also 5 cm from the left origin, so two mirrored pairs are involved. Refused at the 8 cm
+    link distance; still refused when only one of the two pairs is relaxed to 2 cm; accepted when both are."""
+    def build(pairs):
+        return StationClearance.from_config(
+            dict(links=["a"], tool_link="a", tool=dict(length_m=0.13, axis=[1, 0, 0], finger_axis=[0, 1, 0], half_span_m=0.0),
+                 arms=dict(left_arm=dict(base_xyz_m=[0, 0.3, 0], base_yaw_deg=0), right_arm=dict(base_xyz_m=[0, -0.3, 0], base_yaw_deg=180)),
+                 min_z_m=0.0, min_arm_distance_m=0.08, min_gripper_distance_m=0.0, pair_limits_m=pairs),
+            GROUPS,
+        )
+
+    solver = _PointSolver()
+    measured = _tips_apart(0.05)
+    command = measured.copy()
+    command[3] = -0.025  # the right origin swings to 5 cm of the left tip
+    left, right = build(None).points(solver, command)
+    assert np.linalg.norm(left[1] - right[0]) < 0.08 and np.linalg.norm(left[0] - right[1]) < 0.08
+    one_way = [dict(left="tip", right="a", min_m=0.02), dict(left="edge", right="a", min_m=0.02)]
+    mirror = [dict(left="a", right="tip", min_m=0.02), dict(left="a", right="edge", min_m=0.02)]
+    assert [i for i, _ in build(None).violations(solver, command, measured, _POINT_ARMS)] == [1]
+    assert build(one_way).violations(solver, command, measured, _POINT_ARMS) != []   # the mirrored pair still holds
+    both = build(one_way + mirror)
+    assert both.violations(solver, command, measured, _POINT_ARMS) == []
+    # 2 cm is still a limit: the origin 1 cm from the tip is refused.
+    too_close = measured.copy()
+    too_close[3] = 0.015  # right base is turned 180 deg: its origin at station x -0.015, 1 cm from the left tip
+    left, right = both.points(solver, too_close)
+    assert np.linalg.norm(left[1] - right[0]) < 0.02
+    assert both.violations(solver, too_close, measured, _POINT_ARMS) != []
+
+
+def test_pair_limits_m_validation() -> None:
+    base = dict(links=["a", "b"], tool_link="b", tool=dict(length_m=0.1, axis=[1, 0, 0], finger_axis=[0, 1, 0], half_span_m=0.05),
+                arms=dict(left_arm=dict(base_xyz_m=[0, 0.3, 0], base_yaw_deg=0), right_arm=dict(base_xyz_m=[0, -0.3, 0], base_yaw_deg=180)),
+                min_z_m=0.0, min_arm_distance_m=0.08)
+    ok = StationClearance.from_config({**base, "pair_limits_m": [dict(left="edge", right="b", min_m=0.02)]}, GROUPS)
+    assert ok.pair_overrides == (((3, 4), (1,), 0.02),)
+    for bad in ([dict(left="elbow", right="b", min_m=0.02)], [dict(left="edge", right="b")],
+                [dict(left="edge", right="b", min_m=-1)], [dict(left="edge", right="b", min_m=0.02, extra=1)], "edge"):
+        with pytest.raises(ValueError):
+            StationClearance.from_config({**base, "pair_limits_m": bad}, GROUPS)

@@ -300,6 +300,12 @@ def handle_teleop_operator_event(
     elif getattr(runtime, "collection_reset_active", False) or (
         getattr(runtime, "collection_reset_finished_at", 0.0) > 0
         and event.received_at <= runtime.collection_reset_finished_at
+        # A short A pressed during HOME while a recording is running is a save: it
+        # moves nothing, and dropping it left the operator pressing A to no effect.
+        and not (
+            event.intent == "record_toggle"
+            and _collection_recording(runtime, session)
+        )
     ):
         message = "Control received before HOME completed; repeat it after reset"
     elif runtime.rl_active and event.intent in {

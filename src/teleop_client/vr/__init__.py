@@ -78,6 +78,13 @@ def _rotation_scale(value: object, field: str) -> float:
     return parsed
 
 
+def _swing_clamp(value: object, field: str) -> float:
+    parsed = _finite(value, field)
+    if not (parsed == 0.0 or 30.0 <= parsed <= 175.0):
+        raise ValueError(f"{field} must be 0 (off) or within [30, 175]")
+    return parsed
+
+
 def _pivot(value: object, field: str) -> list[float] | None:
     if value is None:
         return None
@@ -254,6 +261,7 @@ def _parse_client_config(
     shared_roll_coupling = config.get("roll_coupling", 0.0)
     shared_hand_pivot = config.get("hand_pivot_offset_m")
     shared_yaw_pivot = config.get("yaw_pivot_offset_m")
+    shared_swing_clamp = config.get("swing_clamp_deg", 0.0)
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -341,6 +349,9 @@ def _parse_client_config(
                 "roll_coupling": _bounded(raw.get("roll_coupling", shared_roll_coupling), f"{field}.roll_coupling", 0.0, 1.0),
                 "hand_pivot_offset_m": _pivot(
                     raw.get("hand_pivot_offset_m", shared_hand_pivot), f"{field}.hand_pivot_offset_m"
+                ),
+                "swing_clamp_deg": _swing_clamp(
+                    raw.get("swing_clamp_deg", shared_swing_clamp), f"{field}.swing_clamp_deg"
                 ),
                 "yaw_pivot_offset_m": _pivot(
                     raw.get("yaw_pivot_offset_m", shared_yaw_pivot), f"{field}.yaw_pivot_offset_m"

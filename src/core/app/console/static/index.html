@@ -294,7 +294,7 @@
           <div class="panel-h"><span class="step-badge">5</span>EPISODE 标注 <span class="n" id="collect-annotation-episode">—</span></div>
           <div class="card">
             <div class="kv"><span class="k">stage_id</span><input class="review-note" id="collect-annotation-stage" type="number" min="0" step="1" value="0" style="width:100%"></div>
-            <div class="kv"><span class="k">标签</span><input class="review-note" id="collect-annotation-labels" type="text" placeholder="可选,逗号分隔,如 交接,重试" style="width:100%"></div>
+            <div class="kv"><span class="k">标签</span><input class="review-note" id="collect-annotation-labels" type="text" placeholder="可选,逗号或斜杠分隔,按输入顺序原样保存(重复项也保留),如 2,2,3 或 2.0/3.0,5.0 或 交接,重试" style="width:100%"></div>
             <div class="annotation-outcomes" style="display:flex;gap:6px;margin-top:6px">
               <button class="btn" id="b-collect-annotation-success" data-outcome="success" style="flex:1">✓ 成功</button>
               <button class="btn" id="b-collect-annotation-failure" data-outcome="failure" style="flex:1">✗ 失败</button>

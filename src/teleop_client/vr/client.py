@@ -26,6 +26,7 @@ from teleop_client.base import (
     TeleopStatus,
     ToolFloor,
 )
+from teleop_client.vr.diag_log import RawFrameLog
 from teleop_client.vr.retarget import (
     ArmRetargeter,
     GripperMapping,
@@ -371,6 +372,7 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
                 if value.get("yaw_pivot_offset_m") is None
                 else np.asarray(value.get("yaw_pivot_offset_m"), dtype=np.float64)
             ),
+            swing_clamp_deg=float(cast(float, value.get("swing_clamp_deg", 0.0))),
             label=f"{hand}",
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),
@@ -431,6 +433,7 @@ class VrTeleopClient:
         self._events: list[TeleopOperatorEvent] = []
         self._event_cursor: dict[str, int] = {}
         self._frame: VrPoseFrame | None = None
+        self._raw_logs: dict[str, RawFrameLog | None] = {}  # VR_POSE_LOG_DIR: every accepted PICO frame
         self._session_id = ""
         self._last_seq = -1
         self._node_seen_at: float | None = None
@@ -657,6 +660,15 @@ class VrTeleopClient:
             if acknowledgements is not None:
                 acknowledgements.close(linger=0)
 
+    def _log_raw_frame(self, frame: VrPoseFrame) -> None:
+        """Diagnosis only (VR_POSE_LOG_DIR): the frame exactly as PICO sent it, at its own rate."""
+        for hand, controller in frame.controllers.items():
+            if hand not in self._raw_logs:
+                self._raw_logs[hand] = RawFrameLog.from_env(hand)
+            log = self._raw_logs[hand]
+            if log is not None:
+                log.write(frame.received_at, frame.seq, frame.client_time_ms, controller)
+
     def _ingest(self, payload: bytes) -> None:
         raw = _parse_envelope(payload)
         message_type = raw.get("type")
@@ -703,6 +715,7 @@ class VrTeleopClient:
                     return
                 self._last_seq = frame.seq
                 self._frame = frame
+                self._log_raw_frame(frame)
                 if not previous_connected or previous_error:
                     self._generation += 1
                 self._node_seen_at = now

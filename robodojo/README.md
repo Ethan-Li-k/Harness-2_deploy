@@ -220,6 +220,17 @@ eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: 
 - 标注(2026-11-06 简化,不再填 giver):COLLECT 页第 5 个面板"EPISODE 标注"。每条保存后点一下 **✓ 成功 / ✗ 失败 / ⊘ 失效** 即写入 `meta/annotations/episode_XXXXXX.json`(失效 = 这条不能用,如摆放或录制失误)。stage_id 和"标签"(可选,逗号分隔)提前填好会保留到下一条,不填也行。JSON 字段:`episode_index`、`stage_id`、`outcome`(success/failure/invalid)、`success`(true/false,失效为 null)、可选 `labels`、`task`、`dataset`、`annotated_at`。默认标最新保存的一条;先在队列里点选某条可改标那条;重复点击会覆盖。
 - 2026-11-06 修复录制截尾:VR 遥操作时原来每发一次动作才取一帧观测,积压滞后 16~22 s,按 A 时最后这段被丢掉(当天 episode 0/1/2 分别少了 16/22.5/18 s 结尾,无法恢复)。现在每拍取完已到达的观测,按 A 时先收齐到按下时刻再保存。
 - 交付(插头任务规范 v1,`lzk5090:/lizekai/RSIws/data/real/_spec/validate_plug_delivery.py`):`~/anaconda3/envs/lerobot044/bin/python robodojo/deliver_plug.py <raw 目录> <输出目录>`,只取标注为成功的 episode,J1 换到官方零位(左 -π/2、右 +π/2),夹爪 state 用实测值,输出 LeRobot v3.0;再用规范脚本校验(先数值,看图后加 `--visual-ok`)。录制结束前两臂要静止约 1 s(规范要求最后 10 帧静止)。
+- 两个下游的统一导出(raw 只读不改,一套代码两个配置):`~/anaconda3/envs/lerobot044/bin/python robodojo/export_plug.py <raw 目录> <输出目录> --profile p1|p2 [--zero raw|sim] [--episodes ..] [--operator 名字] [--layouts 3=A,5=B] [--include-red]`。
+  `p1` = 上面 deliver_plug.py 的交付(仿真零位、v3.0,与旧工具逐值一致);`p2` = EXACT 真机数据规格 v1(真机控制器零位、v2.1、eef xyzw、modality.json、README.md、success/quality/layout_id 等、首尾静止裁到 1 s,只导出成功且 quality green 的 episode)。
+  导出后用 `~/Downloads/EXACT_realdata_spec/check_realdata.py <输出目录> --expect-task "Plug the charger into the power strip." --sheet sheet.jpg` 检查。测试:`tests/teleop_client/test_export_plug.py`。
+- 三份命名导出(原始数据只读不改):`bash robodojo/export_all.sh <raw 目录> <目标目录> [日期] [-- 额外参数]` 一次生成
+  `plug_<日期>_p1_simzero_v30`(项目 1 规格 v1:仿真零位、v3.0)、`plug_<日期>_p2_rawzero_v21`(项目 2:真机控制器零位、v2.1)、
+  `plug_<日期>_p2_simzero_v21`(项目 2 若部署端要 sim 零位)。每份有 `export_manifest.json`,带原始数据的 sha256 指纹;导出器拒绝写进 raw 目录,导出前后指纹不同会丢弃导出。
+- 插入对准抖动诊断(rec-home-v2 配置,日志默认关闭):`bash robodojo/record_chain.sh [TAG] [slow]`(用预设时 `EVA_CONFIG=robodojo/configs/x5_vr_steady.py bash robodojo/record_chain.sh steady`)。
+  它设好 `VR_POSE_LOG_DIR=robodojo/logs/chain/<时间>_<TAG>`、写 `meta.json`(git 版本、未提交差异哈希、实际使用的遥操作配置、时钟对应),再调用 `start_real.sh`。
+  记录三层:`vr_raw_*`(PICO 原始帧,~85 Hz)、`vr_pose_*`(重定向:手→目标→实测 link6)、`arm_*`(IK 各阶段:ik→proj→cand→act→实测,含 hold 原因)。`t` 列是 `time.monotonic()`,与数据集 `capture_time` 同一时钟。
+  事后 `python tools/vr_chain_report.py <日志目录>` 给出 PICO 噪声、重定向增益/反向/延迟、各阶段抖动阶梯、贴限位邻近关节抖动,并指出抖动在哪一级增长。
+- 可选预设 `robodojo/configs/x5_vr_steady.py`(默认 x5_vr.py 不变):手臂层 `safety.command_smoothing`(关节空间 One Euro,min_cutoff 3 Hz、beta 3;离线在录制命令上抖动 -41%、约 +34 ms 延迟,见 `src/robots/smoothing.py`)、PICO 层 `client.swing_clamp_deg=150`(俯仰/偏航展开并限幅,避免摆过半圈后反向)。测试:`tests/teleop_client/test_steady_preset.py`、`test_vr_chain_report.py`、`test_vr_pose_log.py`。
 - PICO 按键(2026-11-07 第二版):控制、回零、录制三件事分开。
   - 右手 B = **使能 / 失能**:失能时按 B 使能,握住握把即可遥操作;再按 B 失能,两臂停在原处保持。ARM 关着时按 B 会先开 ARM 并使能。B 不影响录制。
   - 左手 X = **回零**:只在失能状态下有效(使能时按 X 会被拒绝,提示先按 B),两臂平滑回零位;正在录制时回零过程录进当前这条,不打断录制。

@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from teleop_client.base import ToolFloor
+from teleop_client.vr.diag_log import PoseLog
 
 logger = logging.getLogger(__name__)
 
@@ -301,6 +302,7 @@ class ArmRetargeter:
         roll_coupling: float = 0.0,
         hand_pivot_offset_m: np.ndarray | None = None,
         yaw_pivot_offset_m: np.ndarray | None = None,
+        swing_clamp_deg: float = 0.0,
         label: str = "",
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
@@ -373,6 +375,15 @@ class ArmRetargeter:
             raise ValueError("yaw_scale must be in [0, 2]")
         self._yaw_sign, self._yaw_scale = float(yaw_sign), float(yaw_scale)
         self._yaw_axis: np.ndarray | None = None  # in the arm base, fixed per engagement
+        # swing_clamp_deg > 0 (opt-in): the pitch / yaw of the hand swing are unwrapped like the roll
+        # and limited to +-swing_clamp_deg. Without it twist_angle() wraps at +-180 deg, so a hand
+        # swinging through a half turn flips the gripper's pitch / yaw the other way, and near that
+        # point the decomposition amplifies the controller's noise (offline: x7 at 170 deg).
+        if not np.isfinite(swing_clamp_deg) or not (swing_clamp_deg == 0.0 or 30.0 <= swing_clamp_deg <= 175.0):
+            raise ValueError("swing_clamp_deg must be 0 (off) or within [30, 175]")
+        self._swing_clamp = float(np.radians(swing_clamp_deg))
+        self._swing_prev = np.zeros(2)  # last wrapped raw (pitch, yaw)
+        self._swing_unwrapped = np.zeros(2)
         # Roll leaking into pitch/yaw (2026-11-06: a hand roll also turned J5): the real
         # wrist roll axis is not exactly the grip -Z, so a roll decomposes partly into
         # pitch/yaw. Pitch and yaw pass through a soft deadband of
@@ -403,6 +414,8 @@ class ArmRetargeter:
                 raise ValueError("yaw_pivot_offset_m must be a finite 3D vector shorter than 0.5 m")
             self._yaw_pivot = yaw_pivot
         self._label = label or "arm"
+        self._pose_log = PoseLog.from_env(self._label)  # None unless VR_POSE_LOG_DIR is set
+        self._diag_values: tuple[float, float, float, float] | None = None
         self._last_diag_at: float | None = None
         self._diag = ""
         self._engaged_rotation: np.ndarray | None = None
@@ -438,6 +451,8 @@ class ArmRetargeter:
         self._roll = 0.0
         self._pitch_axis = None
         self._yaw_axis = None
+        self._swing_prev = np.zeros(2)
+        self._swing_unwrapped = np.zeros(2)
 
     @staticmethod
     def _measured(value: np.ndarray) -> np.ndarray:
@@ -498,6 +513,14 @@ class ArmRetargeter:
         if not controller.valid or controller.pose is None:
             raise ValueError(f"VR {controller.hand} controller is not tracked")
         status = self._retarget(controller, measured, gripper, rebase=rebase, dt=dt)
+        if self._pose_log is not None:
+            self._pose_log.write(
+                now, status.latched,
+                np.asarray(controller.pose.position, dtype=np.float64),
+                np.asarray(controller.pose.orientation_xyzw, dtype=np.float64),
+                measured, np.asarray(status.target_eef, dtype=np.float64),
+                self._diag_values, self._roll, status.tool_roll,
+            )
         if self._diag and now is not None and (self._last_diag_at is None or now - self._last_diag_at >= 1.0):
             # Calibration aid: how the hand rotation decomposes (eva.log).
             logger.info("VR %s %s", self._label, self._diag)
@@ -519,6 +542,16 @@ class ArmRetargeter:
         swing, _ = Rotation.align_vectors([axis_target], [axis_now])
         executed = self._tool_floor.min_origin_z(swing.as_matrix() @ now)
         return max(floor, executed) + _ROLL_FLOOR_MARGIN_M
+
+    def _swing_input(self, channel: int, raw: float) -> float:
+        """The pitch (0) / yaw (1) that is applied: ``raw`` itself, or with swing_clamp_deg the
+        unwrapped angle limited to +-swing_clamp_deg."""
+        if self._swing_clamp <= 0.0:
+            return raw
+        step = (raw - self._swing_prev[channel] + np.pi) % (2.0 * np.pi) - np.pi
+        self._swing_prev[channel] = raw
+        self._swing_unwrapped[channel] += step
+        return float(np.clip(self._swing_unwrapped[channel], -self._swing_clamp, self._swing_clamp))
 
     def _tool_pitch_axis(self, home_rotation: np.ndarray) -> np.ndarray:
         """The base-frame axis a positive pitch turns the tool axis about: horizontal,
@@ -588,6 +621,8 @@ class ArmRetargeter:
             self._roll = 0.0
             self._pitch_axis = None
             self._yaw_axis = None
+            self._swing_prev = np.zeros(2)
+            self._swing_unwrapped = np.zeros(2)
         else:
             assert self._reference_position is not None and self._reference_rotation is not None
             incremental_position = position_xr - self._reference_position
@@ -617,7 +652,7 @@ class ArmRetargeter:
                 swing = local @ Rotation.from_rotvec(twist * self._roll_controller_axis).as_matrix().T
                 raw_pitch = twist_angle(swing, self._pitch_controller_axis)
                 deadband = self._coupling_deadband + self._roll_coupling * min(abs(self._roll), np.pi)
-                pitch = self._pitch_sign * self._pitch_scale * _soft_deadband(raw_pitch, deadband)
+                pitch = self._pitch_sign * self._pitch_scale * _soft_deadband(self._swing_input(0, raw_pitch), deadband)
                 if self._pitch_axis is None:
                     self._pitch_axis = self._tool_pitch_axis(home_rotation)
                 raw_yaw = yaw = 0.0
@@ -625,13 +660,14 @@ class ArmRetargeter:
                 if self._rotation_mode == "roll_pitch_yaw":
                     rest = swing @ Rotation.from_rotvec(raw_pitch * self._pitch_controller_axis).as_matrix().T
                     raw_yaw = twist_angle(rest, self._yaw_controller_axis)
-                    yaw = self._yaw_sign * self._yaw_scale * _soft_deadband(raw_yaw, deadband)
+                    yaw = self._yaw_sign * self._yaw_scale * _soft_deadband(self._swing_input(1, raw_yaw), deadband)
                     if self._yaw_axis is None:
                         self._yaw_axis = self._tool_yaw_axis(home_rotation, self._pitch_axis)
                     noyaw_rotation = Rotation.from_rotvec(pitch * self._pitch_axis).as_matrix() @ target_rotation
                     target_rotation = Rotation.from_rotvec(yaw * self._yaw_axis).as_matrix() @ target_rotation
                 target_rotation = Rotation.from_rotvec(pitch * self._pitch_axis).as_matrix() @ target_rotation
                 yaw_noyaw = noyaw_rotation
+                self._diag_values = (raw_pitch, pitch, raw_yaw, yaw)
                 moved = 1000.0 * float(np.linalg.norm(self._accumulated_position))
                 self._diag = (
                     f"hand since grip: roll {np.degrees(self._roll):+.1f} pitch {np.degrees(raw_pitch):+.1f} "

@@ -130,7 +130,7 @@ function invalidateEpisodeHistory(scope) {
   if (cache) cache.lastAttemptAt = 0;
 }
 
-async function fetchEpisodeHistory(scope, since, selection = null, cursor = "") {
+async function fetchEpisodeHistory(scope, since, selection = null, cursor = "", timeoutMs = 5000) {
   const params = new URLSearchParams({
     scope,
     since: String(Math.max(0, Number(since) || 0)),
@@ -141,8 +141,10 @@ async function fetchEpisodeHistory(scope, since, selection = null, cursor = "") 
     params.set("set", selection.collectionSet);
     params.set("task", selection.task);
   }
-  return apiGet(`/api/episodes?${params.toString()}`, { timeoutMs: 5000 });
+  return apiGet(`/api/episodes?${params.toString()}`, { timeoutMs });
 }
+
+let episodeHistoryLastOk = false;
 
 async function pollEpisodeHistory(force = false) {
   const scope = S.ACTIVE_TAB === "collect" ? "collect"
@@ -156,8 +158,20 @@ async function pollEpisodeHistory(force = false) {
     cache.collectionSet !== selection.collectionSet || cache.task !== selection.task
   );
   const now = performance.now();
-  if (!force && !selectionChanged &&
-      now - Number(cache.lastAttemptAt || 0) < EPISODE_HISTORY_POLL_MS) return;
+  // The save queue changed (a job was queued, finished or failed): the finished episode must
+  // show up in the list now, not at the next 5 s poll. Stay "behind" until one poll succeeds,
+  // retrying every 1.5 s, so a timed-out request under load never leaves a number missing.
+  const liveStatus = S.STATUS && S.STATUS[scope];
+  if (liveStatus && Array.isArray(liveStatus.queue)) {
+    const queueSig = liveStatus.queue.map((row) => `${row && row.status}:${row && row.episode_index}`).join(",");
+    if (cache.lastQueueSig !== undefined && cache.lastQueueSig !== queueSig) cache.needsCatchUp = true;
+    cache.lastQueueSig = queueSig;
+  }
+  const catchingUp = !!cache.needsCatchUp;
+  if (!force && !selectionChanged) {
+    const waited = now - Number(cache.lastAttemptAt || 0);
+    if (waited < (catchingUp ? 1500 : EPISODE_HISTORY_POLL_MS)) return;
+  }
   cache.lastAttemptAt = now;
   episodeHistoryPolling = true;
   try {
@@ -173,7 +187,9 @@ async function pollEpisodeHistory(force = false) {
     let payload = null;
     while (hasMore) {
       const requestedSince = nextSince;
-      payload = await fetchEpisodeHistory(scope, nextSince, selection, nextCursor);
+      payload = await fetchEpisodeHistory(
+        scope, nextSince, selection, nextCursor, (force || catchingUp) ? 20000 : 5000,
+      );
       if (!payload || payload.ok === false || !Array.isArray(payload.episodes)) return;
       const activeScope = S.ACTIVE_TAB === "collect" ? "collect"
         : S.ACTIVE_TAB === "rl" ? "rollout" : null;
@@ -219,10 +235,13 @@ async function pollEpisodeHistory(force = false) {
     }
     cache.version = String(payload.version || "");
     cache.cursor = nextCursor;
+    cache.needsCatchUp = false;
+    episodeHistoryLastOk = true;
     if (scope === "collect") renderCollect();
     else renderRolloutSave();
   } catch {
     // Keep the last complete snapshot while the low-frequency endpoint recovers.
+    cache.lastAttemptAt = performance.now() - EPISODE_HISTORY_POLL_MS + 1500;
   } finally {
     episodeHistoryPolling = false;
   }
@@ -1422,10 +1441,42 @@ async function submitEpisodeQc(kind, verdict) {
     }
     if (title) title.textContent = `episode ${episode} · ${verdict}`;
     if (status) status.textContent = `episode ${episode} marked ${verdict}`;
+    patchEpisodeQcInHistory(kind, episode, verdict);
     invalidateEpisodeHistory(kind);
-    pollEpisodeHistory(true);
+    refreshEpisodeHistoryAfterQc(kind);
     applyStatus(await apiGet("/api/status"));
   }
+
+// The server already holds the verdict once the POST returned ok. Show it in the cached list
+// immediately so the row turns green/red without waiting for a (possibly slow) list refresh.
+function patchEpisodeQcInHistory(kind, episode, verdict) {
+  const scope = kind === "rollout" ? "rollout" : "collect";
+  const cache = S.episodeHistory && S.episodeHistory[scope];
+  if (!cache || !Array.isArray(cache.episodes)) return;
+  const id = Number(episode);
+  const row = cache.episodes.find((item) => Number(item && item.episode_index) === id);
+  if (!row) return;
+  row.qc_verdict = verdict;
+  cache.summary = episodeItemsSummary(cache.episodes);
+  if (scope === "collect") renderCollect();
+  else renderRolloutSave();
+}
+
+// Forced refresh with retries: under host load one GET can time out and the old snapshot
+// would stay on screen indefinitely.
+async function refreshEpisodeHistoryAfterQc(kind) {
+  const scope = kind === "rollout" ? "rollout" : "collect";
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    while (episodeHistoryPolling) await new Promise((r) => setTimeout(r, 300));
+    const cache = S.episodeHistory && S.episodeHistory[scope];
+    if (!cache) return;
+    cache.lastAttemptAt = 0;
+    episodeHistoryLastOk = false;
+    await pollEpisodeHistory(true);
+    if (episodeHistoryLastOk) return;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
 
 async function submitEpisodeNote(kind) {
     const episode = kind === "rollout" ? S.rolloutSaveEpisode : S.collectReplayEpisode;
@@ -1520,8 +1571,9 @@ async function saveCollectAnnotation(outcome) {
       status.textContent = "✗ 请选择 成功 / 失败 / 失效";
       return;
     }
-    const labels = ($("collect-annotation-labels").value || "")
-      .split(/[,，]/).map((item) => item.trim()).filter(Boolean);
+    // The server splits the text (comma / slash / semicolon) and keeps every entry in order, repeats
+    // included ("2,2,3" -> 2, 2, 3); the answer shows what was stored.
+    const labels = ($("collect-annotation-labels").value || "").trim();
     status.textContent = "保存中…";
     const r = await apiPost("/api/collect_annotation", {
       task: collectTaskValue(),
@@ -1531,8 +1583,10 @@ async function saveCollectAnnotation(outcome) {
       outcome,
       labels,
     });
+    const stored = r.ok && Array.isArray(r.labels) && r.labels.length
+      ? `;标签 ${r.labels.length} 项: ${r.labels.join(" , ")}` : "";
     status.textContent = r.ok
-      ? `✓ episode ${episode}: ${ANNOTATION_OUTCOME_LABEL[outcome]} 已写入 ${r.path}`
+      ? `✓ episode ${episode}: ${ANNOTATION_OUTCOME_LABEL[outcome]} 已写入 ${r.path}${stored}`
       : `✗ ${r.error || "保存失败"}`;
   }
 

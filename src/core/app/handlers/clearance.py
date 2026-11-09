@@ -82,6 +82,9 @@ class StationClearance:
     min_arm_distance_m: float
     # Pairs of two gripper points (tip and finger edges); None = min_arm_distance_m.
     min_gripper_distance_m: float | None = None
+    # Per key point pair overrides, ((left point indices), (right point indices), min distance):
+    # the configured ``pair_limits_m``; applied after the two distances above.
+    pair_overrides: tuple[tuple[tuple[int, ...], tuple[int, ...], float], ...] = ()
 
     @classmethod
     def from_config(cls, value: object, arm_names: Sequence[str]) -> StationClearance | None:
@@ -116,6 +119,7 @@ class StationClearance:
             frame[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
             frame[:3, 3] = _vector(arm.get("base_xyz_m"), f"{field}.arms.{name}.base_xyz_m")
             frames.append(frame)
+        overrides = _pair_overrides(value.get("pair_limits_m"), links, field)
         return cls(
             links=links,
             tool_link=str(value.get("tool_link") or links[-1]),
@@ -133,6 +137,7 @@ class StationClearance:
                     value["min_gripper_distance_m"], f"{field}.min_gripper_distance_m", minimum=0.0
                 )
             ),
+            pair_overrides=overrides,
         )
 
     def pair_limits(self) -> np.ndarray:
@@ -142,6 +147,10 @@ class StationClearance:
         limits = np.full((count, count), self.min_arm_distance_m)
         gripper = self.min_arm_distance_m if self.min_gripper_distance_m is None else self.min_gripper_distance_m
         limits[-3:, -3:] = gripper
+        for left, right, distance in self.pair_overrides:
+            for i in left:
+                for j in right:
+                    limits[i, j] = distance
         return limits
 
     def arm_points(self, solver: Any, arm_index: int, qpos: np.ndarray) -> np.ndarray:
@@ -276,6 +285,8 @@ class StationClearance:
             message = f"the arms would come closer than {self.min_arm_distance_m:.2f} m"
             if self.min_gripper_distance_m is not None:
                 message += f" (gripper to gripper {self.min_gripper_distance_m:.2f} m)"
+            if self.pair_overrides:
+                message += f" ({len(self.pair_overrides)} pair override(s), min {min(o[2] for o in self.pair_overrides):.2f} m)"
             for index in alone or new_commands or free:
                 found.setdefault(index, message)
         return sorted(found.items())
@@ -291,6 +302,31 @@ class StationClearance:
         limits = self.pair_limits()
         gap = _path_gap(first, second, float(np.max(limits)))
         return np.maximum(0.0, limits - gap)
+
+
+def _pair_overrides(value: object, links: Sequence[str], field: str):
+    """``pair_limits_m``: [{left: <point>, right: <point>, min_m: <m>}, ...]. A point is a link name,
+    ``tip`` or ``edge`` (both finger edges); ``left`` is a key point of the first (left) arm and ``right``
+    one of the second arm. The distance replaces the arm / gripper distance for those pairs only."""
+    if value in (None, (), []):
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise ValueError(f"{field}.pair_limits_m must be a list")
+    count = len(links) + 3
+    named = {name: (index,) for index, name in enumerate(links)}
+    named["tip"], named["edge"] = (count - 3,), (count - 2, count - 1)
+    out = []
+    for position, item in enumerate(value):
+        if not isinstance(item, Mapping) or set(item) - {"left", "right", "min_m"}:
+            raise ValueError(f"{field}.pair_limits_m[{position}] must be a mapping with left, right, min_m")
+        points = []
+        for side in ("left", "right"):
+            name = str(item.get(side))
+            if name not in named:
+                raise ValueError(f"{field}.pair_limits_m[{position}].{side} must be one of {sorted(named)}, got {name!r}")
+            points.append(named[name])
+        out.append((points[0], points[1], _number(item.get("min_m"), f"{field}.pair_limits_m[{position}].min_m", minimum=0.0)))
+    return tuple(out)
 
 
 def _segments(path: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
