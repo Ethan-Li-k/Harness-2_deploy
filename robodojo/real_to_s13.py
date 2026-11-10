@@ -1,7 +1,7 @@
 """Real plug_in_charger teleop episodes (raw collection, never modified) -> s13 student training npz
 (the format of plug-native-teacher-20261104/src/student/train_student.py: images / states / actions / stage / success).
 
-    python robodojo/real_to_s13.py <raw dir> <out dir> [--stride 2] [--idle-keep 4] [--tail 50]
+    python robodojo/real_to_s13.py <raw dir> <out dir> [--stride 3] [--idle-keep 4] [--tail 50]
                                    [--episodes 0-65,70] [--skip-red] [--workers 2]
 
 Per episode (user 2026-11-10):
@@ -13,7 +13,8 @@ Per episode (user 2026-11-10):
   S6 release+home 5 (relocate R = 6 does not occur: every real episode so far is a right-to-left handover);
 * the teleop pauses go: a run of frames where no action dim moves (> 1e-3, the checker's test), no measured gripper
   moves (> 5e-3) and no fingertip moves (> 1 mm/frame) keeps only its first --idle-keep frames;
-* then every --stride-th remaining frame (2: user 2026-11-10; real teleop moves 7-10x slower than the sim teacher);
+* then every --stride-th remaining frame (3, user 2026-11-10: closest to the sim teacher of the strides tried; S1-S3 joint
+  step median 0.015-0.017 rad vs sim 0.042-0.055, stride 2 gave 0.010-0.011; teleop is 7-10x slower than the teacher);
 * frames up to the end of S3 plus --tail kept frames (the label chunk of the last S3 frames is real motion, not a
   repeated last action); train with ``dir@3`` so only S1-S3 frames are sampled;
 * joints in the official arx_x5_sim zero (export_plug.apply_zero: left J1 - pi/2, right J1 + pi/2), grippers
@@ -257,7 +258,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("raw", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--stride", type=int, default=2)
+    ap.add_argument("--stride", type=int, default=3)
     ap.add_argument("--idle-keep", type=int, default=4)
     ap.add_argument("--tail", type=int, default=50, help="kept frames after the end of S3 (label horizon)")
     ap.add_argument("--episodes", default=None)

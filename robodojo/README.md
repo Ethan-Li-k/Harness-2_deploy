@@ -225,8 +225,8 @@ eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: 
 - 两个下游的统一导出(raw 只读不改,一套代码两个配置):`~/anaconda3/envs/lerobot044/bin/python robodojo/export_plug.py <raw 目录> <输出目录> --profile p1|p2 [--zero raw|sim] [--episodes ..] [--operator 名字] [--layouts 3=A,5=B] [--include-red]`。
   `p1` = 上面 deliver_plug.py 的交付(仿真零位、v3.0,与旧工具逐值一致);`p2` = EXACT 真机数据规格 v1(真机控制器零位、v2.1、eef xyzw、modality.json、README.md、success/quality/layout_id 等、首尾静止裁到 1 s,只导出成功且 quality green 的 episode)。
   导出后用 `~/Downloads/EXACT_realdata_spec/check_realdata.py <输出目录> --expect-task "Plug the charger into the power strip." --sheet sheet.jpg` 检查。测试:`tests/teleop_client/test_export_plug.py`。
-- 真机遥操作 -> s13 学生训练格式(2026-11-10):`~/anaconda3/envs/lerobot044/bin/python robodojo/real_to_s13.py <raw 目录> <输出目录> [--stride 2] [--idle-keep 4] [--tail 50]`。
-  按夹爪和指尖位置切出 S1 抓起 / S2 搬运 / S3 交接 / S45 对齐插入 / S6 回位(阶段码 0/1/2/3/5,与仿真一致),去掉遥操作停顿、2 帧取 1,保留到 S3 结束后 50 帧;
+- 真机遥操作 -> s13 学生训练格式(2026-11-10):`~/anaconda3/envs/lerobot044/bin/python robodojo/real_to_s13.py <raw 目录> <输出目录> [--stride 3] [--idle-keep 4] [--tail 50]`。
+  按夹爪和指尖位置切出 S1 抓起 / S2 搬运 / S3 交接 / S45 对齐插入 / S6 回位(阶段码 0/1/2/3/5,与仿真一致),去掉遥操作停顿、3 帧取 1(11-10 试过 2/3/4,3 比 2 更接近仿真教师:S1–S3 每步关节变化中位数 0.015–0.017 rad,仿真 0.042–0.055),保留到 S3 结束后 50 帧;
   关节换到官方仿真零位(已用仿真运动学核对:末端与真机实测差 0.1 mm / 0.05°),图像按 plug_tools 的方式缩放到 224。标注分数按阶段(抓取 /2、交接 /3、对齐插入 /5)分到 `full/`(抓取和交接满分)或 `partial/`。
   训练用 `train_student.py --data <输出>/full@3,<输出>/partial@3,...`。解码视频很占 CPU,硬件节点或 EVA 运行时拒绝执行(FORCE_LIVE=1 可强制)。测试:`tests/teleop_client/test_real_to_s13.py`。
 - 三份命名导出(原始数据只读不改):`bash robodojo/export_all.sh <raw 目录> <目标目录> [日期] [-- 额外参数]` 一次生成

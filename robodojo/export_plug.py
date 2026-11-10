@@ -371,6 +371,7 @@ def readme(raw: Path, zero: str, delivered: list[dict]) -> str:
         if zero == "raw" else
         "**sim(官方 arx_x5_sim 零位)**:相对真机原始关节角,左臂 J1 减 π/2、右臂 J1 加 π/2,J2~J6 不变;eef 位姿已绕各自基座 z 轴转同样的角度。"
         "与真机控制器读回的值**不同**,部署前必须换回(real = sim + [π/2 左 J1, -π/2 右 J1])。")
+    few_note = "- 数据量低于规格的 ≥50 条,仅用于联调。\n" if len(delivered) < 50 else ""
     return f"""# ARX X5 双臂 Plug In Charger 真机数据
 
 任务:`{PROMPT}`  ·  robot_type `arx_x5`  ·  25 fps  ·  {len(delivered)} 条成功 episode(见 `meta/episodes.jsonl`)。
@@ -381,7 +382,7 @@ def readme(raw: Path, zero: str, delivered: list[dict]) -> str:
 - 机器:双臂 ARX X5 2023 款(SDK type 0,单轨二指夹爪),左臂 can1、右臂 can3。标定日期:**未记录(待补)**。
 - 遥操作:PICO(WebXR)手柄,握把授权,位置/姿态相对增量,IK 求关节;硬件节点观测与动作 30 Hz,按 25 Hz 对齐后写入。
 - 相机(640×480,三路 RGB,均正立、不旋转):`cam_high` Orbbec Gemini 335L `CP28563000VV`(在两臂基座中间的正上方、离桌面约 0.60 m,朝前向下约 60° 看工作台,和机器人朝向相同,画面左侧是机器人左侧;与 RoboDojo 仿真的头部相机基本一致);
-  `cam_left_wrist` RealSense D435 `261922074923`;`cam_right_wrist` RealSense D435i `243522074886`。安装位置照片:**未提供(待补)**。
+  `cam_left_wrist` RealSense D435 `261922074923`;`cam_right_wrist` RealSense D435i `243522074886`。腕部相机水平偏置安装,使彩色画面左右居中,两根夹爪指分别在画面左右两侧。安装位置照片:**未提供(待补)**。
 
 ## 数值约定
 - 关节角单位弧度,顺序 `left.j0..j5, left.gripper, right.j0..j5, right.gripper`。
@@ -400,9 +401,7 @@ def readme(raw: Path, zero: str, delivered: list[dict]) -> str:
 - 每条的 `layout_id`、`operator` 来自导出命令的参数;**未提供时为 null**。
 
 ## 已知问题
-- 数据量远低于规格的 ≥50 条,仅用于第一次联调。
-- 腕部相机的彩色视野目前只覆盖一根夹爪指(D435/D435i 彩色 FOV 约 69°×42°),调整托槽后将作为新批次。
-- 部分 episode 中左臂手腕关节(J4/J5/J6)会贴近命令限位(限位内缩 5°),此时命令抖动变大,见 `check_realdata.py` 的 `action.pinned`。
+{few_note}- 部分 episode 中左臂手腕关节(J4/J5/J6)会贴近命令限位(限位内缩 5°),此时命令抖动变大,见 `check_realdata.py` 的 `action.pinned`。
 """
 
 
