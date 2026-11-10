@@ -212,6 +212,79 @@ class TickFilter:
         return cmd, notes
 
 
+class GripLock:
+    """Gripper commands made binary and steady, per gripper, both arms, one call per sim step (2026-11-10:
+    on the real arms the student's commands flicker 0.1 <-> 0.9 during the handover; the slower real
+    gripper then half closes, misses or lets go).
+
+    * closed (0) as soon as the student asks < close_thr, after the gripper was open >= min_open steps;
+    * open (1) once the student asks > open_thr for open_confirm steps in a row, after it was closed
+      >= min_closed steps (requests in between keep the current state);
+    * handover interlock: a gripper that holds (measured in HOLD_RANGE) while the two fingertips are
+      closer than zone_m opens only when the other gripper holds for sure: locked closed >= settle steps
+      and measured in hold_band at the last ``stable`` block starts (``observe``, once per block) (the real charger reads 0.39-0.46; a miss closes to ~0.05 and passes
+      0.15 on the way, which HOLD_RANGE would take for a grasp).
+    """
+
+    def __init__(self, close_thr=0.5, open_thr=0.8, min_closed=15, min_open=5, open_confirm=3,
+                 zone_m=0.15, interlock=True, hold_band=(0.3, 0.6), settle=8):
+        self.close_thr, self.open_thr = close_thr, open_thr
+        self.min_closed, self.min_open, self.open_confirm = min_closed, min_open, open_confirm
+        self.zone_m, self.interlock = zone_m, interlock
+        self.hold_band, self.settle = hold_band, settle
+        self.stable = 2
+        self.seen: list[np.ndarray] = []
+        self.state: dict[int, float] = {}
+        self.age = {g: 0 for g in GRIPS}
+        self.ask_open = {g: 0 for g in GRIPS}
+
+    def observe(self, meas: np.ndarray):
+        """The measured pose at a block start (the arms settled after the last block)."""
+        self.seen = (self.seen + [np.asarray(meas, np.float64).copy()])[-self.stable:]
+
+    def start(self, meas: np.ndarray):
+        for g in GRIPS:
+            self.state[g] = 1.0 if meas[g] >= 0.5 else 0.0
+            self.age[g] = max(self.min_closed, self.min_open)
+            self.ask_open[g] = 0
+
+    def holds(self, g: int, meas: np.ndarray) -> bool:
+        seen = self.seen if len(self.seen) >= self.stable else [meas] * self.stable
+        return (self.state.get(g) == 0.0 and self.age[g] >= self.settle
+                and all(self.hold_band[0] <= m[g] <= self.hold_band[1] for m in seen[-self.stable:] + [meas]))
+
+    def step(self, req: np.ndarray, meas: np.ndarray, tips: np.ndarray) -> tuple[np.ndarray, list[str]]:
+        """req: the student's 14-D row (grippers 0..1); returns the row with locked grippers, notes."""
+        if not self.state:
+            self.start(meas)
+        out = np.asarray(req, np.float64).copy()
+        notes = []
+        near = float(np.linalg.norm(tips[0] - tips[1])) < self.zone_m
+        for arm, g in enumerate(GRIPS):
+            other = GRIPS[1 - arm]
+            self.age[g] += 1
+            r = float(req[g])
+            if self.state[g] == 1.0:
+                self.ask_open[g] = 0
+                if r < self.close_thr:
+                    if self.age[g] >= self.min_open:
+                        self.state[g], self.age[g] = 0.0, 0
+                    else:
+                        notes.append(f"{ARM_NAMES[arm]} grip lock open")
+            else:
+                self.ask_open[g] = self.ask_open[g] + 1 if r > self.open_thr else 0
+                if self.ask_open[g] >= self.open_confirm and self.age[g] >= self.min_closed:
+                    if (self.interlock and near and HOLD_RANGE[0] < meas[g] < HOLD_RANGE[1]
+                            and not self.holds(other, meas)):
+                        notes.append(f"{ARM_NAMES[arm]} grip interlock (other gripper does not hold)")
+                    else:
+                        self.state[g], self.age[g], self.ask_open[g] = 1.0, 0, 0
+                elif r > self.close_thr:
+                    notes.append(f"{ARM_NAMES[arm]} grip lock closed")
+            out[g] = self.state[g]
+        return out, notes
+
+
 def scale_block(start: np.ndarray, rows: np.ndarray, tip_disp: np.ndarray, rot: np.ndarray,
                 max_tip: float, max_rot: float) -> tuple[np.ndarray, list[float]]:
     """Shrink each arm's joint motion of a block toward ``start`` so its fingertip moves <= max_tip and
@@ -469,6 +542,15 @@ def main(argv=None) -> int:
                     help="joints the student's deltas are added to: measured (default) or the last command"
                          " (an arm within --anchor-tol-deg of it), against the real arms' gravity sag")
     ap.add_argument("--anchor-tol-deg", type=float, default=3.0)
+    ap.add_argument("--no-grip-lock", action="store_true",
+                    help="pass the student's gripper commands through (default: binary, hysteresis, dwell)")
+    ap.add_argument("--grip-min-closed", type=int, default=15, help="sim steps a gripper stays closed at least")
+    ap.add_argument("--grip-open-confirm", type=int, default=3, help="sim steps of 'open' (> 0.8) before opening")
+    ap.add_argument("--no-release-interlock", action="store_true",
+                    help="let a holding gripper open in the handover zone although the other does not hold")
+    ap.add_argument("--handover-zone-m", type=float, default=0.15, help="fingertip distance of the interlock")
+    ap.add_argument("--hold-band", type=float, nargs=2, default=(0.3, 0.6),
+                    help="measured opening of a gripper that holds the charger, for the interlock")
     ap.add_argument("--return-vel", type=float, default=0.3, help="rad/s when retracing back to the start pose")
     ap.add_argument("--return-from", metavar="RUN_DIR|last",
                     help="no student: retrace an earlier run's sent commands back to its start pose (after 's' = stay)")
@@ -899,6 +981,11 @@ def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = No
                 "y = go, q = quit. During the run: space = pause.", "yq") == "q":
         return 1
     ms = Milestones()
+    grip_lock = None if getattr(a, "no_grip_lock", True) else GripLock(
+        min_closed=a.grip_min_closed, open_confirm=a.grip_open_confirm, zone_m=a.handover_zone_m,
+        interlock=not a.no_release_interlock, hold_band=tuple(a.hold_band))
+    if grip_lock is not None:
+        grip_lock.start(last)
     step_s = SIM_DT * a.slow
     n = 0
     result = "max_steps"
@@ -931,6 +1018,11 @@ def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = No
                         for i in (0, 1)])
         rows, fracs = scale_block(last, rows, disp, rot, a.block_tip_m, a.block_rot_rad)
         sent, measured, notes_all = [], [], []
+        if grip_lock is not None:
+            grip_lock.observe(q)
+            for k in range(len(rows)):
+                rows[k], gnotes = grip_lock.step(rows[k], q, tips_now)
+                notes_all += gnotes
         stop = None
         block_start = last.copy()
         t_start = time.monotonic()

@@ -134,6 +134,8 @@ bash robodojo/student_test.sh s3
 | `--margin-deg` | 5 | 关节离官方限位的余量 |
 | `--return-vel` | 0.3 | 退回时的关节速度(rad/s) |
 | `--anchor` | measured | 学生的动作增量加在哪个关节值上:`measured` 实测;`command` 上一条指令(该臂离指令 3° 以内时),抵消真机重力下沉逐块累积(2026-11-10 S3 交接下沉问题) |
+| 夹爪锁定(默认开) | | 两臂夹爪指令变成 0/1:学生要求 < 0.5 立即闭合;要求 > 0.8 连续 3 步(`--grip-open-confirm`)才张开;闭合后至少保持 15 步(`--grip-min-closed`),张开后至少 5 步。`--no-grip-lock` 关闭 |
+| 交接互锁(默认开) | | 两指尖距离 < 15 cm(`--handover-zone-m`)时,夹着充电器的手只有在另一只手确实夹住后才能张开:另一只手已锁定闭合 ≥ 8 步,且连续两次推理时实测开口都在 0.3–0.6(`--hold-band`,真机充电器约 0.42;抓空时会闭合到 0.05 左右)。`--no-release-interlock` 关闭 |
 
 示例:`bash robodojo/student_test.sh run S1 --slow 4 --max-vel 0.4`
 

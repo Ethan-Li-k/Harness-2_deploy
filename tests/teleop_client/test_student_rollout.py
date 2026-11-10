@@ -286,3 +286,64 @@ def test_command_anchor_keeps_the_gravity_sag_out_of_the_student_state(monkeypat
     # FakeStudent asks right J2 +0.05 rad per 5-step block; anchored on the measurement it loses the sag each block
     assert np.diff([s[8] for s in command])[1:] == pytest.approx(0.05, abs=1e-6)
     assert np.all(np.diff([s[8] for s in measured])[1:] < 0.05 - 0.005)
+
+
+def _row(gl, gr):
+    r = np.zeros(14); r[6], r[13] = gl, gr
+    return r
+
+
+FAR = np.array([[0.3, 0.3, 0.1], [0.3, -0.3, 0.1]])
+NEAR = np.array([[0.3, 0.02, 0.15], [0.3, -0.02, 0.15]])
+
+
+def test_grip_lock_makes_flicker_binary_and_steady() -> None:
+    lock = S.GripLock(min_closed=15, open_confirm=3)
+    meas = _row(1.0, 1.0)
+    lock.start(meas)
+    out = [lock.step(_row(r, 1.0), meas, FAR)[0][6] for r in (0.9, 0.3, 0.7, 0.9, 0.9, 0.2, 0.95, 0.95, 0.95)]
+    assert out == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]       # closes at once, stays (dwell 15)
+    for _ in range(12):
+        lock.step(_row(0.0, 1.0), meas, FAR)
+    seq = [lock.step(_row(0.9, 1.0), meas, FAR)[0][6] for _ in range(4)]
+    assert seq == [0.0, 0.0, 1.0, 1.0]                                  # open after 3 steps of > 0.8
+    assert lock.step(_row(0.3, 1.0), meas, FAR)[0][6] == 1.0            # min 5 steps open before re-closing
+
+
+def test_grip_interlock_keeps_the_giver_closed_until_the_receiver_holds() -> None:
+    lock = S.GripLock(min_closed=1, open_confirm=1, settle=1)
+    holding_r = _row(1.0, 0.42)
+    lock.start(_row(1.0, 0.0))                                            # right locked closed, holds the charger
+    row, notes = lock.step(_row(1.0, 1.0), holding_r, NEAR)               # left still open: right may not let go
+    assert row[13] == 0.0 and any("interlock" in n for n in notes)
+    lock.step(_row(0.0, 0.0), holding_r, NEAR)                            # left closes ...
+    row, _ = lock.step(_row(0.0, 1.0), _row(0.06, 0.42), NEAR)            # ... on nothing: still no release
+    assert row[13] == 0.0
+    row, _ = lock.step(_row(0.0, 1.0), _row(0.15, 0.42), NEAR)            # passing 0.15 is not a grasp either
+    assert row[13] == 0.0
+    lock.seen = [_row(0.15, 0.42)]                                        # one block ago the left read 0.15
+    lock.observe(_row(0.42, 0.42))
+    row, _ = lock.step(_row(0.0, 1.0), _row(0.42, 0.42), NEAR)            # in the band once: not yet
+    assert row[13] == 0.0
+    lock.observe(_row(0.42, 0.42))
+    row, _ = lock.step(_row(0.0, 1.0), _row(0.42, 0.42), NEAR)            # twice in a row: right opens
+    assert row[13] == 1.0
+    row, _ = lock.step(_row(1.0, 1.0), _row(0.42, 1.0), NEAR)             # receiver may not drop it now
+    assert row[6] == 0.0
+    row, _ = lock.step(_row(1.0, 1.0), _row(0.42, 1.0), FAR)              # away from the handover: free
+    assert row[6] == 1.0
+
+
+def test_rollout_with_the_grip_lock_still_grasps_and_lifts(monkeypatch) -> None:
+    monkeypatch.setattr(S, "letterbox_all", lambda images: np.zeros((3, 224, 224, 3), np.uint8))
+    node, student, run = FakeNode(_home()), FakeStudent(), FakeRun()
+
+    def follow(q):
+        FakeNode.publish(node, q)
+        node.q[13] = 0.42 if q[13] < 0.5 else q[13]
+    node.publish = follow
+    tick = S.TickFilter(LIMITS, np.radians(5), 0.6 / S.PUBLISH_HZ)
+    args = _args(no_grip_lock=False, grip_min_closed=15, grip_open_confirm=3, handover_zone_m=0.15,
+                 no_release_interlock=False, hold_band=(0.3, 0.6))
+    assert S.rollout(args, run, node, student, FakeKin(), tick, FakeKeys("ygs")) == 0
+    assert [f for k, f in run.events if k == "result"][0]["result"] == "reached S1"
