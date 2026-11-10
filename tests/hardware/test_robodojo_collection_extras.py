@@ -2,7 +2,9 @@
 raw joint currents and measured gripper per hardware frame, operator annotations."""
 
 import collections
+import json
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -24,14 +26,32 @@ from transport.zmq import (
 )
 
 TASK = "Plug the charger into the power strip."
+KEY_TASK = "Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it."
 
 
-@pytest.mark.parametrize("path", ["configs/02_collection/arx_x5_vr.py", str(REAL_CFG)])
-def test_collection_records_at_25_fps_with_the_charger_task(path) -> None:
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("configs/02_collection/arx_x5_vr.py", {"ArxX5_PlugCharger_PowerStrip_v1": [TASK]}),
+        # 2026-11-10: insert key added to the Robodojo console.
+        (
+            str(REAL_CFG),
+            {"ArxX5_PlugCharger_PowerStrip_v1": [TASK], "ArxX5_InsertKey_v1": [KEY_TASK]},
+        ),
+    ],
+)
+def test_collection_records_at_25_fps_with_the_configured_tasks(path, expected) -> None:
     config = load_config(path)
     assert config.collection.storage.fps == 25
-    prompts = [entry[0] for entries in config.collection.tasks.values() for entry in entries]
-    assert prompts == [TASK]
+    tasks = {name: [entry[0] for entry in entries] for name, entries in config.collection.tasks.items()}
+    assert tasks == expected
+
+
+def test_insert_key_prompt_is_the_physrsi_task_instruction() -> None:
+    task_file = Path.home() / "Robodojo" / "physrsi_real" / "tasks" / "insert_key.json"  # other repo
+    if not task_file.exists():
+        pytest.skip("physrsi_real/tasks/insert_key.json not available")
+    assert json.loads(task_file.read_text())["native_instruction"] == KEY_TASK
 
 
 def test_the_gripper_state_is_the_measured_position_not_the_command(monkeypatch) -> None:
@@ -142,15 +162,15 @@ def test_recording_without_a_picked_task_uses_the_only_configured_one() -> None:
     from core.app.state import SessionState
     from core.config import load_config
 
-    config = load_config(REAL_CFG)
+    config = load_config("configs/02_collection/arx_x5_vr.py")
     session = SessionState()
     assert _ensure_collect_task(config, session)
     assert session.selected_collect_task == "Plug the charger into the power strip."
     assert session.selected_collect_set == "ArxX5_PlugCharger_PowerStrip_v1"
     assert session.selected_collect_task_index == 0
-    config.collection.tasks["Other"] = [("Another task.", 1)]
+    # Robodojo (plug + insert key, 2026-11-10): the operator must pick one on the Console.
     session = SessionState()
-    assert not _ensure_collect_task(config, session)
+    assert not _ensure_collect_task(load_config(REAL_CFG), session)
     assert "Select a collection task" in session.last_error
 
 

@@ -229,5 +229,11 @@ collection = dict(
     tasks=dict(
         _delete_=True,
         ArxX5_PlugCharger_PowerStrip_v1=[("Plug the charger into the power strip.", 1)],
+        # 2026-11-10 用户要求在前端加 insert key 任务。提示词取 physrsi_real/tasks/insert_key.json 的
+        # native_instruction。两个任务后,A 键录制前必须先在控制台选任务(不再自动用唯一任务)。
+        # 11-10 当天先录进插头数据集的 ep202-238 已用 robodojo/move_episodes.py 迁到这里。
+        ArxX5_InsertKey_v1=[
+            ("Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it.", 1)
+        ],
     ),
 )
