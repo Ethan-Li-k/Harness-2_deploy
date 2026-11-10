@@ -380,7 +380,7 @@ def readme(raw: Path, zero: str, delivered: list[dict]) -> str:
 - 采集日期:{dates[0] if dates else '?'} ~ {dates[-1] if dates else '?'}(每条的 `collected_at`、`session_id`)。
 - 机器:双臂 ARX X5 2023 款(SDK type 0,单轨二指夹爪),左臂 can1、右臂 can3。标定日期:**未记录(待补)**。
 - 遥操作:PICO(WebXR)手柄,握把授权,位置/姿态相对增量,IK 求关节;硬件节点观测与动作 30 Hz,按 25 Hz 对齐后写入。
-- 相机(640×480,三路 RGB,均正立、不旋转):`cam_high` Orbbec Gemini 335L `CP28563000VV`(俯视工作台,位于工作台对面,画面左侧是机器人右侧);
+- 相机(640×480,三路 RGB,均正立、不旋转):`cam_high` Orbbec Gemini 335L `CP28563000VV`(在两臂基座中间的正上方、离桌面约 0.60 m,朝前向下约 60° 看工作台,和机器人朝向相同,画面左侧是机器人左侧;与 RoboDojo 仿真的头部相机基本一致);
   `cam_left_wrist` RealSense D435 `261922074923`;`cam_right_wrist` RealSense D435i `243522074886`。安装位置照片:**未提供(待补)**。
 
 ## 数值约定
