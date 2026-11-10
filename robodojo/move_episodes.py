@@ -18,8 +18,9 @@ Without --apply it only prints the plan. With --apply:
   robodojo/data/archive/<time>_move_<src>_to_<dst>/ with mapping.json.
 
 The EVA recorder caches the next episode / frame index per dataset in memory, so this
-refuses to run while the stack is running (stop it first, arms at HOME); FORCE_LIVE=1 skips
-that check (only for copies of the data). Offline only.
+refuses to run while EVA is running (bash robodojo/stop_stack.sh first; the hardware node can
+stay up, the arms keep holding); FORCE_LIVE=1 skips that check (only for copies of the data).
+Offline only.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ import pyarrow.parquet as pq
 ROBODOJO_DIR = Path(__file__).resolve().parent
 ARCHIVE_ROOT = ROBODOJO_DIR / "data" / "archive"
 INDEX_COLUMNS = ("episode_index", "index", "task_index")
-STACK_PATTERN = "examples/hardware/arx_x5/node.py|/bin/eva --config"
+STACK_PATTERN = "/bin/eva --config"  # the recorder lives in EVA; the hardware node may keep running
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -184,7 +185,7 @@ def main() -> int:
     live = subprocess.run(["pgrep", "-af", STACK_PATTERN], capture_output=True, text=True).stdout.strip()
     live = "\n".join(line for line in live.splitlines() if "pgrep" not in line and "move_episodes" not in line)
     if live and args.apply and os.environ.get("FORCE_LIVE") != "1":
-        sys.exit(f"refused: the EVA stack is running (the recorder caches episode numbers). Stop it first.\n{live}")
+        sys.exit(f"refused: EVA is running (its recorder caches episode numbers). Stop it first: bash robodojo/stop_stack.sh\n{live}")
 
     src_meta = src / "meta"
     src_info = json.loads((src_meta / "info.json").read_text())
