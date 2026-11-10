@@ -406,6 +406,21 @@ class StudentClient:
             raise ValueError(f"bad student chunk {chunk.shape}")
         return chunk
 
+    def infer_rtc(self, images224: np.ndarray, state: np.ndarray, prev: np.ndarray, d: int, s: int,
+                  beta: float = 5.0) -> np.ndarray:
+        """RTC request (rtc_server.py): prev = the previous chunk aligned to this one, d frozen steps,
+        s steps of the previous chunk already executed."""
+        buf = io.BytesIO()
+        np.savez(buf, images=np.asarray(images224, np.uint8), state=np.asarray(state, np.float32),
+                 prev=np.asarray(prev, np.float32), d=np.int64(d), s=np.int64(s), beta=np.float32(beta))
+        req = urllib.request.Request(self.url, data=buf.getvalue(), method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            chunk = np.asarray(np.load(io.BytesIO(r.read()), allow_pickle=False), np.float64)
+        if chunk.ndim != 2 or chunk.shape[1] != 14 or not np.all(np.isfinite(chunk)):
+            raise ValueError(f"bad student chunk {chunk.shape}")
+        return chunk
+
 
 class Kin:
     """Station-frame fingertips and link6 rotations from the EVA ARX X5 FK + the teleop clearance check."""
@@ -542,6 +557,12 @@ def main(argv=None) -> int:
                     help="joints the student's deltas are added to: measured (default) or the last command"
                          " (an arm within --anchor-tol-deg of it), against the real arms' gravity sag")
     ap.add_argument("--anchor-tol-deg", type=float, default=3.0)
+    ap.add_argument("--rtc", action="store_true",
+                    help="real-time chunking: the next chunk is computed while the arms move (needs rtc_server.py,"
+                         " student_test.sh rtc-server; --url http://127.0.0.1:26521/)")
+    ap.add_argument("--rtc-beta", type=float, default=20.0,
+                    help="RTC guidance cap (paper 5; offline on real S3 blocks the frozen part follows best at 10-20)")
+    ap.add_argument("--rtc-blend", type=int, default=3, help="RTC: sim steps after a switch blended old -> new chunk")
     ap.add_argument("--no-grip-lock", action="store_true",
                     help="pass the student's gripper commands through (default: binary, hysteresis, dwell)")
     ap.add_argument("--grip-min-closed", type=int, default=15, help="sim steps a gripper stays closed at least")
@@ -576,7 +597,9 @@ def main(argv=None) -> int:
     print(f"run dir: {run.dir}")
     student = StudentClient(a.url)
     info = student.ready()
-    print(f"student: {info.get('trained')}")
+    print(f"student: {info.get('trained')}" + (" (RTC)" if info.get("rtc") else ""))
+    if a.rtc and not info.get("rtc"):
+        raise RuntimeError(f"--rtc: the server at {a.url} has no RTC (start it: bash robodojo/student_test.sh rtc-server)")
     run.event("student", info=info)
     print("loading FK / clearance (first call compiles, ~10 s) ...", flush=True)
     kin = Kin(a.eva_config)
@@ -962,30 +985,8 @@ def return_from(a) -> int:
         run.event("end")
 
 
-def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = None) -> int:
-    q, _, _, _, _ = node.snapshot()
-    start = q.copy()
-    last = q.copy()   # last command sent (raw); before the first one: the measured pose
-    path: list[np.ndarray] = []
-    if not a.no_open_first and (q[6] < 0.9 or q[13] < 0.9):
-        if keys.ask("open both grippers (joints hold where they are)? y = yes, q = quit", "yq") == "q":
-            return 1
-        target = q.copy()
-        target[list(GRIPS)] = 1.0
-        for _ in range(int(1.5 * PUBLISH_HZ)):
-            node.publish(target)
-            time.sleep(1 / PUBLISH_HZ)
-        last = target
-        run.event("open_grippers", q=q)
-    if keys.ask(f"start the student (stop after {a.stop_after}, {a.slow:g}x slower than sim)? "
-                "y = go, q = quit. During the run: space = pause.", "yq") == "q":
-        return 1
-    ms = Milestones()
-    grip_lock = None if getattr(a, "no_grip_lock", True) else GripLock(
-        min_closed=a.grip_min_closed, open_confirm=a.grip_open_confirm, zone_m=a.handover_zone_m,
-        interlock=not a.no_release_interlock, hold_band=tuple(a.hold_band))
-    if grip_lock is not None:
-        grip_lock.start(last)
+def run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
+    """Synchronous chunks (the sim harness): infer with the arms still, execute ``a.exec`` rows, repeat."""
     step_s = SIM_DT * a.slow
     n = 0
     result = "max_steps"
@@ -1077,6 +1078,239 @@ def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = No
                 continue
             result = stop
             break
+    return result, last
+
+
+def link6_angle(kin, q_a: np.ndarray, q_b: np.ndarray, arm: int) -> float:
+    Ra, Rb = kin.link6_rot(q_a, arm), kin.link6_rot(q_b, arm)
+    return float(np.arccos(np.clip((np.trace(Ra.T @ Rb) - 1) / 2, -1, 1)))
+
+
+def run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
+    """Real-time chunking (rtc_server.py): the arms keep moving while the next chunk is computed.
+
+    Every ``a.exec`` sim steps the next inference starts on the current view and state, with the rest of
+    the running chunk aligned to it (new index 0 = the old step about to run, s = that old index) and
+    d = the steps expected to run while it is in flight (recent latencies + 30 ms). The running chunk
+    goes on; when the new one arrives after d_act steps the plan switches to new[d_act]. The server
+    freezes new[:d] to the old chunk and blends the rest, so the switch does not jump and a decision
+    (a gripper closing) carries over from chunk to chunk. Per sim step: the fingertip / link6 cap
+    (a.block_tip_m, a.block_rot_rad per a.exec steps) and the gripper lock; per 30 Hz command: the
+    TickFilter and the clearance check, as in run_sync. Pause / clearance / drop: hold, drop the chunk
+    in flight, restart with a synchronous inference."""
+    from concurrent.futures import ThreadPoolExecutor
+    step_s = SIM_DT * a.slow
+    tol = np.radians(getattr(a, "anchor_tol_deg", 3.0))
+    pool, saver = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
+    lat_hist: list[float] = []
+    result = "max_steps"
+    n = 0
+
+    def request(q, images, last_cmd, old=None, k0=0):
+        imgs = letterbox_all(images)
+        anchor = anchor_joints(q, last_cmd, getattr(a, "anchor", "measured"), tol)
+        state = student_state(to_sim(anchor), to_sim(last_cmd))
+        info = dict(images=images, imgs=imgs, anchor=anchor, state=state, q=q, t0=time.monotonic(), d=0, s=0,
+                    prev=np.zeros((0, 14)))
+        if old is None:
+            return pool.submit(student.infer, imgs, state), info
+        info["d"] = int(min(a.exec, max(1, np.ceil((max(lat_hist[-5:]) + 0.03) / step_s))))
+        info["s"] = int(k0)
+        info["prev"] = np.concatenate([old[k0:], np.repeat(old[-1:], k0, axis=0)])
+        return pool.submit(student.infer_rtc, imgs, state, info["prev"], info["d"], info["s"],
+                           getattr(a, "rtc_beta", 20.0)), info
+
+    def record(info, chunk, latency, d_act):
+        return dict(info=info, chunk=chunk, latency=latency, d_act=d_act, rows=[], sent=[], measured=[], notes=[],
+                    scale=[1.0, 1.0])
+
+    def flush(rec, stop=None):
+        nonlocal n
+        if rec is None:
+            return
+        info = rec["info"]
+        arrays = dict(images224=info["imgs"], state=info["state"], anchor=info["anchor"], chunk=rec["chunk"],
+                      prev=info["prev"], rows=np.array(rec["rows"]).reshape(-1, 14),
+                      sent=np.array(rec["sent"]).reshape(-1, 14), measured=np.array(rec["measured"]).reshape(-1, 14),
+                      meas=info["q"], rtc=np.array([info["d"], info["s"], rec["d_act"]]))
+        saver.submit(run.save_block, n, info["images"], **arrays)
+        notes = sorted(set(rec["notes"]))
+        run.event("block", n=n, step=ms.step, latency_s=rec["latency"], rtc_d=info["d"], rtc_s=info["s"],
+                  rtc_d_act=rec["d_act"], scale=rec["scale"], notes=notes, reached=ms.reached, giver=ms.giver, stop=stop)
+        g = rec["rows"][-1] if rec["rows"] else info["q"]
+        print(f"[{n}] step {ms.step} | {rec['latency'] * 1000:.0f} ms, d {info['d']} ran {rec['d_act']}"
+              f" | grip cmd {g[6]:.2f}/{g[13]:.2f} meas {info['q'][6]:.2f}/{info['q'][13]:.2f} | milestones {ms.reached}"
+              + (f" | scaled {np.round(rec['scale'], 2)}" if min(rec["scale"]) < 1 else "")
+              + (f" | {notes}" if notes else "") + (f" | {stop}" if stop else ""), flush=True)
+        n += 1
+
+    cur, pending, chunk = None, None, None
+    k = since = tick_i = 0
+    step_clock = t_plan = 0.0
+    prev_row, prev_tips = last.copy(), None
+    restart = True
+    try:
+        while ms.step < a.max_steps:
+            if keys.quit.is_set():
+                result = "operator_quit"
+                break
+            if keys.pause.is_set():
+                if keys.ask("paused: c = continue, q = quit", "cq") == "q":
+                    result = "operator_quit"
+                    break
+                keys.pause.clear()
+                restart = True
+            if restart:   # a synchronous chunk; the arms hold still meanwhile
+                pending = None
+                q, fault, images = node.wait_fresh(time.monotonic() - 0.02, 0.3)
+                if fault:
+                    result = f"hardware_fault: {fault}"
+                    break
+                fut, info = request(q, images, last)
+                chunk = fut.result()
+                lat_hist.append(time.monotonic() - info["t0"])
+                cur = record(info, chunk, lat_hist[-1], 0)
+                if grip_lock is not None:
+                    grip_lock.observe(q)
+                k = since = tick_i = 0
+                step_clock, t_plan = 0.0, time.monotonic()
+                prev_row = last.copy()
+                prev_tips = kin.tips(prev_row)
+                restart = False
+            # ---- before the next sim step: launch the next inference / switch to a finished one
+            if pending is None and since >= a.exec and k <= len(chunk) - a.exec:
+                q, _, _, images, _ = node.snapshot()
+                pending = request(q, images, last, chunk, k)
+                since = 0
+            if pending is not None and pending[0].done():
+                fut, info = pending
+                pending = None
+                new = fut.result()
+                lat_hist.append(time.monotonic() - info["t0"])
+                d_act = k - info["s"]
+                flush(cur)
+                cur = record(info, new, lat_hist[-1], d_act)
+                chunk, k = new, d_act
+                if grip_lock is not None:
+                    grip_lock.observe(info["q"])
+            if k >= len(chunk):   # ran out before the next chunk came: hold, restart synchronously
+                flush(cur, "chunk ran out")
+                cur = None
+                last = hold(node, last)
+                path.append(last)
+                restart = True
+                continue
+            # ---- the row of this sim step; just after a switch, blended from the old chunk into the new one
+            src = np.asarray(chunk[k], np.float64).copy()
+            i_sw, prev_al = k - cur["d_act"], cur["info"]["prev"]
+            blend = getattr(a, "rtc_blend", 3)
+            if len(prev_al) and 0 <= i_sw < blend:
+                w = 1.0 - (i_sw + 1) / (blend + 1)
+                for idx in ARM_JOINTS:
+                    src[idx] = w * prev_al[k][idx] + (1 - w) * src[idx]
+            row = to_raw(src)
+            row[list(GRIPS)] = np.clip(chunk[k, list(GRIPS)], 0, 1)
+            tips_row = kin.tips(row)
+            disp = np.linalg.norm(tips_row - prev_tips, axis=1)
+            rot = np.array([link6_angle(kin, prev_row, row, i) for i in (0, 1)])
+            scaled, fracs = scale_block(prev_row, row[None], disp, rot, a.block_tip_m / a.exec, a.block_rot_rad / a.exec)
+            row = scaled[0]
+            if min(fracs) < 1:
+                tips_row = kin.tips(row)
+            cur["scale"] = [min(x, y) for x, y in zip(cur["scale"], fracs)]
+            if grip_lock is not None:
+                qm, _, _, _, _ = node.snapshot()
+                row, gnotes = grip_lock.step(row, qm, kin.tips(qm))
+                cur["notes"] += gnotes
+            cur["rows"].append(row)
+            # ---- its 30 Hz commands: plan times in (step_clock, step_clock + step_s]
+            stop = None
+            while (tick_i + 1) / PUBLISH_HZ <= step_clock + step_s + 1e-9:
+                tick_i += 1
+                if keys.pause.is_set():
+                    stop = "paused"
+                    break
+                frac = (tick_i / PUBLISH_HZ - step_clock) / step_s
+                target = prev_row + frac * (row - prev_row)
+                qm, _, fault, _, _ = node.snapshot()
+                if fault:
+                    stop = f"hardware_fault: {fault}"
+                    break
+                cmd, notes = tick.apply(target, qm, last)
+                viol = kin.violations(cmd, qm, last)
+                if viol:
+                    stop = "clearance: " + "; ".join(f"{ARM_NAMES[j]} {why}" for j, why in viol)
+                    break
+                node.publish(cmd)
+                cur["sent"].append(cmd)
+                path.append(cmd)
+                last = cmd
+                cur["notes"] += notes
+                time.sleep(max(0.0, t_plan + tick_i / PUBLISH_HZ - time.monotonic()))
+            if not stop:
+                step_clock += step_s
+                qm, _, _, _, _ = node.snapshot()
+                cur["measured"].append(qm)
+                r = ms.update(to_sim(row), to_sim(qm), kin.tips(qm))
+                if r == "drop":
+                    stop = "drop"
+                elif a.stop_after in ms.reached:
+                    stop = f"reached {a.stop_after}"
+                prev_row, prev_tips = row, tips_row
+                k += 1
+                since += 1
+            if stop:
+                flush(cur, stop)
+                cur = None
+                if not stop.startswith("reached") and not stop.startswith("hardware_fault"):
+                    last = hold(node, last)   # pause / clearance / drop: target back to the measured joints
+                    path.append(last)
+                if stop.startswith("clearance"):
+                    print(f"  {stop}: arms hold. Paused.", flush=True)
+                    keys.pause.set()
+                    continue
+                if stop == "paused":
+                    continue
+                result = stop
+                break
+        flush(cur)
+        if result == "operator_quit":
+            last = hold(node, last)   # q mid-motion: stop where the arms are
+            path.append(last)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        saver.shutdown(wait=True)
+    return result, last
+
+
+def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = None) -> int:
+    q, _, _, _, _ = node.snapshot()
+    start = q.copy()
+    last = q.copy()   # last command sent (raw); before the first one: the measured pose
+    path: list[np.ndarray] = []
+    if not a.no_open_first and (q[6] < 0.9 or q[13] < 0.9):
+        if keys.ask("open both grippers (joints hold where they are)? y = yes, q = quit", "yq") == "q":
+            return 1
+        target = q.copy()
+        target[list(GRIPS)] = 1.0
+        for _ in range(int(1.5 * PUBLISH_HZ)):
+            node.publish(target)
+            time.sleep(1 / PUBLISH_HZ)
+        last = target
+        run.event("open_grippers", q=q)
+    if keys.ask(f"start the student (stop after {a.stop_after}, {a.slow:g}x slower than sim)? "
+                "y = go, q = quit. During the run: space = pause.", "yq") == "q":
+        return 1
+    ms = Milestones()
+    grip_lock = None if getattr(a, "no_grip_lock", True) else GripLock(
+        min_closed=a.grip_min_closed, open_confirm=a.grip_open_confirm, zone_m=a.handover_zone_m,
+        interlock=not a.no_release_interlock, hold_band=tuple(a.hold_band))
+    if grip_lock is not None:
+        grip_lock.start(last)
+    if getattr(a, "rtc", False):
+        result, last = run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path)
+    else:
+        result, last = run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path)
     print(f"run ended: {result}; milestones {ms.reached}. The arms hold where they are.")
     keys.quit.clear()
     keys.pause.clear()

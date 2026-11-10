@@ -347,3 +347,36 @@ def test_rollout_with_the_grip_lock_still_grasps_and_lifts(monkeypatch) -> None:
                  no_release_interlock=False, hold_band=(0.3, 0.6))
     assert S.rollout(args, run, node, student, FakeKin(), tick, FakeKeys("ygs")) == 0
     assert [f for k, f in run.events if k == "result"][0]["result"] == "reached S1"
+
+
+class FakeRTCStudent(FakeStudent):
+    def __init__(self):
+        super().__init__(); self.rtc_calls = []
+
+    def infer_rtc(self, images, state, prev, d, s, beta=5.0):
+        assert prev.shape == (50, 14) and 1 <= d <= 5 and 0 <= s <= 45 and beta > 0
+        self.rtc_calls.append((d, s))
+        return self.infer(images, state)
+
+
+def test_rtc_rollout_keeps_moving_between_chunks_and_stops_after_s1(monkeypatch) -> None:
+    monkeypatch.setattr(S, "letterbox_all", lambda images: np.zeros((3, 224, 224, 3), np.uint8))
+    node, student, run = FakeNode(_home()), FakeRTCStudent(), FakeRun()
+    saved = []
+    run.save_block = lambda n, images, **arrays: saved.append(arrays)
+
+    def follow(q):
+        FakeNode.publish(node, q)
+        node.q[13] = 0.42 if q[13] < 0.5 else q[13]
+    node.publish = follow
+    tick = S.TickFilter(LIMITS, np.radians(5), 0.6 / S.PUBLISH_HZ)
+    args = _args(rtc=True, slow=1.0, max_steps=80, no_grip_lock=False, grip_min_closed=15, grip_open_confirm=3,
+                 handover_zone_m=0.15, no_release_interlock=False, hold_band=(0.3, 0.6))
+    assert S.rollout(args, run, node, student, FakeKin(), tick, FakeKeys("ygs")) == 0
+    assert [f for k, f in run.events if k == "result"][0]["result"] == "reached S1"
+    assert len(student.rtc_calls) >= 2 and all(s >= 5 for _, s in student.rtc_calls)
+    blocks = [f for k, f in run.events if k == "block"]
+    assert len(blocks) == student.calls and blocks[-1]["stop"] == "reached S1"
+    sent = np.array(node.sent)
+    assert np.abs(np.diff(sent[:, :6], axis=0)).max() <= 0.6 / S.PUBLISH_HZ + 1e-9
+    assert all({"sent", "prev", "rtc", "meas"} <= set(b) for b in saved)

@@ -12,6 +12,9 @@
 #   bash robodojo/student_test.sh run S1 [student_rollout.py options]   e.g. --slow 4 --max-vel 0.4
 #   bash robodojo/student_test.sh back [RUN_DIR]   MOVES: after 's' (stay), retrace the last real run (or RUN_DIR) to HOME
 #   bash robodojo/student_test.sh direct-home   MOVES: straight to HOME one arm at a time (after S3 / handover), plan checked first
+#   bash robodojo/student_test.sh rtc-up    RTC student server (rtc_server.py, port 26521, GPU1) + its tunnel
+#   bash robodojo/student_test.sh rtc S3 [student_rollout.py options]   MOVES: real-time chunking run
+#   bash robodojo/student_test.sh rtc-stop  stop the RTC student server
 #   bash robodojo/student_test.sh home      start EVA (WebXR + EVA) to HOME from its console, when a retrace failed
 #   bash robodojo/student_test.sh unhome    stop EVA again (the hardware node keeps holding)
 #   bash robodojo/student_test.sh down      close the tunnel; stop the hardware node (only at HOME, stop_real.sh)
@@ -32,10 +35,15 @@ PORT="${STUDENT_PORT:-26520}"
 GPU="${STUDENT_GPU:-1}"
 CKPT="${STUDENT_CKPT:-/lizekai/RSIws/experiments/plug-sameside-teacher-20261108/student-ckpts/s13s-1600.npz}"
 REMOTE=/lizekai/RSIws/experiments/plug-real-s13-20261110/deploy
+RTC_PORT="${STUDENT_RTC_PORT:-26521}"
+SERVER_SCRIPT=run_student.sh
+SESSION_PREFIX=real-student
+if [[ "$CMD" == rtc* ]]; then PORT="$RTC_PORT"; SERVER_SCRIPT=run_student_rtc.sh; SESSION_PREFIX=real-student-rtc; fi
 URL="http://127.0.0.1:$PORT/"
 PY="$EVA_ENV_PREFIX/bin/python"
 ROLLOUT="$ROBODOJO_DIR/student_rollout.py"
-TUNNEL_PID="$ROBODOJO_RUN_DIR/student_tunnel.pid"
+TUNNEL_PID="$ROBODOJO_RUN_DIR/student_tunnel_$PORT.pid"
+[[ "$PORT" == 26520 && -f "$ROBODOJO_RUN_DIR/student_tunnel.pid" ]] && TUNNEL_PID="$ROBODOJO_RUN_DIR/student_tunnel.pid"
 HW_PID_FILE="$ROBODOJO_RUN_DIR/hardware.pid"
 
 say() { printf '[student_test] %s\n' "$*"; }
@@ -92,7 +100,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' bash "$ROBODOJO_DIR/run_hardware.sh" >>"$c
 start_server() {
   say "学生服务 ($HOST GPU$GPU, port $PORT, $(basename "$CKPT"))"
   ssh -o BatchMode=yes "$HOST" "curl -s -m 5 http://127.0.0.1:$PORT/ | grep -q '\"ready\": true'" && { say "  已在运行"; return; }
-  ssh -o BatchMode=yes "$HOST" "tmux has-session -t real-student-$PORT 2>/dev/null || tmux new -d -s real-student-$PORT 'bash $REMOTE/run_student.sh $GPU $PORT $CKPT > $REMOTE/logs/student-$PORT.log 2>&1'"
+  ssh -o BatchMode=yes "$HOST" "tmux has-session -t $SESSION_PREFIX-$PORT 2>/dev/null || tmux new -d -s $SESSION_PREFIX-$PORT 'bash $REMOTE/$SERVER_SCRIPT $GPU $PORT $CKPT > $REMOTE/logs/student-$PORT.log 2>&1'"
   say "  启动中(加载 12 GB 底座 + 编译,约 2-4 分钟)..."
   for _ in $(seq 60); do
     sleep 5
@@ -169,6 +177,12 @@ case "$CMD" in
     if [[ -f "$TUNNEL_PID" ]] && kill -0 "$(cat "$TUNNEL_PID")" 2>/dev/null; then kill "$(cat "$TUNNEL_PID")"; say "隧道已关"; fi
     rm -f "$TUNNEL_PID"
     bash "$ROBODOJO_DIR/stop_real.sh" ;;
+  rtc-up) start_server; start_tunnel; check ;;
+  rtc) [[ $# -ge 1 ]] || die "用法: rtc S1|S2|S3 [选项]"; st="$1"; shift; run_stage "$st" --rtc --url "$URL" "$@" ;;
+  rtc-stop)
+    if [[ -f "$TUNNEL_PID" ]] && kill -0 "$(cat "$TUNNEL_PID")" 2>/dev/null; then kill "$(cat "$TUNNEL_PID")"; say "RTC 隧道已关"; fi
+    rm -f "$TUNNEL_PID"
+    ssh -o BatchMode=yes "$HOST" "tmux kill-session -t $SESSION_PREFIX-$PORT 2>/dev/null && echo stopped || echo 'not running'" ;;
   server-stop) ssh -o BatchMode=yes "$HOST" "tmux kill-session -t real-student-$PORT 2>/dev/null && echo stopped || echo 'not running'" ;;
   *) sed -n '2,23p' "$0"; exit 2 ;;
 esac
