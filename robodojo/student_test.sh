@@ -11,6 +11,7 @@
 #   bash robodojo/student_test.sh s3        MOVES: grasp, lift, carry, hand over to the other arm
 #   bash robodojo/student_test.sh run S1 [student_rollout.py options]   e.g. --slow 4 --max-vel 0.4
 #   bash robodojo/student_test.sh back [RUN_DIR]   MOVES: after 's' (stay), retrace the last real run (or RUN_DIR) to HOME
+#   bash robodojo/student_test.sh direct-home   MOVES: straight to HOME one arm at a time (after S3 / handover), plan checked first
 #   bash robodojo/student_test.sh home      start EVA (WebXR + EVA) to HOME from its console, when a retrace failed
 #   bash robodojo/student_test.sh unhome    stop EVA again (the hardware node keeps holding)
 #   bash robodojo/student_test.sh down      close the tunnel; stop the hardware node (only at HOME, stop_real.sh)
@@ -19,7 +20,7 @@
 # env: STUDENT_HOST (lzk5090) STUDENT_PORT (26520) STUDENT_GPU (1) STUDENT_CKPT (s13s-1600 on lzk5090)
 set -euo pipefail
 CMD="${1:-}"
-[[ -n "$CMD" ]] || { sed -n '2,22p' "$0"; exit 2; }
+[[ -n "$CMD" ]] || { sed -n '2,23p' "$0"; exit 2; }
 shift || true
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/env.sh"
 cd "$ARX_REPO_DIR"
@@ -155,6 +156,11 @@ case "$CMD" in
     eva_up && die "EVA 客户端在运行,先 bash robodojo/stop_stack.sh"
     say "沿上一次运行的路径退回起始零位。先用手取下夹爪里的充电器;人站在急停旁。"
     "$PY" "$ROLLOUT" --return-from "${1:-last}" "${@:2}" ;;
+  direct-home)
+    running hardware || pgrep -f 'examples/hardware/arx_x5/node.py' >/dev/null || die "硬件节点没有运行"
+    eva_up && die "EVA 客户端在运行,先 bash robodojo/stop_stack.sh"
+    say "直线回零(一只臂一只臂地走,先离线检查整条路径)。先用手取下夹爪里的充电器;人站在急停旁。"
+    "$PY" "$ROLLOUT" --direct-home "$@" ;;
   home)
     say "启动 WebXR + EVA 用于回零。浏览器打开 http://127.0.0.1:8080/ ,在控制台点 HOME(RESET);完成后运行 bash robodojo/student_test.sh unhome"
     bash "$ROBODOJO_DIR/start_stack.sh" real ;;
@@ -164,5 +170,5 @@ case "$CMD" in
     rm -f "$TUNNEL_PID"
     bash "$ROBODOJO_DIR/stop_real.sh" ;;
   server-stop) ssh -o BatchMode=yes "$HOST" "tmux kill-session -t real-student-$PORT 2>/dev/null && echo stopped || echo 'not running'" ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac

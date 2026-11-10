@@ -457,6 +457,9 @@ def main(argv=None) -> int:
                     help="no student: retrace an earlier run's sent commands back to its start pose (after 's' = stay)")
     ap.add_argument("--return-tol-deg", type=float, default=5.0,
                     help="--return-from: the arms must be this close to where that run left them")
+    ap.add_argument("--direct-home", action="store_true",
+                    help="no student: straight joint lines to HOME, one arm at a time, checked offline first"
+                         " (after a handover, where retracing keeps the grippers close for long)")
     a = ap.parse_args(argv)
     if not a.dry_run and eva_running():
         print("EVA client is running: it commands the same hardware node. Stop it first: bash robodojo/stop_stack.sh")
@@ -464,6 +467,8 @@ def main(argv=None) -> int:
 
     if a.probe:
         return probe(a)
+    if a.direct_home:
+        return direct_home_main(a)
     if a.return_from:
         return return_from(a)
     from examples.hardware.arx_x5.robot import ARX_X5_ARM_JOINT_LIMITS
@@ -589,17 +594,23 @@ def eva_running() -> bool:
 def return_to_start(node, kin, back: TickFilter, keys, path: list, start: np.ndarray, run) -> bool:
     """Grippers open, then the joints go back along the commands just sent, in reverse, to ``start`` at
     back.max_step per command (the same lead / limit / clearance checks; no 5 deg band: HOME sits in it)."""
-    k = keys.ask("return to the start pose along the path just driven? FIRST take the charger out of the "
-                 "gripper(s) by hand. o = open both grippers and return, s = stay here", "osq")
+    k = keys.ask("return to the start pose? FIRST take the charger out of the gripper(s) by hand."
+                 " o = open both grippers and retrace the path just driven, d = open both grippers and go"
+                 " straight to HOME one arm at a time (after a handover), s = stay here", "odsq")
+    if k == "d":
+        return direct_home(node, kin, back, keys, home_pose(), run, confirm=False)
     if k != "o":
         return False
     q, _, _, _, _ = node.snapshot()
+    joints = np.r_[ARM_JOINTS[0], ARM_JOINTS[1]]
+    if path:   # resume from the path point nearest to the arms (a retrace stopped half way)
+        near = int(np.argmin([np.abs(p[joints] - q[joints]).max() for p in path]))
+        path = path[:near + 1]
     last = q.copy()
     last[list(GRIPS)] = 1.0
     for _ in range(int(1.5 * PUBLISH_HZ)):
         node.publish(last)
         time.sleep(1 / PUBLISH_HZ)
-    joints = np.r_[ARM_JOINTS[0], ARM_JOINTS[1]]
     waypoints, ref = [], last
     for p in list(reversed(path)) + [start]:
         if np.abs(p[joints] - ref[joints]).max() > 0.01:
@@ -643,6 +654,148 @@ def return_to_start(node, kin, back: TickFilter, keys, path: list, start: np.nda
     run.event("return_end", status="done", error_deg=err)
     print(f"back at the start pose ({err:.1f} deg off).", flush=True)
     return True
+
+
+def pose_metrics(kin, poses: np.ndarray) -> np.ndarray:
+    """Per pose [n, 14]: (closest link pair between the arms, closest gripper point pair, lowest key point
+    z), station frame, from the teleop clearance key points."""
+    C = kin.clearance
+    poses = np.atleast_2d(np.asarray(poses, np.float64))
+    pts = [C._arm_points(kin.solver, a, poses) for a in (0, 1)]          # [n, k, 3] each
+    gap = np.linalg.norm(pts[0][:, :, None] - pts[1][:, None], axis=-1)   # [n, k, k]
+    lim = C.pair_limits()
+    link = np.where(lim > 0, gap, np.inf).reshape(len(poses), -1).min(axis=1)
+    grip = gap[:, -3:, -3:].reshape(len(poses), -1).min(axis=1)
+    low = np.minimum(pts[0][..., 2].min(axis=1), pts[1][..., 2].min(axis=1))
+    return np.stack([link, grip, low], axis=1)
+
+
+DIRECT_PLANS = {"left arm, then right arm": [(0,), (1,)], "right arm, then left arm": [(1,), (0,)],
+                "both arms together": [(0, 1)]}
+
+
+def plan_direct_home(kin, q: np.ndarray, home: np.ndarray, max_step: float, slack: float = 0.005):
+    """Straight joint-space lines to ``home`` (grippers open), one arm at a time or both, sampled at
+    ``max_step`` rad per command. A plan is safe when no sampled pose has a link pair closer, a gripper
+    pair closer or a key point lower than now (within ``slack``; the link pair only matters below its
+    0.08 m limit). Of the safe plans the one that moves the grippers apart fastest wins.
+    Returns (name, poses [n, 14], metrics now, worst metrics along the plan) or None."""
+    now = pose_metrics(kin, q)[0]
+    link_limit = float(np.max(kin.clearance.pair_limits()))
+    best = None
+    for name, stages in DIRECT_PLANS.items():
+        x = np.asarray(q, np.float64).copy()
+        x[list(GRIPS)] = 1.0
+        poses = []
+        for arms in stages:
+            idx = np.concatenate([ARM_JOINTS[a] for a in arms])
+            a0, b = x.copy(), x.copy()
+            b[idx] = home[idx]
+            n = max(1, int(np.ceil(np.abs(b - a0)[idx].max() / max_step)))
+            poses += [a0 + (b - a0) * i / n for i in range(1, n + 1)]
+            x = b
+        poses = np.array(poses)
+        m = pose_metrics(kin, poses)
+        worst = m.min(axis=0)
+        ok = (worst[0] >= min(now[0], link_limit) - slack and worst[1] >= now[1] - slack
+              and worst[2] >= min(now[2], kin.clearance.min_z_m) - slack)
+        score = float(m[: max(1, len(m) // 4), 1].mean())
+        if ok and (best is None or score > best[0]):
+            best = (score, name, poses, now, worst)
+    return None if best is None else best[1:]
+
+
+def direct_home(node, kin, back: TickFilter, keys, home: np.ndarray, run, confirm: bool = True) -> bool:
+    """Grippers open, then straight joint-space lines to HOME, one arm at a time (plan checked offline
+    first: the arms never come closer, nor lower, than they are now), with the per-command clearance check."""
+    q, _, _, _, _ = node.snapshot()
+    plan = plan_direct_home(kin, q, home, back.max_step)
+    if plan is None:
+        print("no straight-line HOME plan keeps the arms as far apart / as high as now: not moving."
+              " Move them apart by hand-guided teleop (EVA) first.")
+        run.event("direct_home_end", status="no_plan")
+        return False
+    name, poses, now, worst = plan
+    print(f"direct HOME plan: {name}, {len(poses)} commands ({len(poses) / PUBLISH_HZ:.0f} s) at"
+          f" {back.max_step * PUBLISH_HZ:.2f} rad/s. Now: links {now[0] * 100:.1f} cm apart, grippers"
+          f" {now[1] * 100:.1f} cm, lowest point z {now[2] * 100:.1f} cm; along the plan never below"
+          f" {worst[0] * 100:.1f} / {worst[1] * 100:.1f} / {worst[2] * 100:.1f} cm.")
+    if confirm and keys.ask("go HOME along this plan? FIRST take the charger out of the gripper(s) by hand."
+                            " o = open both grippers and go, s = stay here", "osq") != "o":
+        return False
+    last = q.copy()
+    last[list(GRIPS)] = 1.0
+    for _ in range(int(1.5 * PUBLISH_HZ)):
+        node.publish(last)
+        time.sleep(1 / PUBLISH_HZ)
+    run.event("direct_home_start", plan=name, commands=len(poses), now=now, worst=worst)
+    joints = np.r_[ARM_JOINTS[0], ARM_JOINTS[1]]
+    t0 = time.monotonic()
+    for i, goal in enumerate(poses):
+        goal = goal.copy()
+        goal[list(GRIPS)] = 1.0
+        if keys.pause.is_set():
+            last = hold(node, last)
+            if keys.ask("paused: c = continue, q = stop here", "cq") == "q":
+                run.event("direct_home_end", status="operator_stop", at=i)
+                return False
+            keys.pause.clear()
+            # resume from where the arms are: re-plan instead of jumping back onto the old line
+            return direct_home(node, kin, back, keys, home, run)
+        qm, _, fault, _, _ = node.snapshot()
+        if fault:
+            print(f"hardware fault: {fault}")
+            run.event("direct_home_end", status="fault", fault=fault)
+            return False
+        cmd, _ = back.apply(goal, qm, last)
+        viol = kin.violations(cmd, qm, last)
+        if viol:
+            last = hold(node, last)
+            print("stopped by the clearance check: " + "; ".join(f"{ARM_NAMES[j]} {why}" for j, why in viol))
+            run.event("direct_home_end", status="clearance", why=[list(v) for v in viol], at=i)
+            return False
+        node.publish(cmd)
+        last = cmd
+        time.sleep(max(0.0, t0 + (i + 1) / PUBLISH_HZ - time.monotonic()))
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end:
+        qm, _, _, _, _ = node.snapshot()
+        if np.degrees(np.abs(qm[joints] - home[joints]).max()) < 2.0:
+            break
+        time.sleep(0.05)
+    err = float(np.degrees(np.abs(qm[joints] - home[joints]).max()))
+    run.event("direct_home_end", status="done", error_deg=err)
+    print(f"at HOME ({err:.1f} deg off).", flush=True)
+    return True
+
+
+def home_pose() -> np.ndarray:
+    from robots.zoo.arx_x5 import station
+    return np.concatenate([np.r_[station.home_qpos(n), 1.0] for n in ARM_NAMES])
+
+
+def direct_home_main(a) -> int:
+    from examples.hardware.arx_x5.robot import ARX_X5_ARM_JOINT_LIMITS
+    run = Run(a)
+    run.event("start", args=vars(a))
+    print("loading FK / clearance (~10 s) ...", flush=True)
+    kin = Kin(a.eva_config)
+    node = NodeLink(a.obs_endpoint, a.action_endpoint)
+    try:
+        node.wait_ready()
+        q, _, fault, _, _ = node.snapshot()
+        if fault:
+            print(f"hardware node reports a fault: {fault}. Not moving.")
+            return 1
+        print(f"arms {home_error_deg(q):.1f} deg from HOME, grippers {q[6]:.2f} / {q[13]:.2f}")
+        back = TickFilter(ARX_X5_ARM_JOINT_LIMITS, 0.0, a.return_vel / PUBLISH_HZ)
+        with Keys() as keys:
+            ok = direct_home(node, kin, back, keys, home_pose(), run)
+        print(f"saved {run.dir}." + ("" if ok else " Not at HOME."))
+        return 0 if ok else 1
+    finally:
+        node.close()
+        run.event("end")
 
 
 def latest_real_run(out: Path) -> Path | None:
@@ -691,11 +844,12 @@ def return_from(a) -> int:
         if fault:
             print(f"hardware node reports a fault: {fault}. Not moving.")
             return 1
-        off = float(np.degrees(np.abs(q[joints] - path[-1][joints]).max()))
-        print(f"arms are {off:.1f} deg from where that run left them (limit {a.return_tol_deg}),"
+        off = float(np.degrees(min(np.abs(p[joints] - q[joints]).max() for p in path)))
+        print(f"arms are {off:.1f} deg from the nearest point of that run's path (limit {a.return_tol_deg}),"
               f" grippers {q[6]:.2f} / {q[13]:.2f}")
         if off > a.return_tol_deg:
-            print("the arms moved since that run (or it is not the last run): not retracing. HOME with EVA instead.")
+            print("the arms are off that run's path (or it is not the last run): not retracing."
+                  " Try: bash robodojo/student_test.sh direct-home")
             run.event("return_end", status="pose_mismatch", off_deg=off)
             return 1
         kin.violations(q, q, q)

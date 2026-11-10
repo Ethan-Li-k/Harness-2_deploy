@@ -121,7 +121,7 @@ bash robodojo/student_test.sh s3
 - S2 完成的判定:持物手还夹着,并且停稳(每步移动小于 3 mm,连续 5 步),或者另一只手开始移动超过 2 cm。
 - S3 完成的判定:接物手夹住、给物手张开(开口大于 0.9),两个指尖相距 10 cm 以上,连续 10 步。
 - S3 时两只手会靠近交接。间距检查允许夹爪之间靠近,但手腕、小臂等连杆之间仍要保持 8 cm。**手放在接物手下方,准备接住掉落的充电器。**
-- 结束后同样先取下充电器,再按 `o` 退回。
+- 结束后同样先取下充电器。**S3 之后按 `d`(直线回零),不要按 `o`**:原路退回要把交接时几十秒的来回微调倒放一遍,两只夹爪一直只隔 4–5 cm(夹爪之间不做间距检查),而且这时夹爪是张开的。`d` 会先离线检查从当前姿态直线回零的整条路径(先左臂再右臂、先右臂再左臂、两臂同时,三种方案),只选两臂间距只增不减、也不比现在更低的方案,然后一只臂一只臂地走,每条指令仍做间距检查。
 
 ## 6. 可调参数(加在 `s1/s2/s3` 后面)
 
@@ -142,7 +142,8 @@ bash robodojo/student_test.sh s3
 |---|---|
 | 运行中出现 `clearance: ... Paused.` | 某只臂的下一条指令会让关键点低于桌面 +1 cm,或让两臂连杆距离小于 8 cm。这条指令没有下发,臂已保持在原处。按 `q` 结束,再按 `o` 退回 |
 | 结束时选了 `s`,臂停在半空 | `bash robodojo/student_test.sh back`:读取最近一次真动运行保存的指令,先张开夹爪再沿原路退回零位(要求两臂还在那次结束的位置附近 5° 内;指定目录:`back robodojo/data/student_rollout/<时间>`) |
-| 退回途中被检查拦下,或 `back` 拒绝退回 | `bash robodojo/student_test.sh home` 启动 EVA,在 http://127.0.0.1:8080/ 的控制台点 HOME;回零后运行 `bash robodojo/student_test.sh unhome` 停掉 EVA |
+| 交接后两臂靠得很近,或原路退回看起来在往一起凑 | 按空格、`q` 停下,然后 `bash robodojo/student_test.sh direct-home`:打印选中的方案和沿途的最小连杆间距、夹爪间距、最低点,按 `o` 执行。没有满足条件的方案时它不动 |
+| 退回途中被检查拦下,或 `back` / `direct-home` 拒绝 | `bash robodojo/student_test.sh home` 启动 EVA,在 http://127.0.0.1:8080/ 的控制台点 HOME;回零后运行 `bash robodojo/student_test.sh unhome` 停掉 EVA |
 | `hardware_fault`(例如堵转锁定) | 臂处于 SDK 保护状态。先托住两臂,再按硬件节点日志的提示处理。通常要重启硬件节点:`bash robodojo/stop_real.sh --force`,然后 `bash robodojo/student_test.sh up` |
 | 学生服务连不上 / 隧道断了 | `bash robodojo/student_test.sh up`,只会补起缺少的部分 |
 | 推理一次超过 1 s | 查看 lzk5090:`ssh lzk5090 nvidia-smi`;服务日志在 `deploy/logs/student-26520.log` |

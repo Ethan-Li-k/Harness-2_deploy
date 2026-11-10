@@ -248,3 +248,18 @@ def test_return_from_rebuilds_the_sent_path_of_the_last_real_run(tmp_path) -> No
     assert len(path) == 5 and np.allclose(path[-1], q0 + 0.05) and np.allclose(start, q0)
     with pytest.raises(RuntimeError):
         S.load_path(dry)
+
+
+def test_direct_home_follows_the_checked_plan_and_opens_the_grippers(monkeypatch) -> None:
+    q0 = _home(); q = q0.copy(); q[1] += 0.5; q[8] += 0.8; q[13] = 0.42
+    node, run = FakeNode(q), FakeRun()
+    monkeypatch.setattr(S, "plan_direct_home",
+                        lambda kin, q, home, step: ("left arm, then right arm",
+                                                    np.linspace(q, home, 101)[1:], np.zeros(3), np.zeros(3)))
+    back = S.TickFilter(LIMITS, 0.0, 0.3 / S.PUBLISH_HZ)
+    assert S.direct_home(node, FakeKin(), back, FakeKeys("o"), q0, run)
+    sent = np.array(node.sent)
+    assert np.all(sent[:, 13] == 1.0)                                       # opened before anything moves
+    assert np.abs(np.diff(sent[:, :6], axis=0)).max() <= 0.3 / S.PUBLISH_HZ + 1e-9
+    assert np.allclose(node.q[:6], q0[:6]) and np.allclose(node.q[7:13], q0[7:13])
+    assert [f for k, f in run.events if k == "direct_home_end"][0]["status"] == "done"
