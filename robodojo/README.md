@@ -229,7 +229,7 @@ eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: 
   按夹爪和指尖位置切出 S1 抓起 / S2 搬运 / S3 交接 / S45 对齐插入 / S6 回位(阶段码 0/1/2/3/5,与仿真一致),去掉遥操作停顿、3 帧取 1(11-10 试过 2/3/4,3 比 2 更接近仿真教师:S1–S3 每步关节变化中位数 0.015–0.017 rad,仿真 0.042–0.055),保留到 S3 结束后 50 帧;
   关节换到官方仿真零位(已用仿真运动学核对:末端与真机实测差 0.1 mm / 0.05°),图像按 plug_tools 的方式缩放到 224;状态里的夹爪值和仿真一样取上一步指令并限制在实测开口 ±0.2 内(11-10 修正,之前误用实测开口,`grip_measured` 另存实测值)。标注分数按阶段(抓取 /2、交接 /3、对齐插入 /5)分到 `full/`(抓取和交接满分)或 `partial/`。
   训练用 `train_student.py --data <输出>/full@3,<输出>/partial@3,...`。解码视频很占 CPU,硬件节点或 EVA 运行时拒绝执行(FORCE_LIVE=1 可强制)。测试:`tests/teleop_client/test_real_to_s13.py`。
-- 仿真 S1–S3 学生上真机(2026-11-10,`robodojo/student_rollout.py`,**只能由操作员运行**):
+- 仿真 S1–S3 学生上真机(2026-11-10,`robodojo/student_rollout.py`,**只能由操作员运行**;总控 `bash robodojo/student_test.sh up|check|dry|s1|s2|s3|home|down`,完整流程见 `robodojo/STUDENT_REAL_TEST.md`):
   学生服务在 lzk5090(`/lizekai/RSIws/experiments/plug-real-s13-20261110/deploy/run_student.sh <gpu> 26520`,s13s-1600,只监听 127.0.0.1),本机 `ssh -N -L 26520:127.0.0.1:26520 lzk5090` 转发。
   先停掉 EVA 客户端(它也往同一个 node 发指令),hardware node 保持运行、两臂在零位。`--dry-run` 只读观测、根本不建立发指令的连接,打印推理延迟和第一块动作会让指尖移动多少;
   真机运行默认 `--slow 3`(仿真每步 40 ms,真机按 120 ms 执行)、每次推理执行 5 步、`--stop-after S1|S2|S3`。

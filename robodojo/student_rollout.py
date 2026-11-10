@@ -34,7 +34,9 @@ Safety (none of this exists in EVA's policy mode, which only clips to the offici
 * a hardware fault reported by the node stops the run. Space pauses (the node holds the last command).
 
 Keys: space pause, c continue, q quit (arms hold where they are), g / f operator verdict at the end.
-After the run the node keeps the arms where they stopped: restart EVA and use its HOME, or teleop.
+After the run (charger taken out of the grippers by hand) 'o' opens both grippers and retraces the commands
+just sent, in reverse, back to the start pose at --return-vel (0.3 rad/s) with the same checks; 's' leaves
+the arms holding where they are (then HOME with EVA). Refuses to command while an EVA client runs.
 Each run writes robodojo/data/student_rollout/<time>/: events.jsonl, blocks/NNNN.npz (student input,
 chunk, executed commands, measured samples) and blocks/NNNN_<cam>.jpg.
 """
@@ -438,6 +440,7 @@ def main(argv=None) -> int:
     ap.add_argument("--eva-config", default=str(HERE / "configs" / "x5_vr.py"))
     ap.add_argument("--out", default=str(HERE / "data" / "student_rollout"))
     ap.add_argument("--dry-run", action="store_true", help="never publish: infer on the live view and print")
+    ap.add_argument("--probe", action="store_true", help="read-only status of the node (joints, HOME, cameras), no student")
     ap.add_argument("--dry-inferences", type=int, default=5)
     ap.add_argument("--stop-after", choices=MILESTONES, default="S3")
     ap.add_argument("--exec", type=int, default=5, help="chunk rows executed per inference (sim harness: 5)")
@@ -449,8 +452,14 @@ def main(argv=None) -> int:
     ap.add_argument("--block-rot-rad", type=float, default=0.33)
     ap.add_argument("--home-tol-deg", type=float, default=5.0)
     ap.add_argument("--no-open-first", action="store_true", help="skip opening both grippers before the run")
+    ap.add_argument("--return-vel", type=float, default=0.3, help="rad/s when retracing back to the start pose")
     a = ap.parse_args(argv)
+    if not a.dry_run and eva_running():
+        print("EVA client is running: it commands the same hardware node. Stop it first: bash robodojo/stop_stack.sh")
+        return 2
 
+    if a.probe:
+        return probe(a)
     from examples.hardware.arx_x5.robot import ARX_X5_ARM_JOINT_LIMITS
     run = Run(a)
     run.event("start", args=vars(a))
@@ -478,10 +487,44 @@ def main(argv=None) -> int:
         if a.dry_run:
             return dry_run(a, run, node, student, kin)
         with Keys() as keys:
-            return rollout(a, run, node, student, kin, tick, keys)
+            back = TickFilter(ARX_X5_ARM_JOINT_LIMITS, 0.0, a.return_vel / PUBLISH_HZ)
+            return rollout(a, run, node, student, kin, tick, keys, back)
     finally:
         node.close()
         run.event("end")
+
+
+def probe(a) -> int:
+    """Read-only: is the node publishing, healthy, at HOME, all three cameras fresh; is an EVA client running."""
+    node = NodeLink(a.obs_endpoint, None)
+    try:
+        try:
+            node.wait_ready(5.0)
+        except RuntimeError as error:
+            print(f"FAIL {error}")
+            return 1
+        t_end = time.monotonic() + 1.0
+        counts = {c: 0 for c in CAMS}
+        seen = {}
+        while time.monotonic() < t_end:
+            _, _, _, _, image_t = node.snapshot()
+            for c in CAMS:
+                if image_t.get(c) != seen.get(c):
+                    counts[c] += 1
+                    seen[c] = image_t.get(c)
+            time.sleep(0.005)
+        q, t, fault, images, image_t = node.snapshot()
+        err = home_error_deg(q)
+        ok = not fault and err <= a.home_tol_deg and all(counts[c] >= 10 for c in CAMS)
+        print(f"node: joints L {np.round(np.degrees(q[:6]), 1)} R {np.round(np.degrees(q[7:13]), 1)} deg,"
+              f" grippers {q[6]:.2f} / {q[13]:.2f} (1 = open)")
+        print(f"HOME error {err:.1f} deg (limit {a.home_tol_deg}) | fault: {fault or 'none'}")
+        print("cameras (frames/s): " + ", ".join(f"{c} {counts[c]}" for c in CAMS))
+        print(f"EVA client running: {eva_running()}")
+        print("OK" if ok else "NOT READY")
+        return 0 if ok else 1
+    finally:
+        node.close()
 
 
 def dry_run(a, run, node, student, kin) -> int:
@@ -523,9 +566,84 @@ def hold(node, last: np.ndarray) -> np.ndarray:
     return cmd
 
 
-def rollout(a, run, node, student, kin, tick, keys) -> int:
+def eva_running() -> bool:
+    """An EVA client process (``bin/eva --config``) on this machine."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="ignore")
+        except OSError:
+            continue
+        if "bin/eva --config" in cmd or "bin/eva  --config" in cmd:
+            return True
+    return False
+
+
+def return_to_start(node, kin, back: TickFilter, keys, path: list, start: np.ndarray, run) -> bool:
+    """Grippers open, then the joints go back along the commands just sent, in reverse, to ``start`` at
+    back.max_step per command (the same lead / limit / clearance checks; no 5 deg band: HOME sits in it)."""
+    k = keys.ask("return to the start pose along the path just driven? FIRST take the charger out of the "
+                 "gripper(s) by hand. o = open both grippers and return, s = stay here", "osq")
+    if k != "o":
+        return False
     q, _, _, _, _ = node.snapshot()
+    last = q.copy()
+    last[list(GRIPS)] = 1.0
+    for _ in range(int(1.5 * PUBLISH_HZ)):
+        node.publish(last)
+        time.sleep(1 / PUBLISH_HZ)
+    joints = np.r_[ARM_JOINTS[0], ARM_JOINTS[1]]
+    waypoints, ref = [], last
+    for p in list(reversed(path)) + [start]:
+        if np.abs(p[joints] - ref[joints]).max() > 0.01:
+            waypoints.append(p)
+            ref = p
+    waypoints.append(start)
+    run.event("return_start", waypoints=len(waypoints))
+    print(f"returning along {len(waypoints)} waypoints at {back.max_step * PUBLISH_HZ:.2f} rad/s; space = pause", flush=True)
+    for w in waypoints:
+        goal = np.asarray(w, np.float64).copy()
+        goal[list(GRIPS)] = 1.0
+        while np.abs(goal[joints] - last[joints]).max() > 1e-4:
+            if keys.pause.is_set():
+                last = hold(node, last)
+                if keys.ask("paused: c = continue returning, q = stop here", "cq") == "q":
+                    run.event("return_end", status="operator_stop")
+                    return False
+                keys.pause.clear()
+            qm, _, fault, _, _ = node.snapshot()
+            if fault:
+                print(f"hardware fault: {fault}")
+                run.event("return_end", status="fault", fault=fault)
+                return False
+            cmd, _ = back.apply(goal, qm, last)
+            viol = kin.violations(cmd, qm, last)
+            if viol:
+                last = hold(node, last)
+                print("return stopped by the clearance check: " + "; ".join(f"{ARM_NAMES[j]} {why}" for j, why in viol))
+                run.event("return_end", status="clearance", why=[list(v) for v in viol])
+                return False
+            node.publish(cmd)
+            last = cmd
+            time.sleep(1 / PUBLISH_HZ)
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end:
+        qm, _, _, _, _ = node.snapshot()
+        if np.degrees(np.abs(qm[joints] - start[joints]).max()) < 2.0:
+            break
+        time.sleep(0.05)
+    err = float(np.degrees(np.abs(qm[joints] - start[joints]).max()))
+    run.event("return_end", status="done", error_deg=err)
+    print(f"back at the start pose ({err:.1f} deg off).", flush=True)
+    return True
+
+
+def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = None) -> int:
+    q, _, _, _, _ = node.snapshot()
+    start = q.copy()
     last = q.copy()   # last command sent (raw); before the first one: the measured pose
+    path: list[np.ndarray] = []
     if not a.no_open_first and (q[6] < 0.9 or q[13] < 0.9):
         if keys.ask("open both grippers (joints hold where they are)? y = yes, q = quit", "yq") == "q":
             return 1
@@ -591,6 +709,7 @@ def rollout(a, run, node, student, kin, tick, keys) -> int:
                 break
             node.publish(cmd)
             sent.append(cmd)
+            path.append(cmd)
             last = cmd
             notes_all += notes
             # milestones once per sim step, on the command of that step and the pose measured now
@@ -616,6 +735,7 @@ def rollout(a, run, node, student, kin, tick, keys) -> int:
         n += 1
         if stop and not stop.startswith("reached") and not stop.startswith("hardware_fault"):
             last = hold(node, last)  # pause / clearance / drop: target back to the measured joints
+            path.append(last)
         if stop and stop != "paused":
             if stop.startswith("clearance"):
                 print(f"  {stop}: arms hold. Paused.", flush=True)
@@ -624,9 +744,16 @@ def rollout(a, run, node, student, kin, tick, keys) -> int:
             result = stop
             break
     print(f"run ended: {result}; milestones {ms.reached}. The arms hold where they are.")
+    keys.quit.clear()
+    keys.pause.clear()
     verdict = keys.ask("operator verdict for the attempted stages: g = success, f = fail, s = skip", "gfsq")
     run.event("result", result=result, reached=ms.reached, giver=ms.giver, steps=ms.step, verdict=verdict)
-    print(f"saved {run.dir}. Restart EVA and HOME the arms (or teleop them back).")
+    back = back or TickFilter(tick.limits, 0.0, 0.3 / PUBLISH_HZ)
+    if verdict != "q" and return_to_start(node, kin, back, keys, path, start, run):
+        print(f"saved {run.dir}. Arms at the start pose: reset the charger for the next try.")
+    else:
+        print(f"saved {run.dir}. The arms hold where they are: HOME them with EVA (bash robodojo/start_stack.sh real,"
+              " console HOME) or retry the return.")
     return 0
 
 

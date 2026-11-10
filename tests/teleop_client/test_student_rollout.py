@@ -187,7 +187,7 @@ def test_rollout_grasps_lifts_and_stops_after_s1(monkeypatch) -> None:
         node.q[13] = 0.42 if q[13] < 0.5 else q[13]
     node.publish = follow
     tick = S.TickFilter(LIMITS, np.radians(5), 0.6 / S.PUBLISH_HZ)
-    assert S.rollout(_args(), run, node, student, FakeKin(), tick, FakeKeys("yyg")) == 0
+    assert S.rollout(_args(), run, node, student, FakeKin(), tick, FakeKeys("yygo")) == 0
     result = [f for k, f in run.events if k == "result"][0]
     assert result["result"] == "reached S1" and result["giver"] == 1 and result["verdict"] == "g"
     assert student.states[0][6] == 1.0 and student.states[0][13] == 1.0   # grippers opened first
@@ -195,7 +195,13 @@ def test_rollout_grasps_lifts_and_stops_after_s1(monkeypatch) -> None:
     sent = np.array(node.sent)
     assert np.abs(np.diff(sent[:, :6], axis=0)).max() <= 0.6 / S.PUBLISH_HZ + 1e-9
     assert np.all(sent[:, [6, 13]] >= 0) and np.all(sent[:, [6, 13]] <= 1)
-    assert abs(sent[-1][7] - q0[7]) < 1e-9                                # J1 untouched, raw zero kept
+    assert np.all(np.abs(sent[:, 7] - q0[7]) < 1e-9)                      # J1 untouched, raw zero kept
+    # 'o': grippers open, then back along the driven path to the start joints, <= 0.3 rad/s
+    joints = np.r_[0:6, 7:13]
+    assert np.abs(node.q[joints] - q0[joints]).max() < 1e-6 and node.q[13] == 1.0
+    back = sent[np.argmax(sent[:, 8]):]
+    assert np.abs(np.diff(back[:, joints], axis=0)).max() <= 0.3 / S.PUBLISH_HZ + 1e-9
+    assert [f for k, f in run.events if k == "return_end"][0]["status"] == "done"
 
 
 def test_rollout_pauses_on_a_clearance_violation_and_quits(monkeypatch) -> None:
@@ -206,8 +212,22 @@ def test_rollout_pauses_on_a_clearance_violation_and_quits(monkeypatch) -> None:
             return [(1, "fingertip below the table")] if cmd[8] > meas[8] + 1e-9 else []
     node, run = FakeNode(_home()), FakeRun()
     tick = S.TickFilter(LIMITS, np.radians(5), 0.6 / S.PUBLISH_HZ)
-    assert S.rollout(_args(), run, node, FakeStudent(), Blocked(), tick, FakeKeys("yqs")) == 0
+    assert S.rollout(_args(), run, node, FakeStudent(), Blocked(), tick, FakeKeys("yqss")) == 0
     blocks = [f for k, f in run.events if k == "block"]
     assert blocks[0]["stop"].startswith("clearance")
     assert [f for k, f in run.events if k == "result"][0]["result"] == "operator_quit"
     assert all(s[8] == pytest.approx(_home()[8]) for s in node.sent)     # the violating command never went out
+
+
+def test_return_is_offered_after_a_quit_and_can_be_declined(monkeypatch) -> None:
+    monkeypatch.setattr(S, "letterbox_all", lambda images: np.zeros((3, 224, 224, 3), np.uint8))
+    node, run = FakeNode(_home()), FakeRun()
+    keys = FakeKeys("ygs")
+    keys.quit.set()   # q pressed: the run stops at once, the verdict and the return prompt still come
+    tick = S.TickFilter(LIMITS, np.radians(5), 0.6 / S.PUBLISH_HZ)
+    assert S.rollout(_args(), run, node, FakeStudent(), FakeKin(), tick, keys) == 0
+    assert [f for k, f in run.events if k == "result"][0]["verdict"] == "g" and not keys.answers
+
+
+def test_eva_detection_reads_the_process_table(monkeypatch) -> None:
+    assert S.eva_running() in (True, False)
