@@ -101,6 +101,19 @@ def student_state(meas_sim: np.ndarray, last_cmd: np.ndarray) -> np.ndarray:
     return s
 
 
+def anchor_joints(meas: np.ndarray, last_cmd: np.ndarray, mode: str, tol_rad: float) -> np.ndarray:
+    """Joints the student's deltas are added to. 'measured': the measured joints (sim-like when the arm
+    tracks perfectly). 'command': per arm, the last command when the arm is within ``tol_rad`` of it, so
+    the steady gravity sag of the real arms (measured 2-7 mm below the command after every block,
+    2026-11-10 S3 runs) is not re-anchored and summed block after block. Grippers stay measured."""
+    out = np.asarray(meas, np.float64).copy()
+    if mode == "command":
+        for idx in ARM_JOINTS:
+            if np.abs(last_cmd[idx] - meas[idx]).max() <= tol_rad:
+                out[idx] = last_cmd[idx]
+    return out
+
+
 def holding(cmd: np.ndarray, meas: np.ndarray, arm: int) -> bool:
     g = GRIPS[arm]
     return bool(cmd[g] < 0.5 and HOLD_RANGE[0] < meas[g] < HOLD_RANGE[1])
@@ -452,6 +465,10 @@ def main(argv=None) -> int:
     ap.add_argument("--block-rot-rad", type=float, default=0.33)
     ap.add_argument("--home-tol-deg", type=float, default=5.0)
     ap.add_argument("--no-open-first", action="store_true", help="skip opening both grippers before the run")
+    ap.add_argument("--anchor", choices=("measured", "command"), default="measured",
+                    help="joints the student's deltas are added to: measured (default) or the last command"
+                         " (an arm within --anchor-tol-deg of it), against the real arms' gravity sag")
+    ap.add_argument("--anchor-tol-deg", type=float, default=3.0)
     ap.add_argument("--return-vel", type=float, default=0.3, help="rad/s when retracing back to the start pose")
     ap.add_argument("--return-from", metavar="RUN_DIR|last",
                     help="no student: retrace an earlier run's sent commands back to its start pose (after 's' = stay)")
@@ -900,7 +917,8 @@ def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = No
             result = f"hardware_fault: {fault}"
             break
         imgs = letterbox_all(images)
-        state = student_state(to_sim(q), to_sim(last))
+        anchor = anchor_joints(q, last, getattr(a, "anchor", "measured"), np.radians(getattr(a, "anchor_tol_deg", 3.0)))
+        state = student_state(to_sim(anchor), to_sim(last))
         t0 = time.monotonic()
         chunk = student.infer(imgs, state)
         latency = time.monotonic() - t0
@@ -948,7 +966,7 @@ def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = No
             if stop:
                 break
             time.sleep(max(0.0, t_start + i / PUBLISH_HZ - time.monotonic()))
-        run.save_block(n, images, images224=imgs, state=state, chunk=chunk, rows=rows, sent=np.array(sent),
+        run.save_block(n, images, images224=imgs, state=state, anchor=anchor, chunk=chunk, rows=rows, sent=np.array(sent),
                        measured=np.array(measured), meas=q)
         run.event("block", n=n, step=ms.step, latency_s=latency, scale=fracs, notes=sorted(set(notes_all)),
                   reached=ms.reached, giver=ms.giver, stop=stop)

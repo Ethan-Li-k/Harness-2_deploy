@@ -172,7 +172,8 @@ class FakeKeys:
 
 
 def _args(**kw):
-    a = dict(exec=5, slow=0.25, max_steps=60, stop_after="S1", no_open_first=False, block_tip_m=0.045, block_rot_rad=0.33)
+    a = dict(exec=5, slow=0.25, max_steps=60, stop_after="S1", no_open_first=False, block_tip_m=0.045, block_rot_rad=0.33,
+             anchor="measured", anchor_tol_deg=3.0)
     a.update(kw)
     return argparse.Namespace(**a)
 
@@ -263,3 +264,25 @@ def test_direct_home_follows_the_checked_plan_and_opens_the_grippers(monkeypatch
     assert np.abs(np.diff(sent[:, :6], axis=0)).max() <= 0.3 / S.PUBLISH_HZ + 1e-9
     assert np.allclose(node.q[:6], q0[:6]) and np.allclose(node.q[7:13], q0[7:13])
     assert [f for k, f in run.events if k == "direct_home_end"][0]["status"] == "done"
+
+
+def test_command_anchor_keeps_the_gravity_sag_out_of_the_student_state(monkeypatch) -> None:
+    monkeypatch.setattr(S, "letterbox_all", lambda images: np.zeros((3, 224, 224, 3), np.uint8))
+    q0 = _home()
+
+    def run_with(anchor):
+        node, student = FakeNode(q0), FakeStudent()
+
+        def sag(q):   # the right J2 settles 0.01 rad short of every command
+            FakeNode.publish(node, q)
+            node.q[8] = q[8] - 0.01
+            node.q[13] = 0.42 if q[13] < 0.5 else q[13]
+        node.publish = sag
+        tick = S.TickFilter(LIMITS, np.radians(5), 0.6 / S.PUBLISH_HZ)
+        S.rollout(_args(anchor=anchor, anchor_tol_deg=3.0, slow=1.0, max_steps=30), FakeRun(), node, student, FakeKin(), tick,
+                  FakeKeys("ygs"))
+        return student.states
+    measured, command = run_with("measured"), run_with("command")
+    # FakeStudent asks right J2 +0.05 rad per 5-step block; anchored on the measurement it loses the sag each block
+    assert np.diff([s[8] for s in command])[1:] == pytest.approx(0.05, abs=1e-6)
+    assert np.all(np.diff([s[8] for s in measured])[1:] < 0.05 - 0.005)
