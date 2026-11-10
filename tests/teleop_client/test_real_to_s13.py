@@ -91,3 +91,15 @@ def test_states_are_in_the_sim_zero() -> None:
     home_raw = np.zeros((1, 14)); home_raw[0, 0], home_raw[0, 7] = np.pi / 2, -np.pi / 2
     assert np.allclose(R.apply_zero(home_raw, "sim"), 0.0)
     assert R.stage_scores({"scores": [2, 3, 4.5]}) == [2.0, 3.0, 4.5] and R.stage_scores({"scores": [2]}) is None
+
+
+def test_state_gripper_is_the_previous_command_within_02_of_the_measured_opening() -> None:
+    state = np.ones((6, 14)); action = np.ones((6, 14))
+    action[2:, 13] = 0.0; state[4:, 13] = 0.42            # closes at 2, measured closed on the charger from 4
+    frames = np.array([0, 2, 3, 5])
+    s = R.student_states(state, action, frames)
+    assert s[0, 13] == 1.0                                  # previous command (frame 0 itself): open
+    assert s[1, 13] == 1.0                                  # previous kept frame 0: still open
+    assert s[2, 13] == pytest.approx(0.8)                   # command 0 (frame 2), measured 1.0 -> 0.8
+    assert s[3, 13] == pytest.approx(0.22)                  # command 0, measured 0.42 -> 0.22
+    assert np.array_equal(s[:, :13], state[frames, :13])

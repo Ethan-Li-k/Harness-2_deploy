@@ -1,0 +1,634 @@
+"""Real-robot test of the sim pi05 S1-S3 plug student (s13s) through the running ARX X5 hardware node.
+
+The operator runs this; the agent never does (CLAUDE.md). Stop the EVA client first (its console publishes
+to the same node), keep the hardware node running, both arms at HOME, charger and power strip in place:
+
+    ssh -N -L 26520:127.0.0.1:26520 lzk5090 &          # student server (lzk5090 deploy/run_student.sh)
+    python robodojo/student_rollout.py --dry-run       # no motion: live cameras -> student -> printed plan
+    python robodojo/student_rollout.py --stop-after S1 # first motion test: grasp + lift only
+
+What it does, matching the sim harness tools (plug_tools.py StudentStage, release v9):
+* observation: the node's measured joints and its three BGR images -> RGB -> letterbox 224 (PIL bilinear,
+  black bars), order [cam_high, cam_left_wrist, cam_right_wrist]; joints in the sim zero (left J1 - pi/2,
+  right J1 + pi/2, export_plug.apply_zero); the state gripper is the last gripper command kept within
+  +-0.2 of the measured opening (the sim state carries the clamped command, not the measured opening).
+* one inference -> (50, 14) absolute sim-zero targets; the first --exec (5) rows run, then re-infer. One
+  sim step is 40 ms; here it lasts 40 ms x --slow (3: the real teleop data moves ~3x slower than the sim
+  teacher), sent to the node at 30 Hz by linear interpolation between the rows.
+* stop rules (the student has no stage input, so S1..S3 run as one continuous rollout and the stages are
+  milestones): S1 = an arm holds and its fingertip rose >= 3 cm, 5 steps; S2 = the giver holds and either
+  slows below 3 mm/step for 5 steps or the free fingertip moved > 2 cm; S3 = the receiver holds, the giver
+  is open (> 0.9) and the fingertips are > 10 cm apart, 10 steps. Holding = command < 0.5 and the measured
+  opening in 0.12..0.7 (the real charger reads ~0.42). A drop (nobody holds after a grasp, both commanded
+  open) ends the run; so does --max-steps.
+
+Safety (none of this exists in EVA's policy mode, which only clips to the official limits):
+* every 30 Hz command: joints kept >= --margin-deg inside the official limits (a joint already in the band
+  may stay or move out), at most --max-vel rad/s from the previous command, at most the teleop lead cap
+  ahead of the measured joint, grippers in [0, 1];
+* the teleop station clearance (robodojo/configs/x5_vr.py: key points >= table + 1 cm, links >= 8 cm from
+  the other arm) on the path from the measured pose to every command; a violation holds that arm and
+  pauses the run;
+* each block's fingertip motion is scaled down to <= --block-tip-m and <= --block-rot-rad (the harness
+  guard, 4.5 cm / 0.33 rad);
+* a hardware fault reported by the node stops the run. Space pauses (the node holds the last command).
+
+Keys: space pause, c continue, q quit (arms hold where they are), g / f operator verdict at the end.
+After the run the node keeps the arms where they stopped: restart EVA and use its HOME, or teleop.
+Each run writes robodojo/data/student_rollout/<time>/: events.jsonl, blocks/NNNN.npz (student input,
+chunk, executed commands, measured samples) and blocks/NNNN_<cam>.jpg.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import queue
+import select
+import sys
+import termios
+import threading
+import time
+import tty
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+for p in (str(ROOT), str(ROOT / "src"), str(HERE)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+CAMS = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+SIM_DT = 0.04
+PUBLISH_HZ = 30.0
+GRIPS = (6, 13)
+ARM_JOINTS = (np.arange(0, 6), np.arange(7, 13))
+ARM_NAMES = ("left_arm", "right_arm")
+# sim = raw + J1_OFFSET (export_plug.apply_zero "sim"; HOME -> ~0, checked with sim FK to 0.1 mm)
+J1_OFFSET = np.zeros(14)
+J1_OFFSET[0], J1_OFFSET[7] = -np.pi / 2, np.pi / 2
+GRIP_STATE_BAND = 0.2      # sim gripper_eps: state gripper = command clamped to measured +- 0.2
+HOLD_RANGE = (0.12, 0.7)   # measured opening while holding the real charger (real_to_s13)
+OPEN_MEAS = 0.9
+TIP_INDEX = 5              # StationClearance key points: link2..link6, fingertip, two finger edges
+LEAD_CAP = np.array([0.16, 0.16, 0.16, 0.30, 0.30, 0.30])  # x5_vr.py max_command_lead_rad
+MILESTONES = ("S1", "S2", "S3")
+
+
+# ----------------------------------------------------------------------------- pure helpers
+
+def to_sim(q: np.ndarray) -> np.ndarray:
+    return np.asarray(q, np.float64) + J1_OFFSET
+
+
+def to_raw(q: np.ndarray) -> np.ndarray:
+    return np.asarray(q, np.float64) - J1_OFFSET
+
+
+def student_state(meas_sim: np.ndarray, last_cmd: np.ndarray) -> np.ndarray:
+    """14-D student state: measured joints; gripper = last command within +-0.2 of the measured opening."""
+    s = np.asarray(meas_sim, np.float64).copy()
+    for g in GRIPS:
+        s[g] = np.clip(last_cmd[g], meas_sim[g] - GRIP_STATE_BAND, meas_sim[g] + GRIP_STATE_BAND)
+    return s
+
+
+def holding(cmd: np.ndarray, meas: np.ndarray, arm: int) -> bool:
+    g = GRIPS[arm]
+    return bool(cmd[g] < 0.5 and HOLD_RANGE[0] < meas[g] < HOLD_RANGE[1])
+
+
+def interpolate(start: np.ndarray, rows: np.ndarray, step_s: float, t: float) -> np.ndarray:
+    """Command at time t of a block: linear from ``start`` (t = 0) through rows[k] at (k + 1) * step_s."""
+    k = t / step_s
+    if k >= len(rows):
+        return rows[-1].copy()
+    i = int(np.floor(k))
+    a = start if i == 0 else rows[i - 1]
+    return a + (k - i) * (rows[i] - a)
+
+
+@dataclass
+class Milestones:
+    """S1/S2/S3 completion from the executed commands and measured states, one call per sim step."""
+    s1_steps: int = 5
+    s2_still_steps: int = 5
+    s3_steps: int = 10
+    reached: dict = field(default_factory=dict)   # milestone -> step index
+    giver: int | None = None
+    _z_ref: list = field(default_factory=lambda: [None, None])
+    _lift: list = field(default_factory=lambda: [0, 0])
+    _s2_free0: np.ndarray | None = None
+    _still: int = 0
+    _prev_tip: np.ndarray | None = None
+    _s3: int = 0
+    step: int = 0
+
+    def update(self, cmd: np.ndarray, meas: np.ndarray, tips: np.ndarray) -> str | None:
+        """tips: (2, 3) fingertips in the station frame. Returns 'drop' when the run must end, else None."""
+        self.step += 1
+        hold = [holding(cmd, meas, a) for a in (0, 1)]
+        if "S1" not in self.reached:
+            for a in (0, 1):
+                if not hold[a]:
+                    self._z_ref[a], self._lift[a] = None, 0
+                    continue
+                if self._z_ref[a] is None:
+                    self._z_ref[a] = tips[a, 2]
+                self._lift[a] = self._lift[a] + 1 if tips[a, 2] - self._z_ref[a] >= 0.03 else 0
+                if self._lift[a] >= self.s1_steps:
+                    self.reached["S1"], self.giver = self.step, a
+                    self._s2_free0, self._prev_tip = tips[1 - a].copy(), tips[a].copy()
+                    break
+            return None
+        g, r = self.giver, 1 - self.giver
+        if "S3" not in self.reached and not hold[g] and not hold[r] and cmd[GRIPS[g]] >= 0.5 \
+                and cmd[GRIPS[r]] >= 0.5 and meas[GRIPS[g]] > OPEN_MEAS:
+            return "drop"
+        if "S2" not in self.reached:
+            speed = np.linalg.norm(tips[g] - self._prev_tip)
+            self._prev_tip = tips[g].copy()
+            self._still = self._still + 1 if speed < 0.003 else 0
+            free_moved = np.linalg.norm(tips[r] - self._s2_free0) > 0.02
+            if hold[g] and (self._still >= self.s2_still_steps or free_moved):
+                self.reached["S2"] = self.step
+            return None
+        if "S3" not in self.reached:
+            ok = hold[r] and meas[GRIPS[g]] > OPEN_MEAS and np.linalg.norm(tips[g] - tips[r]) > 0.10
+            self._s3 = self._s3 + 1 if ok else 0
+            if self._s3 >= self.s3_steps:
+                self.reached["S3"] = self.step
+        return None
+
+
+@dataclass
+class TickFilter:
+    """Per-command joint checks (pure; the clearance check is separate because it needs FK)."""
+    limits: np.ndarray        # (6, 2) official arm joint limits, rad
+    margin: float             # rad
+    max_step: float           # rad per command (max_vel / PUBLISH_HZ)
+
+    def apply(self, target: np.ndarray, meas: np.ndarray, last: np.ndarray) -> tuple[np.ndarray, list[str]]:
+        cmd = np.asarray(target, np.float64).copy()
+        notes = []
+        if not np.all(np.isfinite(cmd)):
+            raise ValueError(f"non-finite command {cmd}")
+        for a, idx in enumerate(ARM_JOINTS):
+            lo = np.minimum(self.limits[:, 0] + self.margin, meas[idx])
+            hi = np.maximum(self.limits[:, 1] - self.margin, meas[idx])
+            q = np.clip(cmd[idx], lo, hi)
+            if not np.allclose(q, cmd[idx]):
+                notes.append(f"{ARM_NAMES[a]} margin")
+            q2 = np.clip(q, last[idx] - self.max_step, last[idx] + self.max_step)
+            if not np.allclose(q2, q):
+                notes.append(f"{ARM_NAMES[a]} speed")
+            q3 = np.clip(q2, meas[idx] - LEAD_CAP, meas[idx] + LEAD_CAP)
+            if not np.allclose(q3, q2):
+                notes.append(f"{ARM_NAMES[a]} lead")
+            cmd[idx] = q3
+        for g in GRIPS:
+            cmd[g] = float(np.clip(cmd[g], 0.0, 1.0))
+        return cmd, notes
+
+
+def scale_block(start: np.ndarray, rows: np.ndarray, tip_disp: np.ndarray, rot: np.ndarray,
+                max_tip: float, max_rot: float) -> tuple[np.ndarray, list[float]]:
+    """Shrink each arm's joint motion of a block toward ``start`` so its fingertip moves <= max_tip and
+    link6 turns <= max_rot (tip_disp / rot: per arm, at the block end). Grippers are left alone."""
+    out = rows.copy()
+    fracs = []
+    for a, idx in enumerate(ARM_JOINTS):
+        f = min(1.0, max_tip / max(tip_disp[a], 1e-9), max_rot / max(rot[a], 1e-9))
+        fracs.append(f)
+        if f < 1.0:
+            out[:, idx] = start[idx] + f * (rows[:, idx] - start[idx])
+    return out, fracs
+
+
+# ----------------------------------------------------------------------------- IO
+
+class NodeLink:
+    """ZMQ link to the hardware node: latest joints / images / fault in a background thread; commands out."""
+
+    def __init__(self, obs_endpoint: str, action_endpoint: str | None):
+        """action_endpoint None: read-only (dry run), no command socket at all."""
+        import zmq
+        from transport.zmq import WireAction, pack_action, unpack_observation
+        self._unpack, self._pack, self._wire = unpack_observation, pack_action, WireAction
+        self._ctx = zmq.Context.instance()
+        self._sub = self._ctx.socket(zmq.SUB)
+        self._sub.setsockopt(zmq.SUBSCRIBE, b"")
+        self._sub.setsockopt(zmq.RCVHWM, 8)
+        self._sub.connect(obs_endpoint)
+        self._pub = None
+        if action_endpoint is not None:
+            self._pub = self._ctx.socket(zmq.PUB)
+            self._pub.connect(action_endpoint)
+        self._lock = threading.Lock()
+        self.q = None
+        self.t = 0.0
+        self.fault = ""
+        self.images: dict[str, np.ndarray] = {}
+        self.image_t: dict[str, float] = {}
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        import zmq
+        poller = zmq.Poller()
+        poller.register(self._sub, zmq.POLLIN)
+        while not self._stop.is_set():
+            if not poller.poll(100):
+                continue
+            obs = self._unpack(self._sub.recv())
+            q = np.concatenate([np.asarray(obs.state[n], np.float64).reshape(-1)[:7] for n in ARM_NAMES])
+            with self._lock:
+                self.q, self.t, self.fault = q, obs.t, obs.hardware_fault
+                for key, img in obs.images.items():
+                    name = key.split(".")[-1]
+                    if name in CAMS:
+                        self.images[name] = np.ascontiguousarray(np.asarray(img)[..., ::-1])  # BGR -> RGB
+                        self.image_t[name] = obs.t
+
+    def snapshot(self):
+        with self._lock:
+            return (None if self.q is None else self.q.copy(), self.t, self.fault,
+                    dict(self.images), dict(self.image_t))
+
+    def wait_ready(self, timeout: float = 5.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            q, _, _, images, _ = self.snapshot()
+            if q is not None and all(c in images for c in CAMS):
+                return
+            time.sleep(0.05)
+        q, _, _, images, _ = self.snapshot()
+        raise RuntimeError(f"no observation from the hardware node (joints: {q is not None}, cameras: {sorted(images)})")
+
+    def wait_fresh(self, after: float, timeout: float = 0.5):
+        """Joints and all three images captured after ``after`` (node monotonic clock = ours)."""
+        end = time.monotonic() + timeout
+        while True:
+            q, t, fault, images, image_t = self.snapshot()
+            if t >= after and all(image_t.get(c, -1) >= after for c in CAMS):
+                return q, fault, images
+            if time.monotonic() > end:
+                return q, fault, images
+            time.sleep(0.01)
+
+    def publish(self, q14: np.ndarray):
+        if self._pub is None:
+            raise RuntimeError("read-only node link (dry run) cannot publish")
+        self._pub.send(self._pack(self._wire(t=time.monotonic(), action=np.asarray(q14, np.float32), target="real")))
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=1)
+        self._sub.close(0)
+        if self._pub is not None:
+            self._pub.close(0)
+
+
+class StudentClient:
+    """The harness student server (student_server.py): POST npz {images, state} -> npy (50, 14)."""
+
+    def __init__(self, url: str, timeout: float = 30.0):
+        self.url, self.timeout = url, timeout
+
+    def ready(self) -> dict:
+        with urllib.request.urlopen(self.url, timeout=self.timeout) as r:
+            return json.loads(r.read())
+
+    def infer(self, images224: np.ndarray, state: np.ndarray) -> np.ndarray:
+        buf = io.BytesIO()
+        np.savez(buf, images=np.asarray(images224, np.uint8), state=np.asarray(state, np.float32))
+        req = urllib.request.Request(self.url, data=buf.getvalue(), method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            chunk = np.load(io.BytesIO(r.read()), allow_pickle=False)
+        chunk = np.asarray(chunk, np.float64)
+        if chunk.ndim != 2 or chunk.shape[1] != 14 or not np.all(np.isfinite(chunk)):
+            raise ValueError(f"bad student chunk {chunk.shape}")
+        return chunk
+
+
+class Kin:
+    """Station-frame fingertips and link6 rotations from the EVA ARX X5 FK + the teleop clearance check."""
+
+    def __init__(self, eva_config: str):
+        import robots  # noqa: F401  (registers arx_x5)
+        from core.app.handlers.clearance import StationClearance
+        from core.config import load_config
+        from core.registry import ROBOT_REGISTRY
+        from robots.zoo.arx_x5 import station
+        cfg = load_config(eva_config)
+        self.clearance = StationClearance.from_config(cfg.collection.teleop.safety.clearance, ARM_NAMES)
+        robot = ROBOT_REGISTRY.build("arx_x5")
+        self.solver = robot.build_kinematics(
+            dt=1 / PUBLISH_HZ, initial_qpos_groups=[[*station.home_qpos(g), 0.0] for g in ARM_NAMES])
+
+    def tips(self, q14: np.ndarray) -> np.ndarray:
+        return np.stack([self.clearance.arm_points(self.solver, a, q14)[TIP_INDEX] for a in (0, 1)])
+
+    def link6_rot(self, q14: np.ndarray, arm: int) -> np.ndarray:
+        batch = np.repeat(np.asarray(q14, np.float64)[None], 32, axis=0)
+        m = np.asarray(self.solver.arm_link_matrices(arm, batch, ("link6",)))[0, 0]
+        return m[:3, :3]
+
+    def violations(self, cmd: np.ndarray, meas: np.ndarray, previous: np.ndarray):
+        return self.clearance.violations(self.solver, cmd, meas, ARM_JOINTS, previous=previous)
+
+
+class Keys:
+    """cbreak key reader: space pause, c continue, q quit; other keys queued for prompts."""
+
+    def __init__(self):
+        self.pause, self.quit = threading.Event(), threading.Event()
+        self.keys: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+
+    def __enter__(self):
+        self.fd = sys.stdin.fileno()
+        self.old = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        self.th = threading.Thread(target=self._loop, daemon=True)
+        self.th.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self.th.join(timeout=1)
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def _loop(self):
+        while not self._stop.is_set():
+            if not select.select([self.fd], [], [], 0.1)[0]:
+                continue
+            k = os.read(self.fd, 1).decode(errors="ignore")
+            if k == " ":
+                if not self.pause.is_set():
+                    print("\n  [space] paused: arms hold the last command. c = continue, q = quit", flush=True)
+                self.pause.set()
+            elif k == "q":
+                self.quit.set()
+                self.pause.set()
+            else:
+                self.keys.put(k)
+
+    def ask(self, prompt: str, choices: str) -> str:
+        while not self.keys.empty():
+            self.keys.get_nowait()
+        print(prompt, flush=True)
+        while True:
+            if self.quit.is_set():
+                return "q"
+            try:
+                k = self.keys.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if k in choices:
+                return k
+
+
+# ----------------------------------------------------------------------------- run
+
+class Run:
+    def __init__(self, args):
+        self.args = args
+        self.dir = Path(args.out) / time.strftime("%Y%m%d_%H%M%S")
+        (self.dir / "blocks").mkdir(parents=True, exist_ok=True)
+        self._events = open(self.dir / "events.jsonl", "a")
+
+    def event(self, kind: str, **f):
+        f = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in f.items()}
+        self._events.write(json.dumps(dict(t=time.time(), kind=kind, **f)) + "\n")
+        self._events.flush()
+
+    def save_block(self, n: int, raw_images: dict, **arrays):
+        np.savez_compressed(self.dir / "blocks" / f"{n:04d}.npz", **arrays)
+        from PIL import Image
+        for c in CAMS:
+            Image.fromarray(raw_images[c]).save(self.dir / "blocks" / f"{n:04d}_{c}.jpg", quality=85)
+
+
+def home_error_deg(q_raw: np.ndarray) -> float:
+    from robots.zoo.arx_x5 import station
+    home = np.concatenate([np.r_[station.home_qpos(n), 0.0] for n in ARM_NAMES])
+    joints = np.r_[ARM_JOINTS[0], ARM_JOINTS[1]]
+    return float(np.degrees(np.abs(q_raw[joints] - home[joints]).max()))
+
+
+def letterbox_all(images: dict) -> np.ndarray:
+    from real_to_s13 import letterbox224
+    return np.stack([letterbox224(images[c]) for c in CAMS])
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--url", default="http://127.0.0.1:26520/")
+    ap.add_argument("--obs-endpoint", default="tcp://127.0.0.1:5555")
+    ap.add_argument("--action-endpoint", default="tcp://127.0.0.1:5556")
+    ap.add_argument("--eva-config", default=str(HERE / "configs" / "x5_vr.py"))
+    ap.add_argument("--out", default=str(HERE / "data" / "student_rollout"))
+    ap.add_argument("--dry-run", action="store_true", help="never publish: infer on the live view and print")
+    ap.add_argument("--dry-inferences", type=int, default=5)
+    ap.add_argument("--stop-after", choices=MILESTONES, default="S3")
+    ap.add_argument("--exec", type=int, default=5, help="chunk rows executed per inference (sim harness: 5)")
+    ap.add_argument("--slow", type=float, default=3.0, help="real seconds per sim step / 0.04")
+    ap.add_argument("--max-steps", type=int, default=280, help="sim steps (harness caps 75 + 75 + 130)")
+    ap.add_argument("--max-vel", type=float, default=0.6, help="rad/s per joint between commands")
+    ap.add_argument("--margin-deg", type=float, default=5.0)
+    ap.add_argument("--block-tip-m", type=float, default=0.045)
+    ap.add_argument("--block-rot-rad", type=float, default=0.33)
+    ap.add_argument("--home-tol-deg", type=float, default=5.0)
+    ap.add_argument("--no-open-first", action="store_true", help="skip opening both grippers before the run")
+    a = ap.parse_args(argv)
+
+    from examples.hardware.arx_x5.robot import ARX_X5_ARM_JOINT_LIMITS
+    run = Run(a)
+    run.event("start", args=vars(a))
+    print(f"run dir: {run.dir}")
+    student = StudentClient(a.url)
+    info = student.ready()
+    print(f"student: {info.get('trained')}")
+    run.event("student", info=info)
+    print("loading FK / clearance (first call compiles, ~10 s) ...", flush=True)
+    kin = Kin(a.eva_config)
+    node = NodeLink(a.obs_endpoint, None if a.dry_run else a.action_endpoint)
+    try:
+        node.wait_ready()
+        q, _, fault, _, _ = node.snapshot()
+        if fault:
+            raise RuntimeError(f"hardware node reports a fault: {fault}")
+        err = home_error_deg(q)
+        print(f"start pose: {err:.1f} deg from HOME, grippers {q[6]:.2f} / {q[13]:.2f}")
+        if err > a.home_tol_deg and a.dry_run:
+            print(f"  note: not at HOME ({err:.1f} deg); a real run starts only from HOME")
+        elif err > a.home_tol_deg:
+            raise RuntimeError(f"arms are {err:.1f} deg from HOME (> {a.home_tol_deg}); HOME them with EVA first")
+        kin.violations(q, q, q)  # compile the clearance FK before anything moves
+        tick = TickFilter(ARX_X5_ARM_JOINT_LIMITS, np.radians(a.margin_deg), a.max_vel / PUBLISH_HZ)
+        if a.dry_run:
+            return dry_run(a, run, node, student, kin)
+        with Keys() as keys:
+            return rollout(a, run, node, student, kin, tick, keys)
+    finally:
+        node.close()
+        run.event("end")
+
+
+def dry_run(a, run, node, student, kin) -> int:
+    """No commands: infer on the live view, print what the first block would do (sim steps, fingertips)."""
+    q, _, _, images, _ = node.snapshot()
+    last = q.copy()
+    for n in range(a.dry_inferences):
+        q, fault, images = node.wait_fresh(time.monotonic(), 1.0)
+        imgs = letterbox_all(images)
+        state = student_state(to_sim(q), to_sim(last))
+        t0 = time.monotonic()
+        chunk = student.infer(imgs, state)
+        lat = time.monotonic() - t0
+        rows = to_raw(chunk)
+        rows[:, list(GRIPS)] = np.clip(chunk[:, list(GRIPS)], 0, 1)
+        tips0, tips5, tips50 = kin.tips(q), kin.tips(rows[a.exec - 1]), kin.tips(rows[-1])
+        viol = kin.violations(rows[a.exec - 1], q, q)
+        run.save_block(n, images, images224=imgs, state=state, chunk=chunk, meas=q)
+        run.event("dry", n=n, latency_s=lat, chunk_first=chunk[0], tips0=tips0, tips5=tips5, tips50=tips50,
+                  violations=[list(v) for v in viol])
+        print(f"[{n}] latency {lat * 1000:.0f} ms | grippers cmd {chunk[a.exec - 1, 6]:.2f}/{chunk[a.exec - 1, 13]:.2f}"
+              f" | tip move after {a.exec} steps L {np.linalg.norm(tips5[0] - tips0[0]) * 100:.1f} cm,"
+              f" R {np.linalg.norm(tips5[1] - tips0[1]) * 100:.1f} cm | after 50: L {np.round(tips50[0] - tips0[0], 3)}"
+              f" R {np.round(tips50[1] - tips0[1], 3)} m (x fwd, y left, z up)"
+              + (f" | clearance: {viol}" if viol else ""), flush=True)
+        time.sleep(0.5)
+    print(f"dry run done, nothing was sent; inputs saved in {run.dir}")
+    return 0
+
+
+def hold(node, last: np.ndarray) -> np.ndarray:
+    """Joint targets = the measured joints (grippers keep their command), like physrsi_real DualArm.hold."""
+    q, _, _, _, _ = node.snapshot()
+    cmd = q.copy()
+    cmd[list(GRIPS)] = last[list(GRIPS)]
+    for _ in range(3):
+        node.publish(cmd)
+        time.sleep(1 / PUBLISH_HZ)
+    return cmd
+
+
+def rollout(a, run, node, student, kin, tick, keys) -> int:
+    q, _, _, _, _ = node.snapshot()
+    last = q.copy()   # last command sent (raw); before the first one: the measured pose
+    if not a.no_open_first and (q[6] < 0.9 or q[13] < 0.9):
+        if keys.ask("open both grippers (joints hold where they are)? y = yes, q = quit", "yq") == "q":
+            return 1
+        target = q.copy()
+        target[list(GRIPS)] = 1.0
+        for _ in range(int(1.5 * PUBLISH_HZ)):
+            node.publish(target)
+            time.sleep(1 / PUBLISH_HZ)
+        last = target
+        run.event("open_grippers", q=q)
+    if keys.ask(f"start the student (stop after {a.stop_after}, {a.slow:g}x slower than sim)? "
+                "y = go, q = quit. During the run: space = pause.", "yq") == "q":
+        return 1
+    ms = Milestones()
+    step_s = SIM_DT * a.slow
+    n = 0
+    result = "max_steps"
+    while ms.step < a.max_steps:
+        if keys.quit.is_set():
+            result = "operator_quit"
+            break
+        if keys.pause.is_set():
+            k = keys.ask("paused: c = continue, q = quit", "cq")
+            if k == "q":
+                result = "operator_quit"
+                break
+            keys.pause.clear()
+        q, fault, images = node.wait_fresh(time.monotonic() - 0.02, 0.3)
+        if fault:
+            result = f"hardware_fault: {fault}"
+            break
+        imgs = letterbox_all(images)
+        state = student_state(to_sim(q), to_sim(last))
+        t0 = time.monotonic()
+        chunk = student.infer(imgs, state)
+        latency = time.monotonic() - t0
+        rows = to_raw(chunk[:a.exec])
+        rows[:, list(GRIPS)] = np.clip(chunk[:a.exec, list(GRIPS)], 0, 1)
+        tips_now = kin.tips(q)
+        tips_end = kin.tips(rows[-1])
+        disp = np.linalg.norm(tips_end - tips_now, axis=1)
+        rot = np.array([np.arccos(np.clip((np.trace(kin.link6_rot(q, i).T @ kin.link6_rot(rows[-1], i)) - 1) / 2, -1, 1))
+                        for i in (0, 1)])
+        rows, fracs = scale_block(last, rows, disp, rot, a.block_tip_m, a.block_rot_rad)
+        sent, measured, notes_all = [], [], []
+        stop = None
+        block_start = last.copy()
+        t_start = time.monotonic()
+        k_next = 1
+        for i in range(1, int(round(len(rows) * step_s * PUBLISH_HZ)) + 1):
+            if keys.pause.is_set():
+                stop = "paused"
+                break
+            target = interpolate(block_start, rows, step_s, i / PUBLISH_HZ)
+            qm, _, fault, _, _ = node.snapshot()
+            if fault:
+                stop = f"hardware_fault: {fault}"
+                break
+            cmd, notes = tick.apply(target, qm, last)
+            viol = kin.violations(cmd, qm, last)
+            if viol:
+                stop = "clearance: " + "; ".join(f"{ARM_NAMES[j]} {why}" for j, why in viol)
+                break
+            node.publish(cmd)
+            sent.append(cmd)
+            last = cmd
+            notes_all += notes
+            # milestones once per sim step, on the command of that step and the pose measured now
+            while i / PUBLISH_HZ >= k_next * step_s - 1e-9 and k_next <= len(rows) and not stop:
+                measured.append(qm)
+                r = ms.update(to_sim(cmd), to_sim(qm), kin.tips(qm))
+                k_next += 1
+                if r == "drop":
+                    stop = "drop"
+                elif a.stop_after in ms.reached:
+                    stop = f"reached {a.stop_after}"
+            if stop:
+                break
+            time.sleep(max(0.0, t_start + i / PUBLISH_HZ - time.monotonic()))
+        run.save_block(n, images, images224=imgs, state=state, chunk=chunk, rows=rows, sent=np.array(sent),
+                       measured=np.array(measured), meas=q)
+        run.event("block", n=n, step=ms.step, latency_s=latency, scale=fracs, notes=sorted(set(notes_all)),
+                  reached=ms.reached, giver=ms.giver, stop=stop)
+        print(f"[{n}] step {ms.step} | {latency * 1000:.0f} ms | grip cmd {rows[-1, 6]:.2f}/{rows[-1, 13]:.2f}"
+              f" meas {q[6]:.2f}/{q[13]:.2f} | milestones {ms.reached}"
+              + (f" | scaled {np.round(fracs, 2)}" if min(fracs) < 1 else "")
+              + (f" | {sorted(set(notes_all))}" if notes_all else "") + (f" | {stop}" if stop else ""), flush=True)
+        n += 1
+        if stop and not stop.startswith("reached") and not stop.startswith("hardware_fault"):
+            last = hold(node, last)  # pause / clearance / drop: target back to the measured joints
+        if stop and stop != "paused":
+            if stop.startswith("clearance"):
+                print(f"  {stop}: arms hold. Paused.", flush=True)
+                keys.pause.set()
+                continue
+            result = stop
+            break
+    print(f"run ended: {result}; milestones {ms.reached}. The arms hold where they are.")
+    verdict = keys.ask("operator verdict for the attempted stages: g = success, f = fail, s = skip", "gfsq")
+    run.event("result", result=result, reached=ms.reached, giver=ms.giver, steps=ms.step, verdict=verdict)
+    print(f"saved {run.dir}. Restart EVA and HOME the arms (or teleop them back).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

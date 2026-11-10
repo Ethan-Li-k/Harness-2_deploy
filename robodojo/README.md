@@ -227,8 +227,15 @@ eva.log 里的 `VR heading: ...` 记录每次对齐用的角度;`Teleop follow: 
   导出后用 `~/Downloads/EXACT_realdata_spec/check_realdata.py <输出目录> --expect-task "Plug the charger into the power strip." --sheet sheet.jpg` 检查。测试:`tests/teleop_client/test_export_plug.py`。
 - 真机遥操作 -> s13 学生训练格式(2026-11-10):`~/anaconda3/envs/lerobot044/bin/python robodojo/real_to_s13.py <raw 目录> <输出目录> [--stride 3] [--idle-keep 4] [--tail 50]`。
   按夹爪和指尖位置切出 S1 抓起 / S2 搬运 / S3 交接 / S45 对齐插入 / S6 回位(阶段码 0/1/2/3/5,与仿真一致),去掉遥操作停顿、3 帧取 1(11-10 试过 2/3/4,3 比 2 更接近仿真教师:S1–S3 每步关节变化中位数 0.015–0.017 rad,仿真 0.042–0.055),保留到 S3 结束后 50 帧;
-  关节换到官方仿真零位(已用仿真运动学核对:末端与真机实测差 0.1 mm / 0.05°),图像按 plug_tools 的方式缩放到 224。标注分数按阶段(抓取 /2、交接 /3、对齐插入 /5)分到 `full/`(抓取和交接满分)或 `partial/`。
+  关节换到官方仿真零位(已用仿真运动学核对:末端与真机实测差 0.1 mm / 0.05°),图像按 plug_tools 的方式缩放到 224;状态里的夹爪值和仿真一样取上一步指令并限制在实测开口 ±0.2 内(11-10 修正,之前误用实测开口,`grip_measured` 另存实测值)。标注分数按阶段(抓取 /2、交接 /3、对齐插入 /5)分到 `full/`(抓取和交接满分)或 `partial/`。
   训练用 `train_student.py --data <输出>/full@3,<输出>/partial@3,...`。解码视频很占 CPU,硬件节点或 EVA 运行时拒绝执行(FORCE_LIVE=1 可强制)。测试:`tests/teleop_client/test_real_to_s13.py`。
+- 仿真 S1–S3 学生上真机(2026-11-10,`robodojo/student_rollout.py`,**只能由操作员运行**):
+  学生服务在 lzk5090(`/lizekai/RSIws/experiments/plug-real-s13-20261110/deploy/run_student.sh <gpu> 26520`,s13s-1600,只监听 127.0.0.1),本机 `ssh -N -L 26520:127.0.0.1:26520 lzk5090` 转发。
+  先停掉 EVA 客户端(它也往同一个 node 发指令),hardware node 保持运行、两臂在零位。`--dry-run` 只读观测、根本不建立发指令的连接,打印推理延迟和第一块动作会让指尖移动多少;
+  真机运行默认 `--slow 3`(仿真每步 40 ms,真机按 120 ms 执行)、每次推理执行 5 步、`--stop-after S1|S2|S3`。
+  输入和仿真工具一致:三路图 BGR→RGB、补边缩放到 224、关节换仿真零位、状态夹爪 = 上一步指令限制在实测开口 ±0.2 内。
+  EVA 的策略模式只按官方限位裁剪,所以脚本自己做每条指令的检查:关节离限位 ≥ 5°、每关节 ≤ 0.6 rad/s、领先实测不超过遥操作的上限、遥操作同一套离桌和两臂间距检查(违例则该臂不发、暂停),每块指尖位移 ≤ 4.5 cm、转角 ≤ 0.33 rad(超出按比例缩小)。空格暂停(目标拉回实测位置),q 退出;结束后臂停在原处,重启 EVA 用 HOME 回零。
+  记录在 `robodojo/data/student_rollout/<时间>/`。开环评估(不用机械臂):`student_openloop.py <raw> <out.json> --sim-kin <plug_vendor>`。测试:`tests/teleop_client/test_student_rollout.py`。
 - 三份命名导出(原始数据只读不改):`bash robodojo/export_all.sh <raw 目录> <目标目录> [日期] [-- 额外参数]` 一次生成
   `plug_<日期>_p1_simzero_v30`(项目 1 规格 v1:仿真零位、v3.0)、`plug_<日期>_p2_rawzero_v21`(项目 2:真机控制器零位、v2.1)、
   `plug_<日期>_p2_simzero_v21`(项目 2 若部署端要 sim 零位)。每份有 `export_manifest.json`,带原始数据的 sha256 指纹;导出器拒绝写进 raw 目录,导出前后指纹不同会丢弃导出。

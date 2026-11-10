@@ -18,7 +18,11 @@ Per episode (user 2026-11-10):
 * frames up to the end of S3 plus --tail kept frames (the label chunk of the last S3 frames is real motion, not a
   repeated last action); train with ``dir@3`` so only S1-S3 frames are sampled;
 * joints in the official arx_x5_sim zero (export_plug.apply_zero: left J1 - pi/2, right J1 + pi/2), grippers
-  normalised 0..1 (1 = open) as recorded, images letterboxed to 224 exactly as plug_tools.letterbox224;
+  normalised 0..1 (1 = open), images letterboxed to 224 exactly as plug_tools.letterbox224;
+* the state gripper is the previous kept frame's gripper command kept within +-0.2 of the measured opening, as in
+  the sim (obs_manager: the state carries the clamped last command, gripper_eps 0.2; plug-real-collect-format.md
+  "state 夹爪 = 上一步指令"); the measured opening is kept as ``grip_measured`` (2026-11-10 fix: before, the
+  state carried the measured opening);
 * annotation scores = stage scores (grasp / 2, handover / 3, align+insert / 5). An episode whose grasp and handover
   scores are full goes to <out>/full/, otherwise to <out>/partial/; train_student.py --weights sets the mix.
   Unannotated and invalid episodes, and episodes whose S3 never completes, are skipped (see manifest.jsonl).
@@ -50,6 +54,7 @@ BASE_YAW = {"L": -np.pi / 2, "R": np.pi / 2}
 BASE_XYZ = {"L": np.array([0.0, 0.3, 0.0]), "R": np.array([0.0, -0.3, 0.0])}
 TCP_OFFSET = 0.13  # fingertip along link6 x (CLAUDE.md)
 HOLD_RANGE = (0.12, 0.7)
+GRIP_STATE_BAND = 0.2  # sim gripper_eps
 STAGE_CODE = dict(S1=0, S2=1, S3=2, S45=3, S6=5)
 MOVE_EPS = 1e-3
 GRIP_EPS = 5e-3
@@ -147,6 +152,16 @@ def keep_frames(state: np.ndarray, action: np.ndarray, tips: dict[str, np.ndarra
 
 
 # ------------------------------------------------------------------ images
+def student_states(state_raw: np.ndarray, action_raw: np.ndarray, frames: np.ndarray) -> np.ndarray:
+    """States at ``frames``; grippers = the previous kept frame's command within +-0.2 of the measured opening."""
+    states = state_raw[frames].copy()
+    prev = np.r_[max(frames[0] - 1, 0), frames[:-1]]
+    for g in GRIP.values():
+        meas = state_raw[frames, g]
+        states[:, g] = np.clip(action_raw[prev, g], meas - GRIP_STATE_BAND, meas + GRIP_STATE_BAND)
+    return states
+
+
 def letterbox224(frame: np.ndarray) -> np.ndarray:
     """Same as plug_tools.letterbox224 (PIL bilinear, centred, black bars)."""
     from PIL import Image
@@ -225,7 +240,8 @@ def convert(raw: Path, out: Path, row: dict, args) -> dict:
     np.savez_compressed(
         tmp,
         images=images,
-        states=apply_zero(state_raw[frames], "sim").astype(np.float32),
+        states=apply_zero(student_states(state_raw, action_raw, frames), "sim").astype(np.float32),
+        grip_measured=state_raw[frames][:, list(GRIP.values())].astype(np.float32),
         actions=apply_zero(action_raw[frames], "sim").astype(np.float32),
         stage=codes,
         success=np.bool_(info["outcome"] == "success"),
