@@ -453,6 +453,10 @@ def main(argv=None) -> int:
     ap.add_argument("--home-tol-deg", type=float, default=5.0)
     ap.add_argument("--no-open-first", action="store_true", help="skip opening both grippers before the run")
     ap.add_argument("--return-vel", type=float, default=0.3, help="rad/s when retracing back to the start pose")
+    ap.add_argument("--return-from", metavar="RUN_DIR|last",
+                    help="no student: retrace an earlier run's sent commands back to its start pose (after 's' = stay)")
+    ap.add_argument("--return-tol-deg", type=float, default=5.0,
+                    help="--return-from: the arms must be this close to where that run left them")
     a = ap.parse_args(argv)
     if not a.dry_run and eva_running():
         print("EVA client is running: it commands the same hardware node. Stop it first: bash robodojo/stop_stack.sh")
@@ -460,6 +464,8 @@ def main(argv=None) -> int:
 
     if a.probe:
         return probe(a)
+    if a.return_from:
+        return return_from(a)
     from examples.hardware.arx_x5.robot import ARX_X5_ARM_JOINT_LIMITS
     run = Run(a)
     run.event("start", args=vars(a))
@@ -637,6 +643,70 @@ def return_to_start(node, kin, back: TickFilter, keys, path: list, start: np.nda
     run.event("return_end", status="done", error_deg=err)
     print(f"back at the start pose ({err:.1f} deg off).", flush=True)
     return True
+
+
+def latest_real_run(out: Path) -> Path | None:
+    """Newest run dir under ``out`` whose blocks hold sent commands (a real run, not a dry run)."""
+    for d in sorted((p for p in Path(out).iterdir() if p.is_dir()), reverse=True):
+        f = d / "blocks" / "0000.npz"
+        if f.exists() and "sent" in np.load(f).files:
+            return d
+    return None
+
+
+def load_path(run_dir: Path) -> tuple[list[np.ndarray], np.ndarray]:
+    """The commands a run sent, in order, and its start pose (measured at its first inference)."""
+    files = sorted(Path(run_dir, "blocks").glob("[0-9][0-9][0-9][0-9].npz"))
+    if not files:
+        raise RuntimeError(f"{run_dir}: no blocks")
+    blocks = [np.load(f) for f in files]
+    if "sent" not in blocks[0].files:
+        raise RuntimeError(f"{run_dir}: a dry run, nothing was sent")
+    path = [np.asarray(r, np.float64) for b in blocks for r in b["sent"].reshape(-1, 14)]
+    if not path:
+        raise RuntimeError(f"{run_dir}: no commands were sent")
+    return path, np.asarray(blocks[0]["meas"], np.float64)
+
+
+def return_from(a) -> int:
+    """After a run ended with 's' (stay): retrace that run's commands back to its start pose."""
+    from examples.hardware.arx_x5.robot import ARX_X5_ARM_JOINT_LIMITS
+    src = latest_real_run(Path(a.out)) if a.return_from == "last" else Path(a.return_from)
+    if src is None:
+        print(f"no real run under {a.out}")
+        return 1
+    path, start = load_path(src)
+    joints = np.r_[ARM_JOINTS[0], ARM_JOINTS[1]]
+    print(f"retrace source: {src} ({len(path)} commands); its start pose is {home_error_deg(start):.1f} deg from HOME")
+    if home_error_deg(start) > a.home_tol_deg:
+        print("that run did not start at HOME: not retracing")
+        return 1
+    run = Run(a)
+    run.event("start", args=vars(a), source=str(src))
+    kin = Kin(a.eva_config)
+    node = NodeLink(a.obs_endpoint, a.action_endpoint)
+    try:
+        node.wait_ready()
+        q, _, fault, _, _ = node.snapshot()
+        if fault:
+            print(f"hardware node reports a fault: {fault}. Not moving.")
+            return 1
+        off = float(np.degrees(np.abs(q[joints] - path[-1][joints]).max()))
+        print(f"arms are {off:.1f} deg from where that run left them (limit {a.return_tol_deg}),"
+              f" grippers {q[6]:.2f} / {q[13]:.2f}")
+        if off > a.return_tol_deg:
+            print("the arms moved since that run (or it is not the last run): not retracing. HOME with EVA instead.")
+            run.event("return_end", status="pose_mismatch", off_deg=off)
+            return 1
+        kin.violations(q, q, q)
+        back = TickFilter(ARX_X5_ARM_JOINT_LIMITS, 0.0, a.return_vel / PUBLISH_HZ)
+        with Keys() as keys:
+            ok = return_to_start(node, kin, back, keys, path, start, run)
+        print(f"saved {run.dir}." + ("" if ok else " Not at the start pose: HOME with EVA (bash robodojo/student_test.sh home)."))
+        return 0 if ok else 1
+    finally:
+        node.close()
+        run.event("end")
 
 
 def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = None) -> int:

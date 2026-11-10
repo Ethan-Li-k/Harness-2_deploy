@@ -99,7 +99,7 @@ bash robodojo/student_test.sh s1 --max-vel 0.4     # 第一次用更低的关节
    - `hardware_fault`:硬件节点报故障。
 6. 按 `g`(成功)、`f`(失败)或 `s`(跳过)给出判定。
 7. **退回起始姿态**:**先用手托住或取下夹爪里的充电器**,再按 `o`。两个夹爪会先张开,然后沿刚才走过的路径反向、以 0.3 rad/s 慢慢回到起始零位。过程中可以按空格暂停。
-   按 `s` 则臂停在原处,回零方法见第 7 节。
+   按 `s` 则臂停在原处;之后取下充电器,运行 `bash robodojo/student_test.sh back`,它会沿上一次运行的路径退回(见第 7 节)。
 8. 把充电器放回原位,再进行下一次。
 
 **判定参考:**
@@ -141,7 +141,8 @@ bash robodojo/student_test.sh s3
 | 情况 | 处理 |
 |---|---|
 | 运行中出现 `clearance: ... Paused.` | 某只臂的下一条指令会让关键点低于桌面 +1 cm,或让两臂连杆距离小于 8 cm。这条指令没有下发,臂已保持在原处。按 `q` 结束,再按 `o` 退回 |
-| 退回途中被检查拦下,或你选了 `s` | `bash robodojo/student_test.sh home` 启动 EVA,在 http://127.0.0.1:8080/ 的控制台点 HOME;回零后运行 `bash robodojo/student_test.sh unhome` 停掉 EVA |
+| 结束时选了 `s`,臂停在半空 | `bash robodojo/student_test.sh back`:读取最近一次真动运行保存的指令,先张开夹爪再沿原路退回零位(要求两臂还在那次结束的位置附近 5° 内;指定目录:`back robodojo/data/student_rollout/<时间>`) |
+| 退回途中被检查拦下,或 `back` 拒绝退回 | `bash robodojo/student_test.sh home` 启动 EVA,在 http://127.0.0.1:8080/ 的控制台点 HOME;回零后运行 `bash robodojo/student_test.sh unhome` 停掉 EVA |
 | `hardware_fault`(例如堵转锁定) | 臂处于 SDK 保护状态。先托住两臂,再按硬件节点日志的提示处理。通常要重启硬件节点:`bash robodojo/stop_real.sh --force`,然后 `bash robodojo/student_test.sh up` |
 | 学生服务连不上 / 隧道断了 | `bash robodojo/student_test.sh up`,只会补起缺少的部分 |
 | 推理一次超过 1 s | 查看 lzk5090:`ssh lzk5090 nvidia-smi`;服务日志在 `deploy/logs/student-26520.log` |

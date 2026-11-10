@@ -231,3 +231,20 @@ def test_return_is_offered_after_a_quit_and_can_be_declined(monkeypatch) -> None
 
 def test_eva_detection_reads_the_process_table(monkeypatch) -> None:
     assert S.eva_running() in (True, False)
+
+
+def test_return_from_rebuilds_the_sent_path_of_the_last_real_run(tmp_path) -> None:
+    import time as _t
+    q0 = _home()
+    sent = [np.stack([q0 + 0.01 * k for k in range(1, 4)]), np.stack([q0 + 0.01 * k for k in range(4, 6)])]
+    real = tmp_path / "20261110_200000"; (real / "blocks").mkdir(parents=True)
+    for n, s in enumerate(sent):
+        np.savez(real / "blocks" / f"{n:04d}.npz", sent=s, meas=q0 if n == 0 else s[0])
+    dry = tmp_path / "20261110_210000"; (dry / "blocks").mkdir(parents=True)
+    np.savez(dry / "blocks" / "0000.npz", meas=q0)
+    (tmp_path / "20261110_220000" / "blocks").mkdir(parents=True)   # the --return-from run's own empty dir
+    assert S.latest_real_run(tmp_path) == real
+    path, start = S.load_path(real)
+    assert len(path) == 5 and np.allclose(path[-1], q0 + 0.05) and np.allclose(start, q0)
+    with pytest.raises(RuntimeError):
+        S.load_path(dry)
