@@ -2147,6 +2147,40 @@ def test_eval_stop_during_running_motion_is_requeued_finalized_and_left_ready():
     assert finished_capture == [True]
 
 
+def test_console_reload_select_mode_does_not_abort_collection_home():
+    """A console page pushes select_mode sim when it loads. During a collection HOME (ARM
+    still on, teleop paused) the main loop refuses it, so it must not stop the HOME first
+    (2026-11-10 18:52: the reload aborted the HOME midway and left the arms off HOME)."""
+    command_queue: queue.Queue[str] = queue.Queue()
+    command_queue.put("web:select_mode:sim")
+    runtime = SimpleNamespace(
+        command_queue=command_queue,
+        collection_teleop_armed=True,
+        collection_teleop_active=False,
+        console_ctx=SimpleNamespace(active_tab="debug"),
+        web_phase="idle",
+        prompt_ready=None,
+    )
+    session = SessionState(mode=SessionMode.COLLECT, status=SessionStatus.RUNNING)
+
+    interrupted = handlers.poll_motion_commands(
+        ConfigDict(), cast(RuntimeState, runtime), session
+    )
+
+    assert interrupted is False and session.interrupt_requested is False
+    assert command_queue.empty()
+    assert session.mode is SessionMode.COLLECT
+    assert runtime.console_ctx.active_tab == "collect"
+    assert session.last_error
+
+    # With the ARM off the same verb still interrupts and is re-queued for the main loop.
+    runtime.collection_teleop_armed = False
+    assert handlers.handle_motion_command(
+        "web:select_mode:sim", ConfigDict(), cast(RuntimeState, runtime), session
+    )
+    assert list(command_queue.queue) == ["web:select_mode:sim"]
+
+
 def test_interrupting_verb_during_reset_is_requeued_not_dropped(console):
     """A motion-interrupting verb seen mid-reset must abort the motion AND be re-queued
     (not silently dropped) so the main loop applies it once the reset unwinds.

@@ -627,6 +627,22 @@ def handle_motion_command(
             runtime.command_queue.put(command)
         logger.info("Interrupting current motion to apply '%s'", verb)
         return True
+    if (
+        verb == "select_mode"
+        and arg != "collect"
+        and (
+            getattr(runtime, "collection_teleop_armed", False)
+            or getattr(runtime, "collection_teleop_active", False)
+        )
+    ):
+        # The main loop refuses this anyway (run._refuse_leaving_collect); refuse it here
+        # without stopping the motion. A console page pushes select_mode sim when it loads:
+        # reloads during a collection HOME (2026-11-10 13:18, 18:52, 19:05; 11-11 11:28)
+        # aborted the HOME midway and left the arms stopped off HOME.
+        from core.app.run import _refuse_leaving_collect
+
+        _refuse_leaving_collect(runtime, session, f"select_mode {arg} during a motion")
+        return False
     if verb in _MOTION_INTERRUPTING_VERBS:
         session.interrupt_requested = True
         if runtime.command_queue is not None:
