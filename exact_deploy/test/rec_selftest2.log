@@ -1,0 +1,6 @@
+录像中 -> /home/franka/exact_deploy/test/rec_selftest2
+录像结束（SIGINT）: 3.7 s, 111 帧, 补帧 7
+  /home/franka/exact_deploy/test/rec_selftest2/3cams.mp4
+  /home/franka/exact_deploy/test/rec_selftest2/cam_high.mp4
+  /home/franka/exact_deploy/test/rec_selftest2/cam_left_wrist.mp4
+  /home/franka/exact_deploy/test/rec_selftest2/cam_right_wrist.mp4

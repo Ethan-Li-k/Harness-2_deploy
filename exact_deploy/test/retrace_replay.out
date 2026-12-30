@@ -1,0 +1,24 @@
+== 20261114_013115: 1571 sent rows; joints sent past a limit (joint, rad over): hi [(3, 0.000692172846521899)] lo []; final left J4 1.571488 (limit 1.570796)
+returning along 424 waypoints at 0.30 rad/s; space = pause
+  track old: HANG: command unchanged for 60 s virtual (loops forever); virtual 62 s, 1848 commands, clipped waypoints None, end 144.0 deg from start
+returning along 424 waypoints at 0.30 rad/s; space = pause
+back at the start pose (0.0 deg off).
+  track new: returned True, status done, 0.00 deg from start; virtual 29 s, 882 commands, clipped waypoints 38, end 0.0 deg from start
+returning along 424 waypoints at 0.30 rad/s; space = pause
+  stuck old: HANG: command unchanged for 60 s virtual (loops forever); virtual 63 s, 1897 commands, clipped waypoints None, end 143.3 deg from start
+returning along 424 waypoints at 0.30 rad/s; space = pause
+retrace made no progress for 3 s at waypoint 24/424: left_arm J3 goal 0.9503 command 0.9507 measured 1.1107 rad (left_arm lead). Stopped, the arms hold. HOME with EVA: bash robodojo/student_test.sh home
+  stuck new: returned False, status no_progress at waypoint 24/424 joint 2 goal 0.950322 cmd 0.950666; virtual 6 s, 190 commands, clipped waypoints 38, end 143.3 deg from start
+  direct HOME plan from the final pose: None; now link/grip/lowz cm [13.3 10.   1.6], clearance min_z 0.0
+== 20261114_014833: 1707 sent rows; joints sent past a limit (joint, rad over): hi [(3, 0.000692172846521899)] lo []; final left J4 1.571107 (limit 1.570796)
+returning along 445 waypoints at 0.30 rad/s; space = pause
+  track old: HANG: command unchanged for 60 s virtual (loops forever); virtual 62 s, 1848 commands, clipped waypoints None, end 146.9 deg from start
+returning along 445 waypoints at 0.30 rad/s; space = pause
+back at the start pose (0.0 deg off).
+  track new: returned True, status done, 0.00 deg from start; virtual 31 s, 920 commands, clipped waypoints 39, end 0.0 deg from start
+returning along 445 waypoints at 0.30 rad/s; space = pause
+  stuck old: HANG: command unchanged for 60 s virtual (loops forever); virtual 62 s, 1848 commands, clipped waypoints None, end 146.4 deg from start
+returning along 445 waypoints at 0.30 rad/s; space = pause
+retrace made no progress for 3 s at waypoint 25/445: left_arm J3 goal 1.0809 command 1.0830 measured 1.2430 rad (left_arm lead). Stopped, the arms hold. HOME with EVA: bash robodojo/student_test.sh home
+  stuck new: returned False, status no_progress at waypoint 25/445 joint 2 goal 1.080948 cmd 1.083038; virtual 6 s, 190 commands, clipped waypoints 39, end 146.4 deg from start
+  direct HOME plan from the final pose: None; now link/grip/lowz cm [ 9.5 11.1  1.6], clearance min_z 0.0
