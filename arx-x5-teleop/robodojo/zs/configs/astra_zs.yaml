@@ -1,0 +1,18 @@
+# zs 的 Astra 裁判（T040，2026-11-15，win/claude/c6f804ba）。代码 zs/astra_zs.py（复制自 robodojo/astra_judge.py）。
+# InsertKey T1：每个阶段结束由 Astra 判定（a2_result / a25_result / a3_result / carry_result / a4_result），
+# 人只在开局按一次 y 同意全部流程。Astra 答不上（超时 / 出错）才问人。
+
+judge:
+  mode: astra            # astra = 交给 Astra；human = 全部问人（试验卡 params.judge: human 也可以）
+  system: ~/Robodojo/ref/repo/PhysRSI-Eval-code/configs/systems/gpt-6-astra.json
+  effort: low            # 判断要快；判得不准改 medium
+  codex_binary: null     # null = ~/.codex/packages/app-server-daemon/releases/ 下最新的
+  timeout_s: 45          # 超过这么久没答 -> 问人
+  veto_s: 0              # 用户 11-15：一次同意全部流程，会动臂的决定不再倒数
+  image_width: 512
+  max_retry: 1
+  home_drop: veto        # 结束归零时夹着的钥匙会掉：已在开局同意，不再单独问
+  regrade: false
+  auto_start: false
+  auto_record: true
+  start_poll_s: 5

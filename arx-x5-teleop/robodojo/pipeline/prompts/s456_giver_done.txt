@@ -1,0 +1,1 @@
+After the handover the controller already opened the {giver} gripper and moved the {giver} arm back to its initial pose; leave it there unless it is in the way.

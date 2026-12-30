@@ -1,0 +1,66 @@
+# T042 FillEggHolder（of3 路线，零样本）配置。来源：egg-kp-20261111/src/native_chain.py.bak-v54 + worker_chain.sh（tag ..._ntr），
+# egg-astra-tools-20261111/vendor/egg_tools.py，egg-teacher-20261112/replica/src/place_env.py（放置用它的脚本参考动作，不用 RL 教师）。
+# 高度：工位系（基座高度 = 0，真机桌面 -10 mm）；仿真值换算 = 仿真世界 z - 0.765（仿真桌面）。试验卡 params.set 可覆盖。
+# 安全范围不在这里：一律以 zs/safety.yaml（人批准）为准。
+
+run:
+  slow: 3.0                  # 每个控制步 = 0.04 s × slow（30 Hz 插值）
+  home_tol_deg: 5.0
+
+robot:
+  table_z_m: -0.023          # 真机桌面（工位系）。T042 11-16（用户：底座垫高，抓取位置要整体下移）：-0.010 -> -0.023。
+                             #   依据：11-14 遥操作 757 次真机抓蛋，合爪时 TCP（link6 + 0.145）高度中位 14.7 mm = 蛋心；
+                             #   仿真蛋心在桌面上 38 mm -> 桌面 -23 mm。蛋托 / 篮子 / 头部投影平面一起下移
+  block_tip_m: 0.045         # ZsIkWorld 需要（本流程不用学生块）
+  block_rot_rad: 0.33
+  anchor: command
+  anchor_tol_deg: 3.0
+  student_images: raw
+
+egg:
+  server: http://127.0.0.1:26570      # bash robodojo/zs/egg_up.sh（lzk5090 tmux real-zs-egg-26570 + 隧道）
+  server_timeout_s: 5
+  layout_tol_m: 0.06         # 头部 KPNet 找到的篮子 / 蛋托离布局表超过这么远 -> 不开始
+  egg_centre_dz: 0.038       # 篮底上的蛋心离桌面（仿真 EGG_Z 0.803 - 0.765）
+  holder_base_dz: 0.0006     # 蛋托底座离桌面（仿真 HOLDER_Z 0.7656 - 0.765）
+  ik_margin_deg: [6, 6, 6, 3.5, 6, 6]   # 规划时离关节限位的余量 = safety.yaml 执行余量 + 1°
+  v_free: 0.025              # 空手移动 m / 步（of3 EGG_FAST / TRIM：0.025）
+  h_meas: 0.10               # 测蛋悬停：TCP 在蛋心上方（仿真 HOVER_H 0.14；腕部 KPNet 训练范围 0.06–0.20）。T042：真机右腕 j4 限位下
+                             #   竖直 14 cm 够不到（要 j4 < -90°），改 10 cm + 前倾 hover_lean_deg
+  hover_lean_deg: 10         # 测蛋悬停时接近方向朝前（远离机器人）倾斜（KPNet 训练时随机倾斜 0–12°）
+  aim_camera: true           # T042 11-16：悬停位置让腕部相机光轴对准目标（真机腕部相机垂直半视场 21.5°，正上方的蛋不在画面里）
+  transit_lean_deg: 20       # 抬起 / 搬运高度（离桌 19.5 cm）时前倾：竖直够不到（同上），前倾 20° 时 j4 离限位 ≥ 18°
+  measure_tries: 10          # T042 11-16：一次找蛋最多对准几个搜索点（头部提示 → 篮子中心 → 5.5 cm 圈 6 个 → 8 cm 圈 6 个；跳过已抓走的位置）。
+                             #   原来 3（篮子中心 ± 12 mm）：15:25 / 15:33 / 16:10 三局抓走 1–2 个后，剩下的蛋在离中心 5–8 cm 处、腕部画面边缘被手指挡住，一直找不到
+  head_egg_hint: true        # 头部相机找蛋 KPNet（kp-headegg-v0，仿真训练；真机误差 14–77 mm、会漏）只用来排搜索顺序，不决定抓哪里
+  dual_measure: true         # EGG_DUAL_MEAS：测到后移到蛋正上方再测一次；T042 11-16 16:31 起两次都通过且一致才抓（以腕部 KPNet 为准）
+  confirm_tol_m: 0.015       # 两次测量蛋心 xy 相差上限（16:31 那局成功的两次分别差 9 / 7.5 mm）
+  min_vis: 3                 # 3 个关键点都看到才算测到：2 个点 + 高度先验恰好定解，残差恒为 0，门槛不起作用（16:31 那局 7 次空抓里 4 次是这种）
+  clear_view: true           # T042 17:01（用户）：找不到蛋 / 空夹后，先张爪、两臂回 HOME 腾开头部视野，再让 Astra 判定、再找蛋（右臂悬停会挡住篮里的蛋）
+  cand_rms_px: 8.0           # 3 点、高度对但残差在 3–8 px 的测量算"候选"：对准它再看一次（17:01 那局最后一个蛋测到过一次 rms 3.1 px 被丢掉）
+  cand_looks: 2              # 每次找蛋最多对候选再看几次
+  retry_tol_m: 0.03         # 空夹后抬起重测：新蛋心离原抓取点超过这么远就不就地重抓，交回重新找蛋（原来 10 cm）
+  max_rms_px: 3.0            # 拟合残差上限（仿真 2.5 px；真机图经相机适配，放宽 0.5）
+  max_dz_m: 0.010            # 拟合蛋心离蛋高度（egg_centre_dz）上限；16:31 那局真抓到的蛋 −7.7…+7.2 mm，空抓里有一次 −12 mm（原来 15 mm）
+  fix_height: false          # T048 11-21：true = 3 个关键点都放到蛋心高度平面上求 xy / 长轴（不用 KPNet 推出的高度，也不查 max_dz_m），
+                             #   改查"中心点离两端中点 ≤ fix_mid_tol_m(默认 10 mm)"和"两端长度 / 模型 ∈ fix_len_ratio(默认 0.6–1.6)"。
+                             #   默认 false = 原逻辑（T3 不变）；只有 T1 卡（egg_t1_run.sh）用 params.set 打开
+  tilt_from_m: 0.03          # 离篮子中心超过这么远的蛋：手绕蛋长轴倾斜，外侧手指抬高（egg_tools._tilt_out）
+  tilt_deg: 15               # EGG_TILT
+  pre_clear_m: 0.006         # 预张开：蛋半宽 + 每侧 6 mm（GR_CLEAR）
+  grasp_dz: 0.003            # 抓取 TCP 在蛋心上方（EGG_GZ_UP）
+  ybias_m: -0.004            # TCP 沿 link6 -y 偏 4 mm（GR_YBIAS）
+  v_grasp: 0.004             # 最后 2 cm 下降 m / 步（GR_V）
+  close_steps: 10
+  grasp_retries: 1           # EGG_GR_RETRIES
+  g_empty: 0.15              # 真机夹爪读数（1 = 全开）：合上后 < 0.15 = 空夹。真机遥操作数据：夹住蛋 0.46–0.52（横夹）/ ~0.74（纵夹）
+  g_bad: 0.62                # 横夹读数 > 0.62 = 蛋偏在一根手指上（仿真 G_BAD 22 mm 换算），交给 Astra 看
+  v_lift: 0.008
+  transit_dz: 0.195          # 搬运高度：TCP 离桌面（仿真 GR_LIFT_Z 0.96）
+  carry_dz_fallback: [0.17, 0.15, 0.13]   # 远侧 / 左侧的杯在 19.5 cm 够不到时依次降低搬运高度（13 cm 时蛋底仍高出篮沿 2 cm）
+  v_carry: 0.012
+  place_lean_deg: [50, 35, 20, 0]     # 放蛋时接近方向朝蛋托远侧前倾（place_env REF_TILT 50°），够不到就依次减小
+  release_dz: 0.015          # 蛋心降到坐稳高度（蛋托底座 + 32 mm）上方这么多时张爪（REF_RZ 30 mm 以内）
+  v_place: 0.004
+  open_steps: 6
+  lid: false                 # 真机蛋托没有盖子（11-16 头部画面：灰色 2 × 2 方托）；有盖子时 params.set {egg.lid: true} = 按演示点关盖

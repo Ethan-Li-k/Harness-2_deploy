@@ -1,0 +1,22 @@
+{
+  "reviewer": "Claude Code",
+  "status": "approved",
+  "source_digest": "4e35ce4ebcbfd0c6ffda109680a3fa30fdcbdc8b259fe2d6373c5b9339495781",
+  "recorded_at_utc": "2026-11-04T08:58:29.935972+00:00",
+  "report": "review/claude-review.txt",
+  "report_sha256": "7659dcaf78fb3bd6d969017b3e46aa9747cc66097216a9a05cfa23e316342f57",
+  "scope": [
+    "COLLECT teleoperation",
+    "deployment and installation package"
+  ],
+  "excluded": [
+    "hardware acceptance",
+    "EVAL/RL real hardware use"
+  ],
+  "conditions": [
+    "N1: fix and re-review EVAL/RL reset failure propagation before using those flows on real hardware.",
+    "Any source change requires a new review."
+  ],
+  "review_round": 4,
+  "recorded_by": "Codex from independent Claude report; failed claude -p output is not the review"
+}

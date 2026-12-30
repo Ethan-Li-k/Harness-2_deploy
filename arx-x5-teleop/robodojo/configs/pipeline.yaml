@@ -1,0 +1,67 @@
+# 统一框架 pipeline_run.sh 的配置（T022，2026-11-12，win/claude/750c0992）。每次全程开始前重读，改完保存即可。
+# 写错（拼错参数名、值不合法）时不开始、不动臂，会说是哪一项。
+# 这里只放框架自己的选择；现有脚本已有的参数还在原来的文件里（两边共用）：
+#   configs/real_run.yaml      学生约束（S1 中线、交接防重叠、anchor ...）、kp_insert 各阶段、插入偏置、录像、回零速度
+#   configs/mirror_run.yaml    右手插（充电器在左）：目标插座、插入偏置（真实工位系）、回零顺序
+#   configs/sameside_run.yaml  同侧 R：放下位置、高度、速度
+
+pipeline:
+  # 布局（命令行 --layout 优先）：
+  #   opposite   充电器在右、插排在左：右手抓 -> 交给左手 -> 左手插
+  #   mirror     充电器在左、插排在右：左手抓 -> 交给右手 -> 右手插（T023 起在真实世界里跑，右腕 KPNet）
+  #   same_left  都在左：左手抓 -> 搬到右侧放下 -> 再走 opposite 整条链（T021）
+  #   same_right 都在右：右手抓 -> 搬到左侧放下 -> 再走 mirror 整条链（T021）
+  layout: opposite
+  # 充电器在左（右手插）的链怎么跑：
+  #   real          真实世界（T023，默认）：左手抓、右手插，右腕 KPNet 实例 26532（bash robodojo/kp_right.sh up），
+  #                 插入偏置 / 目标插座 / 回零顺序用 configs/mirror_run.yaml 里镜像对应的那几项
+  #   mirror_world  T020 的镜像世界（兜底；T026 起脚本插入在真实世界里也能右手插，一般不用选这个）
+  l2r_mode: real
+  # S3 之后由状态机把递出手张开、关节直线回 HOME（kp_insert --right-away 的做法）。
+  #   false = 交给 S4-S6 执行器（Astra 按仿真的 ARM RESET 说明自己退回：状态机把 S2 结束时递出手的位姿告诉它）
+  giver_away: false
+  # 每个学生阶段的步数上限（仿真步；仿真工具 grasp / carry / handover 的上限 75 / 75 / 130）
+  # T030（11-14，用户：取消 S1-S6 的步数限制）：null = 不限步数。阶段只在到达里程碑、人按 q / 空格、或安全约束触发时结束。
+  #   真机微调学生按人类示教的速度走，S1 中位约 110 步（示教 S1 帧数 / 条数），75 步的仿真上限会把它截断。
+  #   恢复：student_caps: {S1: 75, S2: 75, S3: 130}；也可以只给某一段设上限，例如 {S1: 300, S2: null, S3: null}
+  student_caps: {S1: null, S2: null, S3: null}
+  # T030：预检时发一次和真实大小相同的学生请求（三路 224 图 + 状态，约 440 KB），超过这个秒数就不开始（null = 不检查）。
+  #   同步执行：每块推理时手臂停着等，推理一次只执行 5 行（slow 3 时 0.6 s）。延迟 1 s 就意味着停的时间比动的时间长，动作会一卡一卡。
+  student_max_latency_s: 1.0
+  data_dir: data/pipeline       # 每次全程的记录，相对 robodojo/
+
+components:
+  # 换组件：改 impl（可选的实现见 robodojo/pipeline/components.py 的 IMPLS），再写这个实现自己的参数。
+  student:                      # S1-S3：pi05 学生
+    impl: pi05_http
+    url: http://127.0.0.1:26520/   # 换权重：在学生服务里加载新 ckpt，或另起一个服务把地址填这里
+    # T030（11-14，用户：换成真机数采微调过的学生）：按布局选学生（run.py comp_spec）。
+    #   opposite（右手抓 → 左手插）= T027 真机微调 B-4000（真机示教全是右手抓），服务 lzk5090 26522（bash robodojo/plug_student_ft.sh up），
+    #             v3.1 零位 dq，状态用实测关节（anchor measured）
+    #   其他布局（左手抓 / 同侧）= 仿真 s13s-1600 不变（26520）
+    #   全部回到仿真学生：删掉 by_layout 这一节（或用 configs/pipeline.yaml.bak_20261114_pre_t030）
+    by_layout:
+      opposite:
+        impl: pi05_http
+        url: http://127.0.0.1:26522/
+        expect: t027-rft-b-lr5e-5/final.npz
+        zero_dq: v3.1
+        anchor: measured
+      default:
+        impl: pi05_http
+        url: http://127.0.0.1:26520/
+        expect: s13s-1600.npz
+  kpnet:                        # S4-S6 的 measure_plug_offset
+    impl: kp_server_http
+    url_left: http://127.0.0.1:26530     # 左腕（左手插）
+    url_right: http://127.0.0.1:26532    # 右腕（右手插，T023：右腕标定 + 翻转推理；bash robodojo/kp_right.sh up）
+    url_mirror: http://127.0.0.1:26531   # 镜像世界（l2r_mode: mirror_world 时用，T020 的镜像实例）
+    frames: 6                   # 每次测量取几帧插入手的腕部图（服务端对充电器位姿取中位数）
+  insert:                       # S4-S6：一个 Astra 回合（只给 measure_plug_offset + robodojo_act）
+    impl: astra                 # astra（Astra 接管）/ kp_insert（脚本 + KPNet：左手插用 kp_insert.py，右手插用 kp_insert_arm.py，T026）；命令行 --insert 优先
+    system: ~/Robodojo/ref/repo/PhysRSI-Eval-code/configs/systems/gpt-6-astra.json
+    codex_binary: null          # null = ~/.codex/packages/app-server-daemon/releases/ 下最新的
+    stage_note: pipeline/prompts/s456_stage_note.txt
+    wall_s: null                # S4-S6 这一个回合的墙钟上限（秒）；T030：null = 不限（原来 1500）
+  relocate:                     # 同侧的 R：搬到另一侧放下
+    impl: relocate_script       # 参数在 configs/sameside_run.yaml

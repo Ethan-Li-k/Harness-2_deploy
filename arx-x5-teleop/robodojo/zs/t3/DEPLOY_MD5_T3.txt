@@ -1,0 +1,7 @@
+82f0d75bf32d9fdcb06d793d96f114c3  t3_up.sh
+7a2c63d68ded27b79e8e1c696ff71e71  t3_run.sh
+0db470ee336ee53a816baa20fdeb6c32  plug_t3_up.sh
+918580dec4941e98b6617625c0d06490  plug_t3.sh
+923e3e51d188c072a7978ad9cb457577  t3/make_t3_cards.py
+8a33c774a61c1bb4f9440a3ca5ab4149  t3/README.md
+51840baefdcd402d8b60207dcf8f1567  configs/t3_insertkey.yaml

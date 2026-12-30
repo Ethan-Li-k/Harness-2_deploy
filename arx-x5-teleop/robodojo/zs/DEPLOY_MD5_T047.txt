@@ -1,0 +1,6 @@
+b9b3c03659f021a55376928474814d0d  kinds/pi05_full.py
+ba5c2063eb94d0b8ddc92bbf5735b76d  configs/pi05_full.yaml
+ff3dc15f3c77eb47946aca15a6e2e235  pi05_full_up.sh
+86bf5978adcdc85cc69c61578fa0b908  pi05_full_run.sh
+7de00bb8f9b825cbfff46f693a56fdb4  pi05_full_report.py
+0abf0629806948409d07daf6efad4ab7  test_pi05.sh

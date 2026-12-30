@@ -1,0 +1,40 @@
+# T047 全程 pi05（zs/kinds/pi05_full.py）。模型服务在 5090-178（10.5.9.178），franka 经 ssh 隧道 127.0.0.1:<port> 访问。
+# stages：判失败时问「做到哪一步」（0 = 第 1 步都没完成），判成功 = 全部完成；测试统计用（pi05_full_report.py）。
+# 换 ckpt：改 expect（服务加载的路径里必须包含这段），再 bash robodojo/zs/pi05_full_up.sh <task> restart <ckpt>。
+client:
+  slow: 3.0              # 一个模型步 = 40 ms x 3 = 120 ms（训练数据 stride 3，与人遥操同速）
+  exec_rows: 8           # 每次推理执行前 8 步（约 1 s），两臂停住再推理
+  block_tip_m: 0.06      # 每段指尖最多移动 6 cm（超出按比例缩小）
+  block_rot_rad: 0.40    # 每段末端最多转 0.40 rad
+  max_blocks: 200        # 唯一的步数上限：一步 = 一次推理（执行 exec_rows 行）；跑满 200 步还没结束 = 自动判失败
+                         # （11-23 取消了「连续不动问人」和「每 N 段问人」；动臂时长兜底 = 200 步的 1.5 倍 + 60 s，正常到不了）
+  home_end_left_deg: 30  # 回 HOME 即结束（11-23）：两臂先离开过 HOME（任一关节 > 30°），
+  home_end_deg: 8.0      # 之后两臂所有关节都在 HOME 8° 以内（跑模型时闸门留 5° 余量，最近只能到约 4.7°），
+  home_end_blocks: 3     # 连续 3 步 -> 本局结束（end_reason back_home），再由人判 g / f
+  home_tol_deg: 5.0
+  request_timeout_s: 30
+tasks:
+  plug:
+    name: PlugCharger（右抓 → 交接 → 左插，3D 打印充电器）
+    prompt: "Plug the charger into the power strip."
+    port: 26590
+    expect: full-plug-lr5e-5/
+    train_note: ep408–507 共 99 条
+    success: the charger's prongs are fully inserted into a socket of the power strip
+    stages: [右手抓起充电器, 交接到左手, 充电器插头对准插孔, 插到底]
+  insertkey:
+    name: InsertKey（抓钥匙 → 交接 → 插入锁孔 → 转动）
+    prompt: "Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it."
+    port: 26591
+    expect: full-ik-lr2.5e-5/
+    train_note: 优选 100 条（ep89–281，新头部相机）
+    success: the key is inserted into the keyhole and turned
+    stages: [抓起钥匙, 交接到另一只手, 钥匙插进锁孔, 转动钥匙]
+  fillegg:
+    name: FillEggHolder（把蛋放进蛋托）
+    prompt: "Fill the eggs holder."
+    port: 26592
+    expect: full-egg-lr5e-5/
+    train_note: 优选 100 条（ep217–350）
+    success: all eggs are placed in the egg holder
+    stages: [放进第 1 个蛋, 放进第 2 个蛋, 放进第 3 个蛋, 4 个蛋全部放进]

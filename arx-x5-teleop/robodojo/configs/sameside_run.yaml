@@ -1,0 +1,15 @@
+# 同侧全程 sameside_run.sh 的专有参数（T021，2026-11-12，win/claude/1fb48433）：搬运放下这一段。
+# 后半段（异侧整条链）的参数不在这里：left 读 configs/real_run.yaml（= auto_run），right 读 configs/mirror_run.yaml（= mirror_run）。
+# 每次全程开始前重读，改完保存即可。长度单位看后缀：_m 米，_mm 毫米。
+sameside:
+  # 放下后夹爪中心的位置（真实工位系：x 正 = 远离机器人，y 正 = 往左）。
+  # 离线可达性（今天 3 段真实抓取姿态，保持抓取时的手腕姿态平移）：x 0.25-0.35 且 |y| <= 0.15 都够得到；
+  # |y| = 0.20 只有 x = 0.25 够得到，0.25 都够不到。另一只手之后要在这里用学生 S1 抓起它。
+  place_right_side_xy_m: [0.30, -0.15]   # left（都在左）：左手把充电器放到右侧这里
+  place_left_side_xy_m: [0.30, 0.15]     # right（都在右）：右手把充电器放到左侧这里
+  place_up_mm: 5.0          # 松手高度比 S1 抓住时高多少（下降时碰到桌面会提前停）
+  carry_up_m: 0.08          # 搬运时比松手高度高多少
+  lin_vel: 0.05             # 搬运末端直线速度上限 m/s
+  max_vel: 0.3              # 关节速度上限 rad/s
+  contact_mm: 6.0           # 下降时臂落后指令超过这个值 = 碰到桌面
+  release_lift_mm: 60.0     # 松手后抬起多高再回 HOME

@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(bash robodojo/zs/go.sh:*)",
+      "Bash(bash go.sh:*)",
+      "Bash(./go.sh:*)",
+      "Bash(*go.sh*)",
+      "Bash(*go.py*)",
+      "Bash(*approve_safety*)",
+      "Bash(*approve.py*)",
+      "Bash(sudo:*)",
+      "Bash(*setup_arx_can*)",
+      "Bash(*stop_real*)",
+      "Bash(*insertkey_real*)",
+      "Bash(*insertkey_prep*)",
+      "Bash(*real_run*)",
+      "Bash(*auto_run*)",
+      "Bash(*plug_run*)",
+      "Edit(*safety.yaml)",
+      "Write(*safety.yaml)",
+      "Edit(*safety.approved*)",
+      "Write(*safety.approved*)"
+    ]
+  }
+}

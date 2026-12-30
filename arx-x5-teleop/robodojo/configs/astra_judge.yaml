@@ -1,0 +1,40 @@
+# Astra 裁判（T029，2026-11-13，win/claude/3a270389）。两个真机框架共用：
+#   插头 pipeline_run.sh / plug_run.sh（以及它调用的 kp_insert*.py），InsertKey insertkey_run.sh / insertkey_real.sh。
+# 动作仍由状态机脚本执行；原来问人的决定（下一步、判成功、归零……）交给 Astra 回答。命令行 --judge astra|human 优先。
+#
+# 人始终能接管：
+#   Astra 思考时按屏幕上任一选项键 = 人直接回答；空格 = 不等 Astra，人来答；
+#   会动臂的回答先倒数 veto_s 秒，期间按任意键取消、改为人回答；
+#   框架原有急停照常：动作中 space / q 停（pipeline 里 h = 停并回零），kp_insert 里 space 暂停 / q 停。
+# 每次决定的记录：logs/astra_judge.jsonl（汇总）+ 各框架记录目录下 judge/（问题、图、答案）。
+
+judge:
+  mode: astra            # astra = 交给 Astra；human = 和原来一样全部问人
+  system: ~/Robodojo/ref/repo/PhysRSI-Eval-code/configs/systems/gpt-6-astra.json
+  effort: low            # 裁判只做判断，用低推理强度换速度（S4-S6 执行器仍用 system 文件里的 xhigh）；判得不准改 medium
+  codex_binary: null     # null = ~/.codex/packages/app-server-daemon/releases/ 下最新的
+  timeout_s: 45          # Astra 超过这么久没答 -> 改为问人
+  veto_s: 3              # 会动臂的决定执行前倒数几秒（0 = 不倒数）
+  image_width: 512       # 发给 Astra 的图缩到这个宽度（越小越快）
+  max_retry: 1           # 同一处 Astra 最多选几次"重试"，之后只能选继续 / 结束
+  home_drop: ask         # 夹爪夹着东西且没判成功时的"张爪归零"：ask = Astra 只建议、人确认；veto = 照常倒数后执行
+  regrade: true          # 插头：执行器判了成功时 Astra 再看一眼相机复核；它不同意就由人定（11-13 00:16 那局是操作员按 g 判成功，但 Astra 最后一次决策的头部画面里充电器在桌面上，待核实）
+  auto_start: false     # 插头：每次全程开始前由 Astra 看头部相机判断场景摆好、没人在工作区，就倒数后自动开始
+  auto_record: true      # auto_start 自动开始时是否录像
+  start_poll_s: 5        # auto_start：Astra 说"还没摆好"后隔几秒再看
+  kinds:                 # 哪些决定交给 Astra（false = 这一项仍问人）
+    stage_failed: true   # 插头：阶段没完成 -> 重试 / 继续 / 结束
+    grade: true          # 两个框架：判分
+    home: true           # 两个框架：收尾张爪归零
+    home_start: true     # 插头：开局两臂不在 HOME
+    ready: true          # 插头：auto_start 的场景检查
+    kp_insert_check: true  # kp_insert：插好了吗
+    kp_parallel: true    # kp_insert：充电器和夹爪平行吗
+    kp_retry: true       # kp_insert：重试 / 继续等 / 再试
+    kp_home: true        # kp_insert：插入后张爪、抬起、回 HOME
+    kp_reach: true       # kp_insert（T031）：按 KPNet 解算目标超出关节限位 -> 照样继续 / 停止（不再自动翻转 180°）
+    insert_result: true  # 插头 pipeline（T031）：S4-S6 Astra 回合结束后判断插好了没有；插好 -> 两臂归零
+    insert_next: true    # 插头 pipeline（T031）：没插好 -> 重新插入（再开一个 S4-S6 回合）/ 场景 reset 重新开始
+    next_stage: true     # InsertKey：每个阶段开始前（run.confirm_each_stage 打开时才问）
+    a2_holding: true     # InsertKey：A2 抬起后刻度判空夹，看腕部画面判断手里有没有钥匙
+    release: true        # InsertKey：回撤前要张开闭合着的夹爪

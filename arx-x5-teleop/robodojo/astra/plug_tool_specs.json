@@ -1,0 +1,65 @@
+[
+ {
+  "type": "function",
+  "name": "grasp_charger",
+  "description": "GRASP + LIFT (stage 1 of plug_in_charger): picks up the charger lying on the table with one gripper and lifts it. It runs the distilled pi05 student policy (one network shared by the three pi05 tools; it sees only the three camera images and the joint state) and MOVES THE ROBOT for this one stage, then returns control to you at the new state. It hands control back when its internal stop rule fires (meant to be: one gripper is closed on the charger and has lifted it by at least 3 cm) or at the step cap. Use it with both grippers empty (start of the episode, or after the charger was dropped); it chooses the hand itself. It uses native control steps from your episode budget (5 per student inference): typically 30-40, at most 75. Evidence (native simulator, 28 episodes on the 14 public handover layouts, student alone): grasp + lift 28/28. Refused (no motion) if a gripper is already closed on something. Returns only status (returned / refused / episode_ended), steps_used and the new camera images; it does NOT report whether the stage succeeded or which hand holds the charger - judge that yourself from the images.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "reason": {
+     "type": "string"
+    }
+   },
+   "additionalProperties": false
+  }
+ },
+ {
+  "type": "function",
+  "name": "carry_to_handover",
+  "description": "ONLY FOR OPPOSITE-SIDE LAYOUTS: this tool is meant for scenes where the charger and the power strip are on opposite sides (one left, one right of the robot's centre line), so the arm that picks up the charger cannot reach the outlet and the charger has to be passed to the other hand. If the charger and the power strip are on the same side, one arm can pick up and insert the charger by itself: do not use carry_to_handover / handover_charger there. Judge the sides from the head camera image. CARRY / TRANSPORT (stage 2): moves the charger held in one hand to the bimanual handover pose in the air between the two arms, turned so that the other hand can take it. It runs the distilled pi05 student policy (one network shared by the three pi05 tools; it sees only the three camera images and the joint state) and MOVES THE ROBOT for this one stage, then returns control to you at the new state. It hands control back when its internal stop rule fires (meant to be: the holding hand has stopped at the handover pose (or the student starts moving the free hand)) or at the step cap. Use it when exactly one gripper holds the lifted charger. It uses native control steps from your episode budget (5 per student inference): typically 25-45, at most 75. Evidence (same 28 native episodes): 28/28 after its own grasp; it learned from the teacher's grasps, so a very different grasp may work less well. Refused if no hand or both hands hold something. Returns only status (returned / refused / episode_ended), steps_used and the new camera images; it does NOT report whether the stage succeeded or which hand holds the charger - judge that yourself from the images.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "reason": {
+     "type": "string"
+    }
+   },
+   "additionalProperties": false
+  }
+ },
+ {
+  "type": "function",
+  "name": "handover_charger",
+  "description": "ONLY FOR OPPOSITE-SIDE LAYOUTS: this tool is meant for scenes where the charger and the power strip are on opposite sides (one left, one right of the robot's centre line), so the arm that picks up the charger cannot reach the outlet and the charger has to be passed to the other hand. If the charger and the power strip are on the same side, one arm can pick up and insert the charger by itself: do not use carry_to_handover / handover_charger there. Judge the sides from the head camera image. HANDOVER (stage 3): passes the charger from the holding hand to the other hand: the free hand comes in and closes on the charger, then the giving hand opens and moves away. It runs the distilled pi05 student policy (one network shared by the three pi05 tools; it sees only the three camera images and the joint state) and MOVES THE ROBOT for this one stage, then returns control to you at the new state. It hands control back when its internal stop rule fires (meant to be: the receiving hand holds the charger, the giving gripper is open and the hands are more than 10 cm apart) or at the step cap. Use it when one hand holds the charger at the handover pose (e.g. after carry_to_handover). It uses native control steps from your episode budget (5 per student inference): typically 50-65, at most 130. Evidence (same 28 native episodes): 25/28. Refused if no hand or both hands hold something. Afterwards the charger is in the receiving hand if it worked; carrying it above an outlet, aligning and inserting are up to you (measure_plug_offset helps with alignment). Returns only status (returned / refused / episode_ended), steps_used and the new camera images; it does NOT report whether the stage succeeded or which hand holds the charger - judge that yourself from the images.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "reason": {
+     "type": "string"
+    }
+   },
+   "additionalProperties": false
+  }
+ },
+ {
+  "type": "function",
+  "name": "measure_plug_offset",
+  "description": "MEASURE ALIGNMENT (before insertion): where the held charger is relative to the nearest outlet of the power strip. Vision only: a keypoint network (KPNet, 15 keypoints of the charger and the strip) on the holding hand's wrist camera image, plus the camera model and the hand pose; no ground truth, NO motion, 0 control steps. Returns dx_mm, dy_mm, dz_mm = charger origin minus its fully seated pose in the nearest outlet (world frame; move the hand by (-dx, -dy) to centre it; dz = height still to go down) and dyaw_deg, plus prong_tilt_deg (prong axis vs straight down; insertion needs <= 10 deg, check it before going down), prong_lean_dir_xy and upright_rotvec_world_deg (the world rotation that makes the prongs vertical), with valid / reliable flags. Tilt accuracy (same simulator check): median 0.1 deg. Accuracy (native simulator, public layouts): with the charger within ~20 mm of the outlet, median error 0.2 mm and 93-98 % of readings within 3 mm; 20-50 mm about half within 3 mm; beyond 50 mm unusable. The charger and the strip must both be in that wrist camera view. Pass arm (the hand holding the charger) if it is not clear from the grippers. Measures the current images; call it again after each move.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "arm": {
+     "type": "string",
+     "enum": [
+      "left",
+      "right"
+     ]
+    },
+    "reason": {
+     "type": "string"
+    }
+   },
+   "additionalProperties": false
+  }
+ }
+]

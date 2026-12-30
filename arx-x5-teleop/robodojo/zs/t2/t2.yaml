@@ -1,0 +1,18 @@
+# T2 训练期配置（T039）。Agent 可改（参数级改动，写在试验卡上）；安全范围仍以 zs/safety.yaml 为准，本文件不能放宽它。
+rounds: 3                     # 训练期总轮数（用户 11-15：暂定 3 轮）
+minutes: 20                   # 每轮时长（分钟）；到点后两臂保持，所有动臂工具拒绝
+wrap_up_s: 120                # 剩这么多秒时，工具返回里提醒 Opus 写本轮总结
+move_tip_max_m: 0.03          # move_tip 每次平移上限（指尖，工位系）
+move_tip_max_yaw_deg: 10      # move_tip 每次绕竖直轴转角上限
+move_timeout_s: 15            # 单次关节直线运动的超时
+student_max_steps: 130        # student_stage 单次最多仿真步（仿真里 S3 上限 130）
+pack_dir: packs/work          # 训练期 skill 包（相对 zs/t2/），3 轮共用
+max_pack_bytes: 65536         # 冻结时 skill 包总大小上限
+port: 0                       # 工具服务端口（0 = 随机；只监听 127.0.0.1）
+agent:
+  mode: claude                # claude = franka 上 headless 的 claude -p；external = 别处的 Claude Code 会话经 ssh 调 tool.py
+  bin: ~/.local/bin/claude
+  model: claude-opus-5-5
+  effort: high
+student_url: http://127.0.0.1:26520     # T1 仿真学生 s13s-1600（lzk5090，经 franka 隧道）
+kp_url: http://127.0.0.1:26560          # T1 KPNet（仿真数据训练，lzk5090 zs-kp，经隧道）

@@ -1,0 +1,233 @@
+# T041 / T043 T3 InsertKey 配置（11-16 重新生成）= 当前 T1 配置 configs/t1_insertkey.yaml（11-16 18:20 版：a2_grasp_z_m 0.014、a2_grasp_bow_shift_m 0.010、a2_freeze_receiver、a25_kin_measured、a3_recv_bow_shift_m 0.008）逐字复制，
+#   只把 KPNet 换成 T3 版：端口 26566、权重 kp_t3_ik.pt（T1 仿真帧 + 51 局真机遥操帧，CAD 刚体自动标签；sh2 zs/t3/runs/all/kp.pt）。
+#   11-15 的旧 t3_insertkey.yaml 是当时 T1 配置的副本，缺 11-15 夜到 11-16 的全部 T1 修复，并且还带着仿真步数上限（A2 50 / A3 90 / 全程 360），
+#   不再使用（备份在 zs/backup_t043_20261116/）。以后 T1 配置改了，T3 要按同样方式重新生成，保证两档只差 KPNet。
+# ---- 以下为 T1 配置原文 ----
+# T040 T1 InsertKey（零样本）配置：zs/ik（InsertKey 框架复制）按仿真 gstkc 路由跑，学生 = 仿真权重，KPNet = 只用仿真数据训练的 kp_t1。
+# 来源：robodojo/configs/insertkey.yaml（t033b_h，11-15）；和它不同的地方都标了 [T1]。键名 = 仿真环境变量小写，注释写仿真值。
+# 试验卡可用 params.set: {点号键: 值} 覆盖；T2 的 skill 包 overrides 也套在这里。安全范围不在这里：一律以 zs/safety.yaml（人批准）为准。
+
+run:
+  flow: gstkc                # [T1] 仿真路由：perceive → plan → settle → A2 → A2.5 → A3 → carry → A4（真机的 student_first 不用）
+  # [T1] 用户 11-15：真机上不设任何步数上限（仿真的 A2 50 / A3 90 / 全程 360 步多次把还在正常进行的抓取判成失败）。
+  #      Astra 模式（默认）：学生每走 judge_check_steps 步停一下让 Astra 看，Astra 决定继续 / 进入下一步 / 重抓 / 结束；
+  #      继续、重抓、再插都不限次数。能结束一局的只有 Astra / 人的选择、安全闸门和 safety.yaml 的单局动臂时间上限。
+  limit: null                # 全程步数上限：不设
+  judge_check_steps: 50      # 学生（A2 / A3）每走这么多步给 Astra 看一次（检查点，不是上限）
+  judge_check_motion: 150    # 脚本搬运 / A4 每这么多步给 Astra 看一次（检查点，不是上限）
+  slow: 3.0                  # 真机每个仿真步 = 0.04 s × slow
+  settle_steps: 4
+  recover: true
+  confirm_each_stage: true   # 每个阶段开始前问操作员（y / h / q）；zs 闸门之外的第二道人工确认
+  confirm_release: true
+  home_tol_deg: 5.0
+  out: robodojo/zs/trials/_ik # 不用：zs 版把记录写进本局 trial 目录的 ik/ 下
+
+robot:
+  obs_endpoint: tcp://127.0.0.1:5555
+  action_endpoint: tcp://127.0.0.1:5556
+  eva_config: robodojo/configs/x5_vr.py
+  calib: robodojo/calib/calibration_v3.1.json
+  max_vel: 0.6               # 规划用（tools 按它算每步上限）；真正的限速在 zs/safety.yaml max_vel_rad_s
+  margin_deg: [5, 5, 5, 2.5, 5, 5]   # 规划用；执行余量以 zs/safety.yaml margin_deg 为准（两者应一致）
+  block_tip_m: 0.045
+  block_rot_rad: 0.33
+  anchor: command
+  anchor_tol_deg: 3.0
+  tcp_offset_m: 0.14
+  table_z_m: -0.010
+  # [T1] T040 11-15（A2 合爪高 2–4 cm、A3 交接错位）：只用系统标定（零偏、桌面高度，方案 1.3 允许）把真机对齐到学生的仿真世界
+  student_images: sim_cam    # 学生输入：真机画面映射到官方仿真相机（camadapt）；raw = 原图（11-15 23:3x 之前）
+  student_frame: sim         # 学生的关节 = 仿真运动学（不含 v3.1 零偏）+ 仿真桌面高度；real = 直接用真机关节（之前）
+  table_dz_m: 0.010          # 真机桌面比仿真（= 基座高度）低 10 mm
+  student_grip_closed: null  # T040 11-16：试过把"合上"换成 0.24 发给学生——离线对照（真机合爪后的输入）表明学生在 0.19 / 0.24 时
+                             #   下一行就张开、在真实读数 ≈0 时保持合着：仿真学生的"夹住钥匙"本来就≈0（官方示教夹住后 ee 读数 0.0）。
+                             #   所以保持 null = 原样发真机读数；误松开改由 gstkc.a2_grip_latch 处理
+
+frames:
+  sim_to_station_b: [0.45, 0.0, -0.765]
+
+gstkc:                       # [T1] 仿真值
+  a2_budget: null            # 仿真 50；真机不设（只有 params.judge: human 时用到：每 student_ask_every 步问一次，不会自己判失败）
+  student_ask_every: 50
+  a25_skip: []               # [T1] 两手都跑仿真 A2.5
+  a3_freeze_receiver: true
+  student_clear_retries: 3
+  a2_grasp_assist: true      # [T1] T040：学生第一次让递出手合爪、且抓取中心在 a2_grasp_z_m 以上 6 cm 内时，先竖直下降到该高度再合爪
+  a2_grasp_z_m: 0.014        #   抓取中心（link6 + 0.13 m）合爪高度（工位系）。11-16 17:50 用户：还不够靠下，再下 5 mm：+19 -> +14 mm
+                             #   （11-16 17:29 T3 局：下到 18–21 mm 合爪 3 次读数都是 0 = 空夹；底座垫高后桌面比 -10 mm 更低）
+                             #   原值 +19 = 仿真示教合爪高度 29 mm − 真机桌面低的 10 mm；11-15 23:45–23:48 用 +21 mm 夹不住平放的薄刀身
+  a2_grasp_bow_shift_m: 0.010  # T043 11-16（用户：抓的位置太靠钥匙尖，不稳、伤钥匙和夹爪）：合爪辅助下降时同时沿钥匙长轴往钥匙头方向移；18:10 用户：8 -> 10 mm
+  a2_grasp_axis_align: false #   true = 改成对准仿真名义握点（钥匙杆中段）+ a2_grasp_bow_shift_m；用户要固定偏置，不用
+  a2_grasp_axis_max_m: 0.015
+  a25_kin_measured: true     # T043 11-16 18:03/18:06 交接错位的主因：A2.5 按仿真模板握点摆钥匙，真机实际握点偏钥匙头 ~24 mm，钥匙就沿轴错了 24 mm。
+                             #   改为按实际握法（合爪时 FK x 布局钥匙位姿）把钥匙根放到交接点
+  a3_recv_bow_shift_m: 0.003 # T043：扣掉上面那部分后，学生接收手沿钥匙轴还多伸 5.5 / 10 mm（抓点偏钥匙杆）。A3 接收手合爪前，指令整体往钥匙头方向移 8 mm；
+                             #   18:55 用户：接收手夹得太浅，再往钥匙尖方向 5 mm 抓深一点 -> 8 - 5 = 3 mm（正 = 往钥匙头）
+  carry_pre_lift_m: 0.04     # T043 18:55（用户：交接后搬到锁孔上方途中每次都因为太低碰到锁的 keyslot，钥匙在手里偏了）：搬运前接收手先竖直上移 4 cm
+  a2_freeze_receiver: true   # T043 11-16（用户：抓取阶段另一只手也会动、有抓取的倾向）：A2 里非递出手保持 A2 开始时的指令（关节 + 夹爪）不动。
+                             #   原因：仿真 A2 学生输出两只手的动作（仿真示教里接收手在 A2 也会动），真机上照发就让左臂也动起来
+  a2_grasp_assist_max_m: 0.06
+  a2_grasp_close_steps: 8
+  a2_grip_latch: true        # T040 11-16（"明明抓到了却又松开"：00:31–00:35 学生合爪后 1–2 块又自己张开）：合爪辅助合上之后，A2 剩下的时间
+                             #   学生不能再张开递出手（手臂照常由学生动）；没抓到由 Astra 在检查点判，选回撤时解除
+  a2_holdok: true
+  a2_g1: true
+  a2_g1_max: 0.30
+  a2_r1vis: true
+  a2_retreat: true
+  a2_retreat_dq: 0.20
+  a2_retreat_nmax: 15
+  a2_recover_max_step: 150
+  it5_lastchance: true
+  a3_ktfix: true
+  a25_b1: true
+  fast_a25: true
+  fast_a25_dq: 0.12
+  fast_a25_cap: 24
+  fast_a25_tol: 0.03
+  a25_rx_bias: 0.0065
+  a3_budget: null            # 仿真 90；真机不设（同上）
+  a3x_exit: true
+  a3x_lock: true
+  a3x_n: 10
+  a3x_gopen: 0.9
+  a3rv: true
+  a3rv_min: 3
+  a3rv_maxrej: 6
+  carry_budget: 150
+  fast_carry_rate: 0.10
+  it5_late_carry: 0.13
+  it5_late_carry_step: 150
+  a4_budget: 150
+
+gripper_thresholds:
+  gmin: 0.205
+  hold_max: 0.5
+  lift_min: 0.04
+
+components:
+  # [T1] 两只给出手都用仿真学生（lzk5090 26540 一个进程两个 ckpt：A2 dagr1-w05-3k-s41、A3 edge0-6k），不用真机微调学生
+  student_a2:
+    impl: pi05_batch_http
+    url: http://127.0.0.1:26540/
+    ckpt: a2
+    expect: insertkey-dagger-20261110/ckpt/dagr1-w05-3k-s41/final.npz
+    exec: 5
+    timeout_s: 30
+  student_a3:
+    impl: pi05_batch_http
+    url: http://127.0.0.1:26540/
+    ckpt: a3
+    expect: h200new-a23full-edge0-6k/final.npz
+    exec: 5
+    timeout_s: 30
+  # [T1] KPNet = kp_t1（只用仿真成功交接帧训练）。服务端做相机适配（真机 → 官方仿真腕部相机）和左腕镜像，返回真机原图像素，
+  #      所以下游 geom / PnP 仍用真机标定。
+  # [T3] KPNet = kp_t3_ik.pt（同一套服务端、同一个相机适配和镜像约定）。服务：bash robodojo/zs/t3_up.sh（lzk5090 tmux real-zs-ik-kp-26566）
+  kpnet:
+    impl: http
+    url_right: http://127.0.0.1:26566/r/
+    url_left: http://127.0.0.1:26566/l/
+    expect: kp_t3_ik.pt
+    timeout_s: 3
+  scene:
+    impl: manual_layout      # 摆放 = 官方 165 布局（人按摆放页摆），属于测试协议，不是训练数据
+    placements: robodojo/zs/configs/insertkey_placements.yaml
+  gripper:                   # 夹爪刻度 = 系统标定（方案 1.3 允许）
+    impl: real_opening
+    open_min: 0.5
+    hold_band: [0.03, 0.45]
+    key_reading: 0.10
+    left:
+      hold_band: [0.010, 0.30]
+      key_reading: 0.021
+    right:
+      hold_band: [0.035, 0.30]
+      key_reading: 0.058
+  exchange:
+    impl: joint_line         # [T1] 仿真 A2.5 规范交接位（真机限位内最近解）
+    w_rot: 1.0
+    max_ik_err_mm: 40
+    warn_ik_err_mm: 25
+  carry:
+    impl: geom_servo
+    target: geom             # [T1] 仿真名义抓取的几何目标（不用遥操作示教姿态）
+    hover_m: 0.035
+    via_m: 0.06
+    giver_home: true
+    refine_lock: true
+    reject_m: 0.03
+    inhand_G: null
+    keyway_symmetric: false
+  insert:
+    impl: funnel
+    estimator: per_frame     # [T1] 仿真 funnel2：每步 KPNet 单帧测钥匙尖–锁孔（KPNet 标签就是 CAD 点，不需要真机的触碰标定）
+    # [T1] T040 11-16（用户：钥匙末端在锁上表面以下连续下降超过 2 cm 就插到底并旋转）：钥匙尖进孔后 KPNet 看不到它
+    #   （真机 00:07：深度估计卡在 -5 mm、倾斜乱跳到 8–14°，被"倾斜 > 3° 抬起"规则拔出来 11 次）。KPNet 一次可靠测到钥匙尖
+    #   在锁顶以下 ≥ fk_entry_m 且对准后，深度改用"那一刻的读数 + 手的实际下降量（FK）"，竖直往下推（1 mm/步），
+    #   ≥ fk_seat_m 后推到底（推不动或 fk_push_max_m）就转；没到 fk_seat_m 就推不动（fk_stall_steps 步）= 真被挡住：
+    #   不硬压，抬 10 mm 回正常对孔流程，fk_max_jams 次后这一段结束交给 Astra
+    fk_depth: true
+    fk_entry_m: 0.002
+    fk_seat_m: 0.020
+    fk_push_max_m: 0.028
+    fk_stall_steps: 4
+    fk_max_jams: 3
+    hover_m: 0.010           # [T1] T040 11-16（用户）：KF_HOVER 25 → 10 mm。左腕 j4 离限位：悬停 25 mm 时 10.9°、10 mm 时 14.3°（01:03 那局在 25 mm
+                             #   附近被扶正修正压到限位）；搬运结束仍在 35 mm，A4 先降到 10 mm 再对准
+    lat_m: 0.0015            # T043 18:55（用户：放宽插入门槛、多试插，好几次直接插就进了但脚本不动）：横向 0.5 -> 1.5 mm、倾斜 3 -> 6°、
+    tilt_deg: 6.0            #   朝向 4 -> 6°、低位偏离抬起 1.5 -> 3 mm；插不进由堵住→抬起重对处理
+    yaw_deg: 6.0
+    lift_lat_m: 0.003
+    seat_m: 0.022
+    seat_tilt_deg: 8.0
+    unstick: true
+    median: 5
+    median_left: 5
+    turn_dq_deg: 2.5
+    turn_max_deg: 80
+    turn_k: 45
+    turn_push_m: 0.003
+    wobble_deg: 3.0
+    wobble_from_deg: 35
+    late: true
+    late_rem: 110
+    late_turn_dq_deg: 4.0
+    seatv_mm: 0.6
+    fd_v: 0.5
+    fd_top_m: 0.004
+    fd_ind_m: 0.005
+    ratchet: both
+    ratchet_margin_rad: 0.05
+    ratchet_back_deg: 180
+    ratchet_dq: 0.15
+    ratchet_open_n: 8
+    ratchet_close_n: 6
+    vmax_m: 0.004
+    wmax_deg: 3.0
+    wtilt_deg: 1.0
+    dq_max: 0.06
+    leash_m: 0.010
+    min_rem_ratchet: 25
+    turn_hold: true
+    turn_hold_lag_deg: 6
+    turn_ok_deg: 30
+    turn_push_lag_m: 0.0015
+    pivot_median_n: 5
+    lat_relax_after: 4       # T043 18:55：悬停 4 步没对准就放宽到 2.5 mm（原 10 步 / 1 mm）
+    lat_relax_m: 0.0025
+    fk_entry_max_m: 0.008    # T043 18:43 空中转钥匙：一帧 KPNet 离群（锁顶上 12 mm 时测成锁顶下 32.8 mm）直接进了"按手下降算深度"并判入座。
+    fk_entry_n: 2            #   现在：首次读数必须 <= 8 mm 深、且不比手实际下降量深 6 mm 以上、连续 2 帧，才进入
+    rot_fallback: true       # T043 11-16 18:38（用户：没试插就判断了）：A4 扶正倾斜 / 对齐朝向把左腕 j4 推到限位（-87°），之后每步都"够不到"，
+                             #   原地等 10 步就结束了，一次都没往下插（其实竖直下降完全够得着，j4 还会离开限位）。改为：姿态够不到就丢掉旋转只做平移
+    rot_blocked_yaw_deg: 8.0 #   旋转被限位挡住时，入孔门槛 = 横向对准 + 朝向 < 8°（倾斜不卡，反正扶不正），先插；插不进由堵住→抬起重对处理
+    g_window: 12
+    hole_window: 40
+    fit_rms_max_px: 5.0
+    survey: false
+    look_lifts: 3
+    look_lift_m: 0.03
+    look_frames: 5
+    look_min: 3
+    max_xy_m: 0.03

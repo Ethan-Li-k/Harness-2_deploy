@@ -1,0 +1,33 @@
+# Galbot-RUA (feat/unified-6bench-v1) ARX-X5 真机对齐配置
+# 所有参数均可在命令行通过 --table-z / --tcp-offset / --effort / --guard / --model 覆盖
+station:
+  calibration_json: robodojo/calib/calibration_v3.1.json
+  # 桌面相对基座高度(米): 常规文档 -0.010, 当前未动过的放蛋工位实测 -0.023
+  table_z_station_m: -0.023
+  # 抓握中心 TCP 与指尖偏移(米): 仿真默认 0.145 / 0.15757, 可按现场实测微调
+  tcp_offset_m: 0.145
+  tip_offset_m: 0.15757
+  # 规划关节限位余量(度): safety.yaml [5,5,5,2.5,5,5] + 1.0° 避免 Gate 截断
+  plan_margin_deg: [6.0, 6.0, 6.0, 3.5, 6.0, 6.0]
+  # 启用平行夹爪 180° 翻转对称解, 防止 J6 超出真机 ±114° 限位
+  allow_gripper_180_flip: true
+  # 真机运动插值速度上限(rad/s, 需 <= safety.yaml 的 0.6)
+  move_vel_rad_s: 0.35
+  # 夹爪空夹零漂死区(归一化 0..1; 实测闭合空载读数约 0.01~0.02)
+  grip_deadband: 0.04
+  # 单次动作最大观测延迟(秒, 与 safety.yaml 一致)
+  max_obs_age_s: 0.20
+
+vlm:
+  model: gpt-6.3-astra
+  aux_model: gpt-6.3-astra
+  effort: medium
+  base_url: http://10.1.98.157:13428/v1
+  gateway_key_file: agent/galbot_rua_arx/.gateway_key
+  max_turns: 60
+  wall_budget_s: 580.0
+  cell_timeout_s: 120.0
+  step_limit: 1500
+
+default_task: >-
+  Pick up the eggs from the woven basket and place them into the egg holder on the table.
