@@ -1,0 +1,1 @@
+put this power strip into the basket.

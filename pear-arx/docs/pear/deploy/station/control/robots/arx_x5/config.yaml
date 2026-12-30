@@ -1,0 +1,52 @@
+# RoboDojo geometry/protocol defaults; hardware calibration cannot be inferred from simulation.
+robot_class: pear.deploy.station.control.robots.arx_x5.robot.ARXX5Robot
+port: 18800
+control:
+  rate_hz: 25
+robot:
+  commissioned: false
+  position_tolerance: 0.02
+  gripper_tolerance: 0.03
+  feedback_position_tolerance: 0.02
+  velocity_tolerance: 0.06
+  geometry:
+    urdf: ${oc.env:ROBODOJO_ROOT}/Assets/Robots/x5/X5A.urdf
+    base_spacing_m: 0.6
+    tool_offset_m: [0.155, 0, 0]
+    gripper_width_m: 0.088
+    position_residual_m: 0.0005
+    rotation_residual_rad: 0.005
+    max_joint_delta_rad: 0.3
+    max_action_joint_change_rad: 1.6
+  controller:
+    # the SDK controller (sdk_controller.py) listens here; station and controller read the same station.yaml
+    socket: ${oc.env:RUN,/tmp}/arx_x5_controller.sock
+    sdk_root: ${oc.env:ARX_SDK_ROOT,""}
+    arm_type: 0
+    hold_duration_s: 1.0
+    gripper_duration_s: 0.0
+    max_feedback_age_s: 0.1
+  arms:
+    left:
+      can_port: can1
+      limits: null
+      gripper_readings: null
+      gripper_commands: null
+      joint_offsets: [0, 0, 0, 0, 0, 0]
+    right:
+      can_port: can3
+      limits: null
+      gripper_readings: null
+      gripper_commands: null
+      joint_offsets: [0, 0, 0, 0, 0, 0]
+  cameras:  # serials are per station: set them in station.yaml
+    head: {kind: orbbec, serial: ""}
+    left_wrist: {kind: realsense, serial: ""}
+    right_wrist: {kind: realsense, serial: ""}
+  home:
+    left_pose: [0, 0, 0, 0, 0, 0, 1]
+    right_pose: [0, 0, 0, 0, 0, 0, 1]
+    joint_tolerance: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02]
+    speed_scale: 0.2
+    settle_window_s: 0.5
+    arrival_timeout_s: 30

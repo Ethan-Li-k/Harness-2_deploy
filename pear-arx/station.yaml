@@ -1,0 +1,72 @@
+robot_class: pear.deploy.station.control.robots.arx_x5.robot.ARXX5Robot
+run_dir: ${oc.env:RUN}
+default_model: served
+models:
+  served:
+    label: PEAR
+    client_class: pear.deploy.station.agent_loop.clients.vllm.VLLMClient
+    client:
+      base_url: http://${oc.env:SERVER,127.0.0.1:18000}/v1
+      model: ${oc.env:NAME,qwen3_8_27b}
+      cloud_recording: true
+      context_limit: ${oc.decode:${oc.env:MAX_MODEL_LEN,65536}}
+      max_images: ${oc.decode:${oc.env:MAX_IMAGES,128}}
+      max_output_tokens: ${oc.decode:${oc.env:MAX_OUTPUT_TOKENS,16384}}
+    timeout_s: ${oc.decode:${oc.env:MODEL_TIMEOUT_S,300}}
+robot:
+  # Defaults are in pear/deploy/station/control/robots/arx_x5/config.yaml.
+  # Check the actual runtime asset, not third_party/curobo's reference model.
+  geometry:
+    urdf: ${oc.env:STATION_ROOT}/assets/x5/X5A.urdf
+  commissioned: true
+  # The ARX SDK controller (run_controllers.sh) reads this file too. ARX_SDK_ROOT: the ARX5_beta checkout.
+  controller:
+    socket: ${oc.env:RUN}/arx_x5_controller.sock
+    sdk_root: ${oc.env:ARX_SDK_ROOT}
+    arm_type: 0  # 0: X5 (2023, single-rail gripper, SDK gripper 0..5); 2: X5 (2025)
+  # Serial numbers of this station's cameras: rs-enumerate-devices -s (RealSense), or the Orbbec Viewer.
+  # rotate_180 for an upside-down mount; capture_resolution: [848, 480] for a D405 without 640x480 colour.
+  cameras:
+    head: {kind: orbbec, serial: "CP28563000VV"}        # Gemini 335L, above the bases
+    left_wrist: {kind: realsense, serial: "261922074923"}  # D435 (since 2026-11-05)
+    right_wrist: {kind: realsense, serial: "243522074886"} # D435i (since 2026-11-05)
+  # ---- Calibration for this robot (filled 2026-12-01 from Robodojo/CLAUDE.md, physrsi_real/config.json and the
+  # arx-x5-teleop kin_v3.1 calibration). Model frame = RoboDojo: at model J1 = 0 each arm points forward, but the
+  # real arms point forward at SDK J1 = +90 deg (left) / -90 deg (right). model = SDK reading + joint_offsets, so J1
+  # carries -pi/2 (left) / +pi/2 (right), plus the small kin_v3.1 zero corrections on J1..J5 (J6 not observable).
+  # Bounds are in MODEL coordinates: the ARX documented ranges with a 5 deg margin, J1 narrowed to +-80 deg around
+  # forward (the right arm's SDK -150 deg stop leaves it -55 deg), J2/J3 from their 0 stop (the folded Home rests
+  # there). Motion caps are deliberately slow for the first runs. Verify on site, then set commissioned: true.
+  arms:
+    left:
+      can_port: can1  # USB2CAN 001D00224C48570920373330 (/dev/arxcan1)
+      joint_offsets: [-1.5747759457738395, 0.02178748628752667, 0.002534607569324376, 0.0040836749378445735, 0.004841127636848226, 0.0]
+      # SDK gripper units: 0 closed .. 5 max; physrsi_real/teleop use 4.0 as open. Check the readings with --read.
+      gripper_readings: [0.0, 4.0]
+      gripper_commands: [0.0, 4.0]
+      limits:
+        # J2/J3 lower bound = their mechanical 0 stop in model coordinates (SDK 0 + offset) minus 0.02 rad for feedback noise
+        lower_bounds: [-1.40, 0.00179, -0.01747, -1.48, -1.48, -2.0, 0.0]
+        upper_bounds: [1.40, 3.0, 3.0, 1.48, 1.48, 2.0, 1.0]
+        velocity: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        acceleration: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0]
+        jerk: [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 10.0]
+        tracking_error: [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15]
+    right:
+      can_port: can3  # USB2CAN 002400354C48570E20353734 (/dev/arxcan3)
+      joint_offsets: [1.5604141093544251, 0.011961631590457466, -0.010708107362847984, 0.07360646056725731, 0.006642165001420748, 0.0]
+      gripper_readings: [0.0, 4.0]
+      gripper_commands: [0.0, 4.0]
+      limits:
+        lower_bounds: [-0.95, -0.00804, -0.03071, -1.48, -1.48, -2.0, 0.0]
+        upper_bounds: [1.40, 3.0, 3.0, 1.48, 1.48, 2.0, 1.0]
+        velocity: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        acceleration: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0]
+        jerk: [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 10.0]
+        tracking_error: [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15]
+  # Home = the confirmed folded software zero (Robodojo CLAUDE.md home_q_deg, SDK degrees) converted to model
+  # coordinates (+ joint_offsets): left [90, 0.2, 0.5, -3.2, 0.9, -1.1], right [-90, 0.3, 0.3, -5.4, -1.5, -4.1].
+  # All-zero model joints would put J2 1.25 deg (left) / 0.69 deg (right) below its mechanical stop. Gripper closed.
+  home:
+    left_pose: [-0.00398, 0.02528, 0.01126, -0.05177, 0.02055, -0.0192, 0]
+    right_pose: [-0.01038, 0.0172, -0.00547, -0.02064, -0.01954, -0.07156, 0]

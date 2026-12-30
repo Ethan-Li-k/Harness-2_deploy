@@ -1,0 +1,43 @@
+robot_class: pear.deploy.station.control.robots.arx_x5.robot.ARXX5Robot
+run_dir: ${oc.env:RUN}
+default_model: served
+models:
+  served:
+    label: PEAR
+    client_class: pear.deploy.station.agent_loop.clients.vllm.VLLMClient
+    client:
+      base_url: http://${oc.env:SERVER,127.0.0.1:18000}/v1
+      model: ${oc.env:NAME,qwen3_8_27b}
+      cloud_recording: true
+      context_limit: ${oc.decode:${oc.env:MAX_MODEL_LEN,65536}}
+      max_images: ${oc.decode:${oc.env:MAX_IMAGES,128}}
+      max_output_tokens: ${oc.decode:${oc.env:MAX_OUTPUT_TOKENS,16384}}
+    timeout_s: ${oc.decode:${oc.env:MODEL_TIMEOUT_S,300}}
+robot:
+  # Defaults are in pear/deploy/station/control/robots/arx_x5/config.yaml.
+  # Check the actual runtime asset, not third_party/curobo's reference model.
+  geometry:
+    urdf: ${oc.env:STATION_ROOT}/assets/x5/X5A.urdf
+  commissioned: false
+  # The ARX SDK controller (run_controllers.sh) reads this file too. ARX_SDK_ROOT: the ARX5_beta checkout.
+  controller:
+    socket: ${oc.env:RUN}/arx_x5_controller.sock
+    sdk_root: ${oc.env:ARX_SDK_ROOT}
+    arm_type: 0  # 0: X5 (2023, single-rail gripper, SDK gripper 0..5); 2: X5 (2025)
+  # Serial numbers of this station's cameras: rs-enumerate-devices -s (RealSense), or the Orbbec Viewer.
+  # rotate_180 for an upside-down mount; capture_resolution: [848, 480] for a D405 without 640x480 colour.
+  cameras:
+    head: {kind: orbbec, serial: "???"}
+    left_wrist: {kind: realsense, serial: "???"}
+    right_wrist: {kind: realsense, serial: "???"}
+  arms:
+    left:
+      can_port: can1  # check with ip -details link show; must be the left arm's USB-CAN
+      limits: null
+      gripper_readings: null
+      gripper_commands: null
+    right:
+      can_port: can3
+      limits: null
+      gripper_readings: null
+      gripper_commands: null
