@@ -104,7 +104,7 @@ ARX X5(2023 款)双臂工位的**遥操作、数据采集与真机部署**全套
 
 | 检查 | 结果 |
 |---|---|
-| 逐文件比对（本仓库文件 vs 原目录） | 2 572 个文件全部一致（2 个 SDK submodule 目录除外） |
+| 逐文件比对（本仓库文件 vs 原目录） | 2 270 个文件全部一致（另有 2 个 SDK submodule 目录不参与比对） |
 | 原仓库状态 | 未改动：`arx-x5-teleop` 仍为 `968229b` + 133 项未提交改动，`Robodojo` 仍为 `1f99efa` + 17 项 |
 | 密钥扫描（全部历史 + 文件） | 未发现私钥、token、`auth.json`、`safety.approved*` |
 | `arx-x5-teleop/robodojo/verify.sh`（离线，假 SDK） | 842 passed，2 skipped |
