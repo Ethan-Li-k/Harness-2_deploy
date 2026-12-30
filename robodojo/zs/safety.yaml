@@ -1,0 +1,16 @@
+# zs 安全范围（T037）—— 只有人能改；改完必须运行 bash robodojo/zs/approve_safety.sh 重新批准，否则 go.sh 不启动。
+# Agent 只能写 safety.proposed.yaml。下面是 Agent 建议的默认值（取自现有框架里已安全使用过的设置 + EVA 工位间隙检查），等你确认或修改。
+# 坐标：工位系（x 向前、y 向左、原点在两基座中点、基座高度），米 / 弧度 / 秒。
+
+max_vel_rad_s: 0.6            # 学生 / 技能运动：每条 30 Hz 指令相对上一条的关节速度上限（现有框架 robot.max_vel）
+home_vel_rad_s: 0.3           # 回零：速度上限（student_rollout --return-vel）
+margin_deg: [5, 5, 5, 2.5, 5, 5]   # 离官方关节限位的余量，j1..j6（j4 2.5° 为用户 11-13 决定）
+max_obs_age_s: 0.2            # 关节观测超过这么久没更新 → 拒绝指令、保持
+table_clearance_m: 0.01       # 所有关键点（link3..link6、指尖、两侧指缘）离桌面（基座下 10 mm）至少 1 cm（同 EVA）
+arm_gap_m: 0.08               # 两臂关键点间距 ≥ 8 cm（含连杆的点对；夹爪对夹爪不查，交接要靠近，同 EVA）
+tip_box:                      # 指尖（link6 + 0.13 m）工作区
+  x: [0.02, 0.55]             # 前后
+  abs_y_max: 0.60             # 左右
+  z: [-0.02, 0.45]            # 高度（下限另由 table_clearance_m 管）
+max_trial_s: 600              # 单局最长 10 分钟，到时两臂保持并结束
+max_refusals_in_a_row: 4      # 同一阶段连续被拒绝这么多次 → 结束该阶段，问人

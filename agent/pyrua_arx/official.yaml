@@ -1,0 +1,8 @@
+id: pyrua_rsi_official
+kind: pyrua_rsi_native
+task: fillegg
+tier: none
+purpose: "执行官方完整 fill_egg_holder，目标 4 枚，最多 14 轮"
+watch: "定位、抓放、纠偏、尝试合盖和双臂回到起始位。中断时可能保持出力。"
+safety_notes: "现场急停监护，清空周围 1.5 米和两臂路径。策略假设白色带盖蛋托，可能误识别或碰到其他蛋。"
+params: {}

@@ -36,7 +36,11 @@ KEY_TASK = "Pick up the key, hand it over to the other hand, insert it into the 
         # 2026-11-10: insert key added to the Robodojo console.
         (
             str(REAL_CFG),
-            {"ArxX5_PlugCharger_PowerStrip_v1": [TASK], "ArxX5_InsertKey_v1": [KEY_TASK]},
+            {
+                "ArxX5_PlugCharger_PowerStrip_v1": [TASK],
+                "ArxX5_InsertKey_v1": [KEY_TASK],
+                "ArxX5_FillEggsHolder_v1": ["Fill the eggs holder."],
+            },
         ),
     ],
 )
@@ -202,6 +206,36 @@ def test_annotation_labels_keep_every_entry_in_order_and_never_drop_the_last() -
     assert "labels" in collection_annotation_record({**base, "labels": ",".join(["1"] * 17)})[1]
     assert collection_annotation_record({**base, "labels": ",".join(["1"] * 16)})[1] == ""
     assert "labels" in collection_annotation_record({**base, "labels": [True]})[1]
+
+
+def test_annotation_labels_with_object_motion_codes() -> None:
+    """2026-11-10: three scores then two 2-character motion codes (w a s d q e, 0 = placeholder)."""
+    base = {"episode": "0", "stage_id": "0", "outcome": "success"}
+    record, error = collection_annotation_record({**base, "labels": "2.0,3.0,5.0,wq,as"})
+    assert not error
+    assert record["labels"] == ["2.0", "3.0", "5.0", "wq", "as"] and record["scores"] == [2.0, 3.0, 5.0]
+    assert record["motions"] == ["wq", "as"] and record["labels_text"] == "2.0,3.0,5.0,wq,as"
+    assert record["motions_detail"][0] == {"code": "wq", "moved": True, "translate": ["up"], "rotate": "clockwise"}
+    assert record["motions_detail"][1]["translate"] == ["left", "down"]  # typed order and record["motions_detail"][1]["rotate"] is None
+    # "00" is a placeholder (it must not be read as the number 0): the object did not move
+    record, error = collection_annotation_record({**base, "labels": "2.0,3.0,5.0,00,wq"})
+    assert not error and record["scores"] == [2.0, 3.0, 5.0] and record["motions"] == ["00", "wq"]
+    assert record["motions_detail"][0] == {"code": "00", "moved": False, "translate": [], "rotate": None}
+    # a half placeholder, upper case and full-width commas
+    record, error = collection_annotation_record({**base, "labels": "2，3，5，W0，0E"})
+    assert not error and record["motions"] == ["w0", "0e"] and record["motions_detail"][1]["rotate"] == "counterclockwise"
+    assert record["labels"] == ["2", "3", "5", "w0", "0e"]
+    # malformed codes are rejected, never saved as free text
+    for bad in (
+        "2.0,3.0,5.0,w,as", "2.0,3.0,5.0,wqa,as", "2.0,3.0,5.0,ws,as", "2.0,3.0,5.0,ww,as", "2.0,3.0,5.0,qe,as",
+        "2.0,3.0,5.0,wq", "2.0,3.0,5.0,wq,as,dd", "2.0,3.0,wq,as", "2.0,3.0,5.0,wq,5.0,as", "00,wq",
+    ):
+        assert collection_annotation_record({**base, "labels": bad})[1], bad
+    # older labels are untouched: all numbers, free text, a lone 0
+    assert collection_annotation_record({**base, "labels": "2,3,5,0"})[0]["scores"] == [2.0, 3.0, 5.0, 0.0]
+    record, _ = collection_annotation_record({**base, "labels": "交接,重试"})
+    assert record["labels"] == ["交接", "重试"] and "motions" not in record
+    assert "motions" not in collection_annotation_record({**base, "labels": "2,3,5"})[0]
 
 
 def test_annotation_endpoint_writes_every_entry_to_the_json_and_echoes_it(tmp_path) -> None:

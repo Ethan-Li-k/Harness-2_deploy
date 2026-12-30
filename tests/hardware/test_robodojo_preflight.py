@@ -89,7 +89,8 @@ def test_never_talks_to_the_arms() -> None:
                       "cansend", "import can", "socket.socket", "go_home", "set_joint"):
         assert forbidden not in source, forbidden
     executed = set(re.findall(r'(?:subprocess\.run|_run|run)\(\s*\[\s*"([\w.-]+)"', source))
-    assert executed == {"git", "bash", "udevadm", "timeout", "adb"}, executed
+    # journalctl: reads the kernel log only (kernel_oops, 2026-11-15).
+    assert executed == {"git", "bash", "udevadm", "timeout", "adb", "journalctl"}, executed
     assert re.findall(r'"timeout", "[\d.]+", "(\w+)"', source) == ["candump"]  # listen only
     assert "Popen" not in source and "os.system" not in source
 
@@ -431,6 +432,76 @@ def test_pytest_summaries_are_parsed() -> None:
     assert preflight.parse_pytest(out) == (5, 1, ["FAILED tests/a.py::test_x - assert 1 == 2"])
     assert preflight.parse_pytest("303 passed in 60.68s") == (303, 0, [])
     assert preflight.parse_pytest("2 passed, 1 error in 3s")[1] == 1
+
+
+# 2026-11-15: a kernel oops 4 min after boot, then the offline tests segfaulted twice and the
+# self-check said only "0 项失败、0 项通过(退出码 139)".
+_SEGFAULT_OUTPUT = """........
+Fatal Python error: Segmentation fault
+
+Current thread 0x00007f98b660e4c0 (most recent call first):
+  File "/home/franka/arx-x5-teleop/src/robots/kinematics/pyroki.py", line 88 in solve
+  File "/home/franka/arx-x5-teleop/tests/teleop_client/test_robodojo_follow.py", line 412 in test_x
+  File "/home/franka/anaconda3/envs/eva-teleop/lib/python3.11/site-packages/_pytest/python.py", line 159 in call
+
+Extension modules: numpy.core._multiarray_umath, zmq.backend.cython._zmq (total: 157)
+robodojo/verify.sh: line 24: 19364 Segmentation fault      (core dumped) python -m pytest -q tests
+"""
+_OOPS_LOG = (
+    "2026-11-15T01:18:08+0800 franka kernel: EDAC MC: Ver: 3.0.0\n"
+    "2026-11-15T01:22:41+0800 franka kernel: kernel tried to execute NX-protected page - exploit attempt? (uid: 1000)\n"
+    "2026-11-15T01:22:41+0800 franka kernel: BUG: unable to handle page fault for address: ffff934bc9cb6000\n"
+)
+
+
+def _journal(stdout: str):
+    return lambda argv, timeout: subprocess.CompletedProcess(argv, 0, stdout, "")
+
+
+def test_kernel_oops_reads_the_taint_flag_and_names_the_log_line(tmp_path) -> None:
+    tainted = tmp_path / "tainted"
+    tainted.write_text("12289\n")  # P + O + E: an out-of-tree driver, no oops
+    assert preflight.kernel_oops(tainted, _journal(_OOPS_LOG)) is None
+    tainted.write_text("12417\n")  # ... + D: the kernel died since boot
+    found = preflight.kernel_oops(tainted, _journal(_OOPS_LOG))
+    assert found.startswith("2026-11-15T01:22:41+0800 kernel tried to execute NX-protected page"), found
+    assert "tainted" in preflight.kernel_oops(tainted, _journal(""))  # log unreadable: still found
+    assert preflight.kernel_oops(tmp_path / "missing") is None
+
+
+def test_the_hardware_stage_refuses_after_a_kernel_oops(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(preflight, "kernel_oops", lambda: "01:22:41 kernel tried to execute NX-protected page")
+    report = preflight.Report()
+    preflight.check_kernel(report)
+    out = capsys.readouterr().out
+    assert report.failures == 1 and "重启电脑" in out and "NX-protected" in out, out
+    monkeypatch.setattr(preflight, "kernel_oops", lambda: None)
+    report = preflight.Report()
+    preflight.check_kernel(report)
+    assert report.failures == 0
+
+
+@pytest.mark.parametrize("oops", [None, "01:22:41 kernel tried to execute NX-protected page"])
+def test_a_crashed_test_run_says_it_crashed_where_and_why(monkeypatch, tmp_path, capsys, oops) -> None:
+    monkeypatch.setattr(preflight, "code_key", lambda *a, **k: "k")
+    monkeypatch.setattr(preflight, "TESTS_STAMP", tmp_path / "stamp.json")
+    monkeypatch.setattr(preflight, "kernel_oops", lambda: oops)
+    monkeypatch.setattr(
+        preflight.subprocess, "run",
+        lambda argv, **k: subprocess.CompletedProcess(argv, 139, _SEGFAULT_OUTPUT, ""),
+    )
+    report = preflight.Report()
+    preflight.check_tests(report, force=True)
+    out = capsys.readouterr().out
+    assert report.failures == 1 and not (tmp_path / "stamp.json").exists()
+    assert "测试进程崩溃(SIGSEGV,退出码 139)" in out, out
+    assert "test_robodojo_follow.py\", line 412 in test_x" in out, out
+    assert ("重启电脑" in out) is bool(oops), out
+    assert "0 项失败" not in out
+
+
+def test_crash_location_without_a_faulthandler_dump_is_empty() -> None:
+    assert preflight.crash_location("Segmentation fault (core dumped)") == ""
 
 
 def _replace(path: Path, text: str) -> None:

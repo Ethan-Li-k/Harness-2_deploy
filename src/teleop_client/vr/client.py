@@ -373,6 +373,8 @@ def _binding(value: Mapping[str, object]) -> _ArmBinding:
                 else np.asarray(value.get("yaw_pivot_offset_m"), dtype=np.float64)
             ),
             swing_clamp_deg=float(cast(float, value.get("swing_clamp_deg", 0.0))),
+            vertical_lock_deg=float(cast(float, value.get("vertical_lock_deg", 0.0))),
+            vertical_blend_deg=float(cast(float, value.get("vertical_blend_deg", 10.0))),
             label=f"{hand}",
             workspace=_workspace(value.get("workspace")),
             workspace_mode=str(value.get("workspace_mode", "reject")),

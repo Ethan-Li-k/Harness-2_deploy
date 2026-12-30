@@ -262,6 +262,8 @@ def _parse_client_config(
     shared_hand_pivot = config.get("hand_pivot_offset_m")
     shared_yaw_pivot = config.get("yaw_pivot_offset_m")
     shared_swing_clamp = config.get("swing_clamp_deg", 0.0)
+    shared_vlock = config.get("vertical_lock_deg", 0.0)
+    shared_vblend = config.get("vertical_blend_deg", 10.0)
 
     arms_raw = _mapping(config.get("arms") or {}, "collection.teleop.client.arms")
     if not arms_raw:
@@ -352,6 +354,12 @@ def _parse_client_config(
                 ),
                 "swing_clamp_deg": _swing_clamp(
                     raw.get("swing_clamp_deg", shared_swing_clamp), f"{field}.swing_clamp_deg"
+                ),
+                "vertical_lock_deg": _bounded(
+                    raw.get("vertical_lock_deg", shared_vlock), f"{field}.vertical_lock_deg", 0.0, 45.0
+                ),
+                "vertical_blend_deg": _bounded(
+                    raw.get("vertical_blend_deg", shared_vblend), f"{field}.vertical_blend_deg", 1.0, 45.0
                 ),
                 "yaw_pivot_offset_m": _pivot(
                     raw.get("yaw_pivot_offset_m", shared_yaw_pivot), f"{field}.yaw_pivot_offset_m"

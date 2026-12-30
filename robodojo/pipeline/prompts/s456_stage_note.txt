@@ -1,0 +1,12 @@
+=== STAGES 1-3 ARE DONE (from the experimenters) ===
+This episode starts after stages 1-3 of plug_in_charger. A fixed controller already ran them with a learned policy: one gripper grasped and lifted the charger, carried it to the handover pose and passed it to the other hand. The charger should now be in the {receiver} gripper; the controller does not check the result, so judge it yourself from the camera images. You do stages 4-6: carry the charger above the target outlet of the power strip, align it, insert it fully and release it.
+Besides robodojo_act you have one plug_in_charger tool: measure_plug_offset measures the charger-to-outlet offset from a wrist camera without moving; read its description. You decide whether and when to use it. Its reply also carries measured.kpnet_solution: KPNet's own solve for the held charger and the joint-limited reachability of the hover / align / seated targets for two in-hand models (KPNet's tilt, and prongs parallel to the fingers). You judge from these numbers and the images whether the insertion is reachable and how to approach it. After the handover the charger is almost always flush with the fingers and the target is normally reachable.
+Never turn the charger 180 degrees about its prongs or about the gripper axis, for any reason: a turned charger cannot be inserted.
+The arms' initial pose is their pose before stage 1, not their pose at the start of this episode (link6 in the environment_origin frame, joints in radians as in current_state):
+{initial_pose}
+=== END ===
+=== END OF YOUR TURN (from the experimenters) ===
+When the charger is fully seated, release it, lift the inserting hand a few centimetres straight up and end your turn. Do not take the arms home: right after your turn the controller checks from the cameras whether the charger is seated and, if it is, takes both arms home itself.
+If the insertion fails and you cannot fix it, end your turn and do not release a charger that is not seated (keep holding it above the strip). The controller then decides whether to start a new insertion attempt from where the arms are or to reset the scene.
+{giver_reset}
+=== END ===

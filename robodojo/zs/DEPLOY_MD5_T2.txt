@@ -1,0 +1,19 @@
+# T040 T2（InsertKey，Opus 5.5 探索）部署 2026-11-15 19:39:22，win/claude/c6f804ba；sh2 离线 73/73
+086a698771b7bb7d40baef1257f4ea52  zs/t2ik/agent/settings.json
+c2a0eacf890a495f97d9024287f7325f  zs/t2ik/agent/SKILL.md
+58a18206cd2bf2990736a5a9014d0753  zs/t2ik/agent/tools/kp_query.py
+bff682723def61a46b5bca3065c5d89a  zs/t2ik/agent/tools/student_query.py
+15898ec48ebe1524e8a3675c6a95b095  zs/t2ik/agent/tools/t2_newcard.py
+5b92de49b370db4f59ceebb9ef04d683  zs/t2ik/agent/tools/t2_report.py
+2f151682905197691e63280e1debf8d3  zs/t2ik/agent/tools/t2_skill.py
+815c8458a4dec3f03fb3039d6420d0ab  zs/t2ik/agent/tools/t2_status.py
+5a1dae5460241ce64cae2c0369ab2e09  zs/t2ik/core.py
+0860e526918e27d2bd003d2c78726319  zs/t2ik/__init__.py
+5ff8aed7f032f18c4a9253e638406d17  zs/t2ik/judge_opus.py
+104a50ce1758ea020cba1814f260cb16  zs/t2ik/kpq.py
+46903ae11c8ddc331f0bb7e7b098dc6f  zs/skills.py
+a858943d9f53a3f0571283d068ca0dbc  zs/configs/t2.yaml
+197253fe1caa7952e446bfad8f09d5d3  zs/kinds/t2_probe.py
+cb17a4ea77105f72204b0cd4f4dc82a3  zs/kinds/t2_trial.py
+1fd9029a72cb8c3dda341ecc3ce0ae9e  zs/t2ik_agent.sh
+23c7452a6c0546fd2b2486f7f37928ef  zs/protocol/insertkey_split.yaml

@@ -564,7 +564,7 @@ def pyroki_arms(
 
     def make_arm(arm_cfg: dict[str, Any]) -> PyrokiSingleArm:
         return PyrokiSingleArm(
-            urdf_path,
+            Path(arm_cfg.get("urdf", urdf_path)),  # optional per-arm URDF (e.g. calibrated joint zeros)
             tuple(arm_cfg["joints"]),
             arm_cfg["eef_link"],
             reference_frame=resolve_frame(arm_cfg.get("reference_frame")),

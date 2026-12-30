@@ -235,5 +235,7 @@ collection = dict(
         ArxX5_InsertKey_v1=[
             ("Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it.", 1)
         ],
+        # 2026-11-12 用户要求在前端加 fill eggs holder 任务(只加任务, 没有额外分组)。
+        ArxX5_FillEggsHolder_v1=[("Fill the eggs holder.", 1)],
     ),
 )

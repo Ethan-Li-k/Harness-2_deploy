@@ -112,9 +112,13 @@ class ArxX5(Robot):
                 _PYROKI_IMPORT_ERROR
             )
         assert pyroki_arms is not None
+        arms = [{"joints": self.ARM_JOINTS, "eef_link": "link6", "reference_frame": "base_link"} for _ in range(2)]
+        if station.JOINT_ZERO_CORRECTION:   # calibrated joint zeros (station.JOINT_ZERO_OFFSET_RAD), FK/IK only
+            for arm, group in zip(arms, station.GROUP_NAMES):
+                arm["urdf"] = station.corrected_urdf(group, self.URDF)
         return pyroki_arms(
             self.URDF,
-            [{"joints": self.ARM_JOINTS, "eef_link": "link6", "reference_frame": "base_link"}] * 2,
+            arms,
             solver_options=self.IK_SOLVER_OPTIONS,
             **kwargs,
         )

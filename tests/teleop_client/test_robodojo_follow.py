@@ -323,7 +323,14 @@ class _SaggingArm:
         self.target = np.asarray(action, dtype=np.float64).copy()
 
 
-def test_stops_never_ratchet_a_sagging_arm_down_through_a_band() -> None:
+@pytest.fixture
+def uncorrected_zero(monkeypatch):
+    """Hand-tuned joint values (mm-exact on the uncalibrated chain): build the solver without the joint zero offsets."""
+    from robots.zoo.arx_x5 import station as _station
+    monkeypatch.setattr(_station, "JOINT_ZERO_CORRECTION", False)
+
+
+def test_stops_never_ratchet_a_sagging_arm_down_through_a_band(uncorrected_zero) -> None:
     """Codex round 8: with both fingers under the clearance, wrist noise makes the last
     command deeper than measured for one finger or the other, so it failed the
     per-point check every tick and the arm stopped at its lower measured pose, which
@@ -439,7 +446,7 @@ def test_accepted_commands_between_stops_cannot_walk_the_target_down() -> None:
     assert lowest(runtime.transport.target) >= lowest(q) - 7e-4, lowest(runtime.transport.target)
 
 
-def test_a_target_the_margin_band_moved_is_checked_as_a_new_command() -> None:
+def test_a_target_the_margin_band_moved_is_checked_as_a_new_command(uncorrected_zero) -> None:
     """Codex round 10, on real FK: moving J3 into its margin band took one finger from
     +16 mm to -1.1 mm while the other improved, so the worst-depth test let it pass."""
     config, runtime, _hand = loop_._make_loop(ARM_DISTANCE_CFG)

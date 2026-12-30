@@ -31,6 +31,16 @@ Safety (none of this exists in EVA's policy mode, which only clips to the offici
   pauses the run;
 * each block's fingertip motion is scaled down to <= --block-tip-m and <= --block-rot-rad (the harness
   guard, 4.5 cm / 0.33 rad);
+* S3 handover keep-out (handover_guard.py, bus T001, 2026-11-11): while the giver holds and the receiver is
+  open, a row that puts the receiver's fingertip closer than --handover-z-min-m (2 cm) to the giver's jaw
+  plane is moved out along the giver's z axis (link6 orientation kept); the receiver does not close while it
+  is measured closer than --handover-close-min-m (1.7 cm); a receiver that closed on the giver's fingers
+  (opening 0.5-0.8) is opened to re-grasp (--max-regrasp); the release interlock counts a hold only in
+  --hold-band 0.3-0.5, so a mis-grasp never lets the giver open. --no-handover-guard turns 1-2 off;
+* --upright-grasp (bus T002, opt-in until tested on the arms): before the left hand closes, KPNet (--kp-url, the
+  kp_server tunnel of sim2real_run.sh up) measures the charger's tilt in it from the left wrist camera; the
+  giver's rows are turned about the receiver's jaw axis through its grasp centre until the charger is upright
+  (<= --upright-tol-deg), and the left hand does not close before that (fail-open after a few seconds);
 * a hardware fault reported by the node stops the run. Space pauses (the node holds the last command).
 
 Keys: space pause, c continue, q quit (arms hold where they are), g / f operator verdict at the end.
@@ -223,11 +233,14 @@ class GripLock:
     * handover interlock: a gripper that holds (measured in HOLD_RANGE) while the two fingertips are
       closer than zone_m opens only when the other gripper holds for sure: locked closed >= settle steps
       and measured in hold_band at the last ``stable`` block starts (``observe``, once per block) (the real charger reads 0.39-0.46; a miss closes to ~0.05 and passes
-      0.15 on the way, which HOLD_RANGE would take for a grasp).
+      0.15 on the way, which HOLD_RANGE would take for a grasp; a receiver closed on the giver's fingers too
+      reads 0.52-0.67, hence hold_band 0.3-0.5 since 2026-11-11, T001).
+    * step(): ``defer_close`` = grippers that may not close at this step (they stay open), ``force_open`` =
+      grippers opened now whatever the student asks (a re-grasp); both from handover_guard.HandoverGuard.gate.
     """
 
     def __init__(self, close_thr=0.5, open_thr=0.8, min_closed=15, min_open=5, open_confirm=3,
-                 zone_m=0.15, interlock=True, hold_band=(0.3, 0.6), settle=8):
+                 zone_m=0.15, interlock=True, hold_band=(0.3, 0.5), settle=8):
         self.close_thr, self.open_thr = close_thr, open_thr
         self.min_closed, self.min_open, self.open_confirm = min_closed, min_open, open_confirm
         self.zone_m, self.interlock = zone_m, interlock
@@ -253,7 +266,8 @@ class GripLock:
         return (self.state.get(g) == 0.0 and self.age[g] >= self.settle
                 and all(self.hold_band[0] <= m[g] <= self.hold_band[1] for m in seen[-self.stable:] + [meas]))
 
-    def step(self, req: np.ndarray, meas: np.ndarray, tips: np.ndarray) -> tuple[np.ndarray, list[str]]:
+    def step(self, req: np.ndarray, meas: np.ndarray, tips: np.ndarray, defer_close=(), force_open=()
+             ) -> tuple[np.ndarray, list[str]]:
         """req: the student's 14-D row (grippers 0..1); returns the row with locked grippers, notes."""
         if not self.state:
             self.start(meas)
@@ -264,9 +278,16 @@ class GripLock:
             other = GRIPS[1 - arm]
             self.age[g] += 1
             r = float(req[g])
+            if g in force_open and self.state[g] == 0.0:
+                self.state[g], self.age[g], self.ask_open[g] = 1.0, 0, 0
+                notes.append(f"{ARM_NAMES[arm]} grip re-grasp open")
+                out[g] = self.state[g]
+                continue
             if self.state[g] == 1.0:
                 self.ask_open[g] = 0
-                if r < self.close_thr:
+                if r < self.close_thr and g in defer_close:
+                    notes.append(f"{ARM_NAMES[arm]} grip close deferred (handover keep-out)")
+                elif r < self.close_thr:
                     if self.age[g] >= self.min_open:
                         self.state[g], self.age[g] = 0.0, 0
                     else:
@@ -324,6 +345,7 @@ class NodeLink:
         self.fault = ""
         self.images: dict[str, np.ndarray] = {}
         self.image_t: dict[str, float] = {}
+        self.image_q: dict[str, np.ndarray] = {}   # measured joints of the message that carried each image
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -344,11 +366,20 @@ class NodeLink:
                     if name in CAMS:
                         self.images[name] = np.ascontiguousarray(np.asarray(img)[..., ::-1])  # BGR -> RGB
                         self.image_t[name] = obs.t
+                        self.image_q[name] = q
 
     def snapshot(self):
         with self._lock:
             return (None if self.q is None else self.q.copy(), self.t, self.fault,
                     dict(self.images), dict(self.image_t))
+
+    def image_obs(self, cam: str):
+        """(RGB image, node time, measured q14 of that observation) of the latest frame of ``cam``, or Nones.
+        For row filters that look at a camera (T016 S1 midline: right wrist + the FK at the image time)."""
+        with self._lock:
+            if cam not in self.images:
+                return None, None, None
+            return self.images[cam], self.image_t[cam], self.image_q[cam].copy()
 
     def wait_ready(self, timeout: float = 5.0):
         end = time.monotonic() + timeout
@@ -533,6 +564,82 @@ def letterbox_all(images: dict) -> np.ndarray:
     return np.stack([letterbox224(images[c]) for c in CAMS])
 
 
+def build_filters(a, run, kin, q: np.ndarray, limits, node=None):
+    """Row filters after GripLock (handover_guard.RowFilters), in order: the T016 S1 midline guard (s1_midline.py)
+    unless --no-s1-midline, the T002 upright grasp with --upright-grasp (needs the KPNet server and ``node``), the
+    T001 handover guard unless --no-handover-guard. Their numpy FK must agree with EVA's (Kin.tips) within 1 mm at
+    the start pose and a bent pose, else all are off."""
+    from handover_guard import ArmFK, HandoverGuard, KPClient, RowFilters, TiltMonitor, UprightGrasp
+    want_s1 = not getattr(a, "no_s1_midline", False)
+    want_ho = not getattr(a, "no_handover_guard", False)
+    want_up = bool(getattr(a, "upright_grasp", False))
+    if not want_s1:
+        run.event("s1_midline", on=False, why="--no-s1-midline")
+    if not want_ho:
+        run.event("handover_guard", on=False, why="--no-handover-guard")
+    if not (want_s1 or want_ho or want_up):
+        return RowFilters([])
+    calib = Path(getattr(a, "calib", "") or "")
+    fk = ArmFK.from_station(ROOT, np.asarray(limits, np.float64), calib if calib.is_file() else None)
+    bent = np.asarray(q, np.float64).copy()
+    for idx in ARM_JOINTS:
+        bent[idx] += np.radians([10.0, 40.0, 35.0, -30.0, 15.0, 20.0])
+    err = max(float(np.linalg.norm(fk.tip(p, i) - kin.tips(p)[i])) for p in (q, bent) for i in (0, 1))
+    if err > 0.001:
+        print(f"handover guard OFF, S1 midline guard OFF: their FK differs from EVA's by {err * 1000:.1f} mm (> 1 mm)",
+              flush=True)
+        for kind in ("handover_guard", "s1_midline") + (("upright_grasp",) if want_up else ()):
+            run.event(kind, on=False, why="fk mismatch", err_m=err, urdfs=[str(u) for u in fk.urdfs.values()])
+        return RowFilters([])
+    filters = []
+    if want_s1:
+        why = None
+        if fk.calib is None:
+            why = f"no calibration file ({calib})"
+        else:
+            try:
+                from s1_midline import S1MidlineFilter
+                s1 = S1MidlineFilter(fk, margin=a.s1_midline_margin_m, depth_max=a.s1_midline_depth_max_m,
+                                     max_shift=a.s1_midline_max_shift_m, margin_rad=np.radians(a.margin_deg))
+            except Exception as e:   # e.g. no cv2 in this environment: run without it, say so
+                why = f"{type(e).__name__}: {e}"
+        if why is None:
+            filters.append(s1)
+            print(f"S1 midline guard on: right finger ends kept {a.s1_midline_margin_m * 1000:.0f} mm behind the"
+                  f" charger's mid plane (close-range far-edge measurement <= {a.s1_midline_depth_max_m * 1000:.0f} mm,"
+                  f" shift <= {a.s1_midline_max_shift_m * 1000:.0f} mm)", flush=True)
+            run.event("s1_midline", on=True, margin_m=a.s1_midline_margin_m, depth_max_m=a.s1_midline_depth_max_m,
+                      max_shift_m=a.s1_midline_max_shift_m, calib=str(calib))
+        else:
+            print(f"S1 midline guard OFF: {why}", flush=True)
+            run.event("s1_midline", on=False, why=why)
+    if want_up:
+        kp = KPClient(a.kp_url, fk) if fk.calib is not None else None
+        if kp is None:
+            print(f"upright grasp OFF: no calibration file ({calib})", flush=True)
+            run.event("upright_grasp", on=False, why="no calib")
+        elif node is None or not kp.ready():
+            print(f"upright grasp OFF: KPNet server not reachable at {a.kp_url} (bash robodojo/sim2real_run.sh up"
+                  " starts it and its tunnel)", flush=True)
+            run.event("upright_grasp", on=False, why="kp server not reachable", url=a.kp_url)
+        else:
+            filters.append(UprightGrasp(fk, TiltMonitor(node, kp, fk), tol_deg=a.upright_tol_deg,
+                                        max_deg=a.upright_max_deg, margin_rad=np.radians(a.margin_deg)))
+            print(f"upright grasp on: KPNet {a.kp_url}, the left hand closes at a charger tilt <= {a.upright_tol_deg:.0f}"
+                  f" deg, corrections <= {a.upright_max_deg:.0f} deg (by turning the giver)", flush=True)
+            run.event("upright_grasp", on=True, url=a.kp_url, tol_deg=a.upright_tol_deg, max_deg=a.upright_max_deg)
+    if want_ho:
+        guard = HandoverGuard(fk, z_min=a.handover_z_min_m, close_min=a.handover_close_min_m,
+                              max_regrasp=a.max_regrasp, margin_rad=np.radians(a.margin_deg))
+        print(f"handover guard on: keep-out {a.handover_z_min_m * 100:.1f} cm, close >= {a.handover_close_min_m * 100:.1f} cm,"
+              f" re-grasp <= {a.max_regrasp}, hold band {a.hold_band[0]:.2f}-{a.hold_band[1]:.2f}"
+              f" (FK vs EVA {err * 1000:.2f} mm)", flush=True)
+        run.event("handover_guard", on=True, fk_err_m=err, z_min=a.handover_z_min_m, close_min=a.handover_close_min_m,
+                  max_regrasp=a.max_regrasp, urdfs=[str(u) for u in fk.urdfs.values()])
+        filters.append(guard)
+    return RowFilters(filters, fk)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:26520/")
@@ -570,13 +677,41 @@ def main(argv=None) -> int:
     ap.add_argument("--no-release-interlock", action="store_true",
                     help="let a holding gripper open in the handover zone although the other does not hold")
     ap.add_argument("--handover-zone-m", type=float, default=0.15, help="fingertip distance of the interlock")
-    ap.add_argument("--hold-band", type=float, nargs=2, default=(0.3, 0.6),
-                    help="measured opening of a gripper that holds the charger, for the interlock")
+    ap.add_argument("--hold-band", type=float, nargs=2, default=(0.3, 0.5),
+                    help="measured opening of a gripper that holds the charger, for the interlock (a receiver closed"
+                         " on the giver's fingers reads 0.52-0.67: keep the upper edge below that)")
+    ap.add_argument("--no-handover-guard", action="store_true",
+                    help="no S3 keep-out / close gate / re-grasp (handover_guard.py, T001)")
+    ap.add_argument("--handover-z-min-m", type=float, default=0.020,
+                    help="receiver fingertip kept >= this from the giver's jaw plane in the handover (commanded rows)")
+    ap.add_argument("--handover-close-min-m", type=float, default=0.017,
+                    help="the receiver closes only when measured >= this from the giver's jaw plane")
+    ap.add_argument("--max-regrasp", type=int, default=3,
+                    help="re-grasps per run of a receiver that closed on the giver's fingers")
+    ap.add_argument("--no-s1-midline", action="store_true",
+                    help="no S1 midline guard (s1_midline.py, T016): the right finger ends may pass the charger's mid plane")
+    ap.add_argument("--s1-midline-margin-m", type=float, default=0.003,
+                    help="S1: right finger ends kept this far behind the charger's mid plane (commanded rows)")
+    ap.add_argument("--s1-midline-depth-max-m", type=float, default=0.12,
+                    help="S1: use right-wrist measurements whose charger far edge is at most this far from the camera")
+    ap.add_argument("--s1-midline-max-shift-m", type=float, default=0.020,
+                    help="S1: a row is moved back by at most this (an outlier measurement must not drag the hand off)")
+    ap.add_argument("--calib", default=str(HERE / "calib" / "calibration_v3.1.json"),
+                    help="calibration for row filters that use the wrist cameras (ArmFK.T_link6_cam); optional")
+    ap.add_argument("--upright-grasp", action="store_true",
+                    help="T002: turn the giver so the charger is upright in the left gripper before it closes (KPNet)")
+    ap.add_argument("--kp-url", default="http://127.0.0.1:26530", help="KPNet server for --upright-grasp")
+    ap.add_argument("--upright-tol-deg", type=float, default=6.0,
+                    help="--upright-grasp: the left hand closes when the charger is tilted <= this in it")
+    ap.add_argument("--upright-max-deg", type=float, default=30.0,
+                    help="--upright-grasp: largest tilt corrected by turning the giver")
     ap.add_argument("--return-vel", type=float, default=0.3, help="rad/s when retracing back to the start pose")
     ap.add_argument("--return-from", metavar="RUN_DIR|last",
                     help="no student: retrace an earlier run's sent commands back to its start pose (after 's' = stay)")
     ap.add_argument("--return-tol-deg", type=float, default=5.0,
                     help="--return-from: the arms must be this close to where that run left them")
+    ap.add_argument("--hold-at-end", action="store_true",
+                    help="sim2real pipeline: no verdict / no return after the run; exit 0 if --stop-after was reached")
     ap.add_argument("--direct-home", action="store_true",
                     help="no student: straight joint lines to HOME, one arm at a time, checked offline first"
                          " (after a handover, where retracing keeps the grippers close for long)")
@@ -604,6 +739,7 @@ def main(argv=None) -> int:
     print("loading FK / clearance (first call compiles, ~10 s) ...", flush=True)
     kin = Kin(a.eva_config)
     node = NodeLink(a.obs_endpoint, None if a.dry_run else a.action_endpoint)
+    filters = None
     try:
         node.wait_ready()
         q, _, fault, _, _ = node.snapshot()
@@ -617,12 +753,15 @@ def main(argv=None) -> int:
             raise RuntimeError(f"arms are {err:.1f} deg from HOME (> {a.home_tol_deg}); HOME them with EVA first")
         kin.violations(q, q, q)  # compile the clearance FK before anything moves
         tick = TickFilter(ARX_X5_ARM_JOINT_LIMITS, np.radians(a.margin_deg), a.max_vel / PUBLISH_HZ)
+        filters = build_filters(a, run, kin, q, ARX_X5_ARM_JOINT_LIMITS, node)
         if a.dry_run:
             return dry_run(a, run, node, student, kin)
         with Keys() as keys:
             back = TickFilter(ARX_X5_ARM_JOINT_LIMITS, 0.0, a.return_vel / PUBLISH_HZ)
-            return rollout(a, run, node, student, kin, tick, keys, back)
+            return rollout(a, run, node, student, kin, tick, keys, back, filters)
     finally:
+        if filters is not None:
+            filters.close()
         node.close()
         run.event("end")
 
@@ -700,16 +839,28 @@ def hold(node, last: np.ndarray) -> np.ndarray:
 
 
 def eva_running() -> bool:
-    """An EVA client process (``bin/eva --config``) on this machine."""
+    """An EVA client process on this machine: argv is ``[python] .../bin/eva --config ...``.
+
+    Matches argv, not a substring of the command line: a shell whose command merely contains the text
+    'bin/eva --config' (e.g. ``ps | grep -c 'bin/eva --config'`` over ssh, 2026-11-11) is not EVA.
+    """
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
         try:
-            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="ignore")
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
         except OSError:
             continue
-        if "bin/eva --config" in cmd or "bin/eva  --config" in cmd:
+        if is_eva_argv([a.decode(errors="ignore") for a in argv]):
             return True
+    return False
+
+
+def is_eva_argv(argv: list[str]) -> bool:
+    """argv[0] (or argv[1] after a python interpreter) is a .../bin/eva script followed by --config."""
+    for i in (0, 1):
+        if i + 1 < len(argv) and (argv[i] == "eva" or argv[i].endswith("/bin/eva")) and argv[i + 1] == "--config":
+            return i == 0 or "python" in os.path.basename(argv[0])
     return False
 
 
@@ -985,9 +1136,11 @@ def return_from(a) -> int:
         run.event("end")
 
 
-def run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
-    """Synchronous chunks (the sim harness): infer with the arms still, execute ``a.exec`` rows, repeat."""
+def run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path, filters=None):
+    """Synchronous chunks (the sim harness): infer with the arms still, execute ``a.exec`` rows, repeat.
+    ``filters`` (handover_guard.RowFilters): gate once per block (GripLock defer / re-grasp), then every row."""
     step_s = SIM_DT * a.slow
+    ctx = dict(ms=ms, grip_lock=grip_lock, fk=getattr(filters, "fk", None), node=node)
     n = 0
     result = "max_steps"
     while ms.step < a.max_steps:
@@ -1019,11 +1172,23 @@ def run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
                         for i in (0, 1)])
         rows, fracs = scale_block(last, rows, disp, rot, a.block_tip_m, a.block_rot_rad)
         sent, measured, notes_all = [], [], []
+        defer, force = set(), set()
         if grip_lock is not None:
             grip_lock.observe(q)
-            for k in range(len(rows)):
-                rows[k], gnotes = grip_lock.step(rows[k], q, tips_now)
+        if filters:
+            defer, force, fnotes = filters.gate(q, ctx)
+            notes_all += fnotes
+        for k in range(len(rows)):
+            if grip_lock is not None:
+                rows[k], gnotes = grip_lock.step(rows[k], q, tips_now, defer, force if k == 0 else ())
                 notes_all += gnotes
+            if filters:
+                rows[k], fnotes = filters.apply(rows[k], q, ctx)
+                notes_all += fnotes
+        if filters:
+            guard_log = filters.drain_log()
+            if guard_log:
+                run.event("guard", n=n, step=ms.step, entries=guard_log)
         stop = None
         block_start = last.copy()
         t_start = time.monotonic()
@@ -1086,7 +1251,7 @@ def link6_angle(kin, q_a: np.ndarray, q_b: np.ndarray, arm: int) -> float:
     return float(np.arccos(np.clip((np.trace(Ra.T @ Rb) - 1) / 2, -1, 1)))
 
 
-def run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
+def run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path, filters=None):
     """Real-time chunking (rtc_server.py): the arms keep moving while the next chunk is computed.
 
     Every ``a.exec`` sim steps the next inference starts on the current view and state, with the rest of
@@ -1097,9 +1262,10 @@ def run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
     (a gripper closing) carries over from chunk to chunk. Per sim step: the fingertip / link6 cap
     (a.block_tip_m, a.block_rot_rad per a.exec steps) and the gripper lock; per 30 Hz command: the
     TickFilter and the clearance check, as in run_sync. Pause / clearance / drop: hold, drop the chunk
-    in flight, restart with a synchronous inference."""
+    in flight, restart with a synchronous inference. ``filters``: gate + row filter every sim step."""
     from concurrent.futures import ThreadPoolExecutor
     step_s = SIM_DT * a.slow
+    ctx = dict(ms=ms, grip_lock=grip_lock, fk=getattr(filters, "fk", None), node=node)
     tol = np.radians(getattr(a, "anchor_tol_deg", 3.0))
     pool, saver = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
     lat_hist: list[float] = []
@@ -1218,10 +1384,23 @@ def run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
             if min(fracs) < 1:
                 tips_row = kin.tips(row)
             cur["scale"] = [min(x, y) for x, y in zip(cur["scale"], fracs)]
-            if grip_lock is not None:
+            if grip_lock is not None or filters:
                 qm, _, _, _, _ = node.snapshot()
-                row, gnotes = grip_lock.step(row, qm, kin.tips(qm))
-                cur["notes"] += gnotes
+                defer, force = set(), set()
+                if filters:
+                    defer, force, fnotes = filters.gate(qm, ctx)
+                    cur["notes"] += fnotes
+                if grip_lock is not None:
+                    row, gnotes = grip_lock.step(row, qm, kin.tips(qm), defer, force)
+                    cur["notes"] += gnotes
+                if filters:
+                    row, fnotes = filters.apply(row, qm, ctx)
+                    if fnotes:
+                        cur["notes"] += fnotes
+                        tips_row = kin.tips(row)
+                    guard_log = filters.drain_log()
+                    if guard_log:
+                        run.event("guard", n=n, step=ms.step, entries=guard_log)
             cur["rows"].append(row)
             # ---- its 30 Hz commands: plan times in (step_clock, step_clock + step_s]
             stop = None
@@ -1283,7 +1462,7 @@ def run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path):
     return result, last
 
 
-def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = None) -> int:
+def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = None, filters=None) -> int:
     q, _, _, _, _ = node.snapshot()
     start = q.copy()
     last = q.copy()   # last command sent (raw); before the first one: the measured pose
@@ -1308,10 +1487,15 @@ def rollout(a, run, node, student, kin, tick, keys, back: TickFilter | None = No
     if grip_lock is not None:
         grip_lock.start(last)
     if getattr(a, "rtc", False):
-        result, last = run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path)
+        result, last = run_rtc(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path, filters)
     else:
-        result, last = run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path)
+        result, last = run_sync(a, run, node, student, kin, tick, keys, ms, grip_lock, last, path, filters)
     print(f"run ended: {result}; milestones {ms.reached}. The arms hold where they are.")
+    if getattr(a, "hold_at_end", False):
+        # sim2real pipeline: the receiver keeps the charger, the arms stay; KPNet S4-S6 (kp_insert.py) takes over
+        run.event("result", result=result, reached=ms.reached, giver=ms.giver, steps=ms.step, verdict="hold_at_end")
+        print(f"saved {run.dir}. --hold-at-end: arms hold here (no return).")
+        return 0 if a.stop_after in ms.reached else 3
     keys.quit.clear()
     keys.pause.clear()
     verdict = keys.ask("operator verdict for the attempted stages: g = success, f = fail, s = skip", "gfsq")

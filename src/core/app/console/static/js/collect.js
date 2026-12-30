@@ -1584,7 +1584,9 @@ async function saveCollectAnnotation(outcome) {
       labels,
     });
     const stored = r.ok && Array.isArray(r.labels) && r.labels.length
-      ? `;标签 ${r.labels.length} 项: ${r.labels.join(" , ")}` : "";
+      ? `;标签 ${r.labels.length} 项: ${r.labels.join(" , ")}` +
+        (Array.isArray(r.motions) && r.motions.length ? `(分数 ${r.scores.join(" , ")};物体移动 ${r.motions.join(" , ")})` : "")
+      : "";
     status.textContent = r.ok
       ? `✓ episode ${episode}: ${ANNOTATION_OUTCOME_LABEL[outcome]} 已写入 ${r.path}${stored}`
       : `✗ ${r.error || "保存失败"}`;

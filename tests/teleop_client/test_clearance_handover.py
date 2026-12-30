@@ -27,10 +27,16 @@ LOCK_RIGHT_DEG = (-7.8, 99.8, 26.5, 82.6, 0.8, 26.7)
 
 @pytest.fixture(scope="module")
 def x5():
-    robot = ArxX5()
-    solver = robot.build_kinematics(
-        dt=1 / 30, initial_qpos_groups=[[*station.home_qpos(g), 0.0] for g in GROUPS]
-    )
+    # the 2026-11-06 logs were computed with the uncalibrated joint zeros: replay them on that model
+    saved = station.JOINT_ZERO_CORRECTION
+    station.JOINT_ZERO_CORRECTION = False
+    try:
+        robot = ArxX5()
+        solver = robot.build_kinematics(
+            dt=1 / 30, initial_qpos_groups=[[*station.home_qpos(g), 0.0] for g in GROUPS]
+        )
+    finally:
+        station.JOINT_ZERO_CORRECTION = saved
     q = np.asarray(robot.initial_qpos, dtype=np.float64).copy()
     q[0:6] = np.deg2rad(LOCK_LEFT_DEG)
     q[7:13] = np.deg2rad(LOCK_RIGHT_DEG)

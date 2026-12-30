@@ -176,6 +176,67 @@ def parse_pytest(output: str) -> tuple[int, int, list[str]]:
     return passed, failed, lines
 
 
+# Kernel taint flag D (bit 7): the kernel oopsed since boot (Documentation/admin-guide/tainted-kernels).
+TAINT_DIED = 1 << 7
+TAINTED_FILE = Path("/proc/sys/kernel/tainted")
+# Exit codes of a process killed by a signal, as bash reports them (128 + signal).
+CRASH_SIGNALS = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+
+
+def kernel_oops(tainted: Path = TAINTED_FILE,
+                run: Callable[[Sequence[str], float], subprocess.CompletedProcess] | None = None) -> str | None:
+    """None, or what the kernel log says about an oops since boot.
+
+    2026-11-15: 4 min after boot the kernel oopsed in its page-fault path ("kernel tried to
+    execute NX-protected page"); afterwards the offline tests segfaulted twice, while the same
+    tests pass on a clean boot. After an oops kernel memory may be corrupt: anything can crash.
+    """
+    try:
+        value = int(tainted.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if not value & TAINT_DIED:
+        return None
+    run = run or _run
+    try:
+        out = run(["journalctl", "-k", "-b", "--no-pager", "-o", "short-iso"], 10.0).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    keys = ("Oops", "BUG:", "general protection fault", "kernel tried to execute", "Bad rss-counter")
+    hits = [line for line in out.splitlines() if any(key in line for key in keys)]
+    if not hits:
+        return "内核本次开机后出过错(/proc/sys/kernel/tainted 含 D 标志)"
+    first = hits[0]
+    stamp, _, text = first.partition(" kernel: ")
+    when = stamp.split(" ")[0] if stamp else ""
+    return f"{when} {text.strip() or first.strip()}".strip()
+
+
+def crash_location(output: str) -> str:
+    """The innermost test frame of pytest's faulthandler dump ("Fatal Python error"), if any."""
+    block = output.split("Fatal Python error", 1)
+    if len(block) < 2:
+        return ""
+    frames = [line.strip() for line in block[1].splitlines() if line.strip().startswith('File "')]
+    tests = [frame for frame in frames if "/tests/" in frame]
+    return (tests or frames or [""])[0]
+
+
+def check_kernel(report: Report) -> None:
+    title = "内核状态"
+    oops = kernel_oops()
+    if oops is None:
+        report.ok(title, "本次开机后内核没有出过错")
+        return
+    report.fail(
+        title,
+        f"本次开机后内核出过错: {oops}",
+        "内核内存可能已经损坏,之后任何程序(包括硬件节点)都可能随机崩溃,不能上真机。\n"
+        "先重启电脑,再重新运行启动脚本。\n"
+        "重启后如果还出现:做内存检测(memtest86+),并检查 NVIDIA 驱动(内核模块和用户态版本不一致)。",
+    )
+
+
 def check_tests(report: Report, *, force: bool = False) -> None:
     title = "离线软件测试(robodojo/verify.sh)"
     env_prefix = Path(os.environ.get("EVA_ENV_PREFIX", ""))
@@ -210,6 +271,21 @@ def check_tests(report: Report, *, force: bool = False) -> None:
         report.ok(title, f"{passed} 项通过,用时 {time.monotonic() - started:.0f} s")
         return
     TESTS_STAMP.unlink(missing_ok=True)
+    signal_name = CRASH_SIGNALS.get(-result.returncode) or CRASH_SIGNALS.get(result.returncode - 128)
+    if signal_name:
+        where = crash_location(output)
+        oops = kernel_oops()
+        detail = f"测试进程崩溃({signal_name},退出码 {result.returncode}),不是测试没通过"
+        if where:
+            detail += f";崩溃位置 {where}"
+        if oops:
+            fix = (f"本次开机后内核出过错: {oops}\n内核内存可能已经损坏,程序会随机崩溃,不能上真机。"
+                   "先重启电脑再运行启动脚本;重启后还出现就做内存检测(memtest86+)并检查 NVIDIA 驱动。")
+        else:
+            fix = ("再运行一次启动脚本;同一位置反复崩溃就把这段输出发给维护者。\n"
+                   "完整输出: cd ~/arx-x5-teleop && bash robodojo/verify.sh")
+        report.fail(f"{title}", detail, fix)
+        return
     tail = output.strip().splitlines()[-3:]
     shown = "\n".join(lines[:12] or tail or ["(没有输出)"])
     report.fail(
@@ -1365,7 +1441,7 @@ def diagnose(report: Report) -> None:
 
 STAGES = {
     "tests": ("离线软件测试", lambda r, a: check_tests(r, force="--force" in a)),
-    "hardware": ("使能机械臂前", lambda r, a: (check_tests(r), check_conflicts(r, allow_node=False),
+    "hardware": ("使能机械臂前", lambda r, a: (check_kernel(r), check_tests(r), check_conflicts(r, allow_node=False),
                                            check_can(r), check_cameras(r))),
     "stack": ("启动遥操作服务前", lambda r, a: (check_tests(r), check_conflicts(r, allow_node=True),
                                              check_node(r))),

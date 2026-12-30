@@ -21,6 +21,8 @@
 #   bash robodojo/student_test.sh server-stop   stop the student server on lzk5090 (frees its GPU)
 #
 # env: STUDENT_HOST (lzk5090) STUDENT_PORT (26520) STUDENT_GPU (1) STUDENT_CKPT (s13s-1600 on lzk5090)
+#      STUDENT_OPTS: options for every moving run, default = the 2026-11-10 21:36 validated set
+#      (gravity-sag anchor on the last command + gripper lock with handover interlock); later options override
 set -euo pipefail
 CMD="${1:-}"
 [[ -n "$CMD" ]] || { sed -n '2,23p' "$0"; exit 2; }
@@ -36,6 +38,11 @@ GPU="${STUDENT_GPU:-1}"
 CKPT="${STUDENT_CKPT:-/lizekai/RSIws/experiments/plug-sameside-teacher-20261108/student-ckpts/s13s-1600.npz}"
 REMOTE=/lizekai/RSIws/experiments/plug-real-s13-20261110/deploy
 RTC_PORT="${STUDENT_RTC_PORT:-26521}"
+# 2026-11-10 21:36 validated: --anchor command (deltas on the last command: no gravity-sag build-up per block) +
+# gripper lock (binary, close at < 0.5, open after 3 steps > 0.8, closed >= 15 steps) + handover release interlock
+# 2026-11-11 (T001): hold band 0.3-0.5 (a receiver closed on the giver's fingers reads 0.52-0.67); the S3 handover
+# keep-out / close gate / re-grasp (handover_guard.py) is on by default, --no-handover-guard turns it off
+STUDENT_OPTS="${STUDENT_OPTS:---anchor command --anchor-tol-deg 3 --grip-min-closed 15 --grip-open-confirm 3 --handover-zone-m 0.15 --hold-band 0.3 0.5}"
 SERVER_SCRIPT=run_student.sh
 SESSION_PREFIX=real-student
 if [[ "$CMD" == rtc* ]]; then PORT="$RTC_PORT"; SERVER_SCRIPT=run_student_rtc.sh; SESSION_PREFIX=real-student-rtc; fi
@@ -51,7 +58,7 @@ die() { printf '[student_test] 错误 / ERROR: %s\n' "$*" >&2; exit 1; }
 running() { [[ -f "$ROBODOJO_RUN_DIR/$1.pid" ]] && kill -0 "$(cat "$ROBODOJO_RUN_DIR/$1.pid")" 2>/dev/null; }
 listening() { [[ -n "$(ss -H -ltn "sport = :$1")" ]]; }
 student_ready() { curl -s -m 5 "$URL" 2>/dev/null | grep -q '"ready": true'; }
-eva_up() { pgrep -f 'bin/eva --config' >/dev/null 2>&1; }
+eva_up() { pgrep -f '^([^ ]*python[^ ]* )?([^ ]*/bin/)?eva --config' >/dev/null 2>&1; }  # argv, not a substring (an ssh shell grepping for it is not EVA)
 our_node() {
   local pid="$1" sid
   sid="$(ps -o sid= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
@@ -145,7 +152,9 @@ run_stage() {
   local stage="$1"; shift
   check || die "检查没通过"
   say "即将让机械臂运动($stage)。确认: 1.5 m 内无人;急停/电源在手边;充电器和插排已摆好;手放在急停上。"
-  "$PY" "$ROLLOUT" --stop-after "$stage" "$@"
+  say "学生参数: $STUDENT_OPTS $*"
+  # shellcheck disable=SC2086
+  "$PY" "$ROLLOUT" --stop-after "$stage" $STUDENT_OPTS "$@"
 }
 
 case "$CMD" in

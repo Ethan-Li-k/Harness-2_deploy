@@ -303,6 +303,8 @@ class ArmRetargeter:
         hand_pivot_offset_m: np.ndarray | None = None,
         yaw_pivot_offset_m: np.ndarray | None = None,
         swing_clamp_deg: float = 0.0,
+        vertical_lock_deg: float = 0.0,
+        vertical_blend_deg: float = 10.0,
         label: str = "",
     ) -> None:
         rotation = np.asarray(base_from_xr_rotation, dtype=np.float64)
@@ -382,6 +384,16 @@ class ArmRetargeter:
         if not np.isfinite(swing_clamp_deg) or not (swing_clamp_deg == 0.0 or 30.0 <= swing_clamp_deg <= 175.0):
             raise ValueError("swing_clamp_deg must be 0 (off) or within [30, 175]")
         self._swing_clamp = float(np.radians(swing_clamp_deg))
+        # vertical_lock_deg > 0 (opt-in): while the commanded tool axis is within this angle of the
+        # table normal (80-100 deg elevation for 10), only its tilt is locked to exactly vertical;
+        # the azimuth and the roll about the tool axis pass through. Past the band the tilt blends
+        # back to the hand's value over vertical_blend_deg (smoothstep), so there is no jump.
+        if not (np.isfinite(vertical_lock_deg) and 0.0 <= vertical_lock_deg <= 45.0):
+            raise ValueError("vertical_lock_deg must be within [0, 45]")
+        if not (np.isfinite(vertical_blend_deg) and 1.0 <= vertical_blend_deg <= 45.0):
+            raise ValueError("vertical_blend_deg must be within [1, 45]")
+        self._vertical_lock = float(np.radians(vertical_lock_deg))
+        self._vertical_blend = float(np.radians(vertical_blend_deg))
         self._swing_prev = np.zeros(2)  # last wrapped raw (pitch, yaw)
         self._swing_unwrapped = np.zeros(2)
         # Roll leaking into pitch/yaw (2026-11-06: a hand roll also turned J5): the real
@@ -576,6 +588,31 @@ class ArmRetargeter:
             axis = -axis
         return axis
 
+    def _lock_vertical(self, rotation: np.ndarray) -> np.ndarray:
+        """Hold the tool axis exactly vertical while the hand keeps it within the lock band.
+
+        Only the tilt from the table normal is changed (a minimal swing about the horizontal axis
+        perpendicular to the tool axis), so the heading about the vertical and the roll about the
+        tool axis are the hand's. Inside the band the tilt is 0; over ``vertical_blend`` beyond it
+        the tilt rises smoothly (smoothstep) to the hand's tilt, from where it is untouched."""
+        tool = rotation @ self._roll_tool_axis
+        sign = 1.0 if tool[2] >= 0.0 else -1.0
+        vertical = np.array([0.0, 0.0, sign])
+        tilt = float(np.arccos(np.clip(abs(tool[2]), -1.0, 1.0)))
+        if tilt >= self._vertical_lock + self._vertical_blend:
+            return rotation
+        if tilt <= self._vertical_lock:
+            new_tilt = 0.0
+        else:
+            x = (tilt - self._vertical_lock) / self._vertical_blend
+            new_tilt = tilt * (x * x * (3.0 - 2.0 * x))
+        axis = np.cross(tool, vertical)
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-9:
+            return rotation  # already vertical (or the opposite pole is excluded by `sign`)
+        axis /= norm
+        return Rotation.from_rotvec((tilt - new_tilt) * axis).as_matrix() @ rotation
+
     @staticmethod
     def _matrix(wxyz: np.ndarray) -> np.ndarray:
         return Rotation.from_quat([wxyz[1], wxyz[2], wxyz[3], wxyz[0]]).as_matrix()
@@ -682,6 +719,10 @@ class ArmRetargeter:
             # The hand's rotation since the engagement, about world (XR) axes, mapped
             # into the arm base: the gripper keeps the pose offset it had to the controller.
             target_rotation = base_from_xr @ hand_rotation @ base_from_xr.T @ home_rotation
+        if self._vertical_lock > 0.0:
+            target_rotation = self._lock_vertical(target_rotation)
+            if yaw_noyaw is not None:
+                yaw_noyaw = self._lock_vertical(yaw_noyaw)
         home_pivot = self._home_eef[:3] + home_rotation @ pivot
         pivot_target = home_pivot + scale * (base_from_xr @ self._accumulated_position)
         target_position = pivot_target - target_rotation @ pivot

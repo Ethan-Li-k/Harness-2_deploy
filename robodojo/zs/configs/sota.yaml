@@ -1,0 +1,57 @@
+# T044（2026-11-16，win/claude/26195e1e）：RoboDojo 官方仿真榜 SOTA 方法零样本上真机。
+# 代码 zs/sota/（真机 RoboDojo 客户端）+ zs/kinds/sota_episode.py；策略服务在 lzk5090 原样运行，只改桌面高度 0.765 → 0.755（−10 mm）。
+# 榜单数据 robodojo-benchmark.com 2026.11.03，按成功率。
+
+client:
+  joint_zero_correction: true   # 上报 / 下发用 v3.1 零偏后的真实关节角（机器人标定，和 zs.fk / EVA 一致）；false = 原始读数（zs 仿真学生的用法）
+  slow: 3.0                     # 每个仿真步（1/25 s）在真机上执行 0.04 × slow s
+  idle_steps: 40                # 策略连续这么多步不动 → 检查点（问 Astra / 人：继续还是结束）
+  idle_eps_rad: 0.003           # "不动" = 每步各关节变化都 < 这个值。策略"保持"时发的是测量位置，真机重力下垂会让它每步往下沉一点，所以不能只认完全相同的指令
+  snapshot_every: 50            # 每隔这么多次观测存一组三路图（已映射到仿真相机）
+  connect_timeout_s: 20
+  request_timeout_s: 1800       # 一次 get_action 的上限（PhysicalRSI 用 1800；PyRUA 思考时服务端每 20 s 回一次 wait）
+  home_tol_deg: 5.0             # 开局两臂离 HOME 超过这么多就先回 HOME（> 20° 不开始）
+  judge: astra                  # astra = 检查点 / 最终判定交给 Astra（答不上来问人）；human = 全部问人
+
+tasks:   # RoboDojo task/RoboDojo/tasks/<task>.py：指令（gen_instruction）和仿真步数上限（step_lim）
+  insert_key:
+    zs_task: insertkey
+    instruction: "Pick up the key, hand it over to the other hand, insert it into the keyhole, then turn it."
+    step_lim: 300
+    success: "the key's blade is inserted in the lock's keyhole and turned (clockwise, about 30 deg or more)"
+  plug_in_charger:
+    zs_task: plug
+    instruction: "Plug the charger into the power strip."
+    step_lim: 400
+    success: "the charger's two prongs are fully inserted into a socket of the power strip and the charger is released"
+  fill_egg_holder:
+    zs_task: fillegg
+    instruction: "Place the four eggs from the basket into the egg holder, then close the lid."
+    step_lim: 700
+    success: "all four eggs sit in the four cups of the egg holder (the real holder has no lid, so the lid is not judged)"
+
+methods:
+  prsi_key:
+    name: PhysicalRSI
+    team: HKU MMLab & KAI
+    task: insert_key
+    board: {success_rate: 39.33, score: 48.43, rank: 1}
+    loop: prsi                  # eval_batch: false（deploy.yml）
+    port: 26582                 # lzk5090 127.0.0.1:26582 ↔ franka 隧道 127.0.0.1:26582
+    upstream: "XPolicyLab main policy/PhysicalRSI + physicalrsi-skill-assets-v4 (code-skills insert-key)"
+  go3_plug:
+    name: GO-3 Nano Preview
+    team: AGIBOT
+    task: plug_in_charger
+    board: {success_rate: 70.0, score: 70.0, rank: 1}
+    loop: go3_batch             # eval_batch: true（deploy.yml）
+    port: 26580
+    upstream: "XPolicyLab PR #214 go3_agent_preview, code branch only (WAM fallback off: user 11-16)"
+  pyrua_egg:
+    name: PyRUA-Lean
+    team: PKU DAGroup
+    task: fill_egg_holder
+    board: {success_rate: 6.0, score: 21.2, rank: 1}
+    loop: pyrua                 # eval_batch: false
+    port: 26581
+    upstream: "XPolicyLab PR #168 PyRUA_Lean + DAGroup-PKU/PyRUA-Lean, gpt-6-astra (runtime codex), SAM3"

@@ -65,6 +65,62 @@ CAMERA_MODELS: dict[str, tuple[str, str, str]] = {
 }
 
 
+# Calibrated joint zero offsets (2026-11-11, kinematic calibration v3.1: one static chessboard seen by both wrist
+# cameras, InsertKey ep119 left / ep120 right, square 15.00 mm; base distance 598.1 mm vs 600 measured).
+# q_true = q_encoder + offset. Encoder readings, joint commands, HOME and limits stay raw: only the FK/IK model
+# (teleop IK, recorded eef, clearance) uses the corrected chain. J1 offset = base yaw so that each base +x points
+# at the other base (station convention); J6 offset is not observable (absorbed into the wrist camera mount) -> 0.
+JOINT_ZERO_CORRECTION = True
+JOINT_ZERO_OFFSET_RAD: dict[str, tuple[float, ...]] = {
+    "left_arm": (-0.00397961897894295, 0.02178748628752667, 0.002534607569324376,
+                 0.0040836749378445735, 0.004841127636848226, 0.0),
+    "right_arm": (-0.010382217440471502, 0.011961631590457466, -0.010708107362847984,
+                  0.07360646056725731, 0.006642165001420748, 0.0),
+}
+JOINT_ZERO_CALIB_VERSION = "kin_v3.1 (2026-11-11)"
+
+
+def _rpy_from_matrix(R: np.ndarray) -> tuple[float, float, float]:
+    """URDF rpy (R = Rz(y) Ry(p) Rx(r))."""
+    p = float(np.arcsin(np.clip(-R[2, 0], -1.0, 1.0)))
+    if abs(np.cos(p)) > 1e-9:
+        r = float(np.arctan2(R[2, 1], R[2, 2])); y = float(np.arctan2(R[1, 0], R[0, 0]))
+    else:
+        r = float(np.arctan2(-R[1, 2], R[1, 1])); y = 0.0
+    return r, p, y
+
+
+def _rot_axis(axis: np.ndarray, ang: float) -> np.ndarray:
+    a = np.asarray(axis, float) / np.linalg.norm(axis)
+    K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+    return np.eye(3) + np.sin(ang) * K + (1 - np.cos(ang)) * K @ K
+
+
+def corrected_urdf(group_name: str, urdf_path) -> str:
+    """Path of a copy of ``urdf_path`` whose joint1..6 origins carry this arm's zero offsets
+    (origin R' = R @ Rot(axis, offset), i.e. FK(q) of the copy = FK(q + offset) of the original).
+    Written once per content hash next to the original (same package:// mesh resolution); the original stays untouched."""
+    import hashlib
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+
+    off = JOINT_ZERO_OFFSET_RAD[group_name]
+    src = Path(urdf_path)
+    tree = ET.parse(src); root = tree.getroot()
+    for k in range(6):
+        j = root.find(f"joint[@name='joint{k + 1}']")
+        o = j.find("origin"); ax = np.array([float(v) for v in j.find("axis").get("xyz").split()])
+        r, p, y = (float(v) for v in o.get("rpy", "0 0 0").split())
+        R0 = rot_z(y) @ _rot_axis([0, 1, 0], p) @ _rot_axis([1, 0, 0], r)
+        o.set("rpy", " ".join(f"{v:.12g}" for v in _rpy_from_matrix(R0 @ _rot_axis(ax, off[k]))))
+    text = ET.tostring(root, encoding="unicode")
+    h = hashlib.sha1(text.encode()).hexdigest()[:10]
+    out = src.parent / f"{src.stem}_zc_{group_name}_{h}.urdf"
+    if not out.exists():
+        tmp = out.with_suffix(".tmp"); tmp.write_text(text); tmp.replace(out)
+    return str(out)
+
+
 def home_qpos(group_name: str) -> np.ndarray:
     """Six arm joints of HOME for one arm, in radians."""
     return np.deg2rad(np.asarray(HOME_Q_DEG[group_name], dtype=np.float64))

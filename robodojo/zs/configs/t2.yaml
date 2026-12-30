@@ -1,0 +1,13 @@
+# T2 训练期配置（T040）。Agent 可改本文件里的参数，但 rounds / round_minutes 是用户定的（11-15：3 轮 × 每轮 20 分钟），改要先问人。
+rounds: 3
+round_minutes: 20            # 每轮"机械臂时间"上限 = 本轮 T2 试验卡实际执行时长之和（不含人看卡、按 y、判结果的时间）
+min_start_s: 45              # 本轮剩余少于这么多秒就不再开新卡
+task: insertkey
+working_pack: skills/t2_work # 训练期正在改的 skill 包（相对 zs/）
+final_pack: skills/t2_final  # 训练期结束后冻结的最终包（测试期只读这个）
+round_pack: skills/t2_r{n}   # 每轮结束时的快照（冻结）
+protocol: protocol/insertkey_split.yaml
+vlm_log: t2ik/vlm_calls.jsonl  # 训练期 VLM 调用记录（judge_opus 自动追加；Agent 会话的 token 由 budget.py 从 Claude Code 会话文件统计）
+claude_projects: ~/.claude/projects   # 统计 Opus 会话 token 用
+kp_url: http://127.0.0.1:26565        # T1 InsertKey KPNet 服务（franka 隧道，bash robodojo/zs/t1_up.sh 拉起）；26560 是插头 T039 的
+student_url: http://127.0.0.1:26540/  # T1 仿真 InsertKey 学生（A2 dagr1-w05-3k-s41 / A3 edge0-6k）

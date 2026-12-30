@@ -2893,7 +2893,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
-        saved = {key: record[key] for key in ("labels", "scores") if key in record}
+        saved = {key: record[key] for key in ("labels", "scores", "motions") if key in record}
         self._send_json(
             200, {"ok": True, "episode": episode, "path": str(path.relative_to(dataset_dir)), **saved}
         )
@@ -3235,6 +3235,70 @@ def _label_scores(labels: list[str]) -> list[float] | None:
     return values
 
 
+# 2026-11-10: object-motion codes after the three scores, "2.0,3.0,5.0,wq,as" or "2.0,3.0,5.0,00,wq".
+# Two codes (the 1st and 2nd object), each exactly two characters from w a s d q e, "0" being the
+# placeholder: "00" = the object did not move, "w0" = only moved up. w/s = up/down, a/d = left/right,
+# q = clockwise, e = counterclockwise.
+MOTION_KEYS = {
+    "w": ("translate", "up"),
+    "s": ("translate", "down"),
+    "a": ("translate", "left"),
+    "d": ("translate", "right"),
+    "q": ("rotate", "clockwise"),
+    "e": ("rotate", "counterclockwise"),
+}
+MOTION_PLACEHOLDER = "0"
+MOTION_SCORE_COUNT = 3
+MOTION_CODE_COUNT = 2
+_MOTION_CHARS = frozenset(MOTION_KEYS) | {MOTION_PLACEHOLDER}
+_MOTION_OPPOSITES = (("w", "s"), ("a", "d"), ("q", "e"))
+
+
+def _motion_detail(code: str) -> dict[str, Any]:
+    keys = [ch for ch in code if ch != MOTION_PLACEHOLDER]
+    rotate = [MOTION_KEYS[ch][1] for ch in keys if MOTION_KEYS[ch][0] == "rotate"]
+    return {
+        "code": code,
+        "moved": bool(keys),
+        "translate": [MOTION_KEYS[ch][1] for ch in keys if MOTION_KEYS[ch][0] == "translate"],
+        "rotate": rotate[0] if rotate else None,
+    }
+
+
+def parse_motion_labels(labels: list[str]) -> tuple[list[float] | None, list[str], str]:
+    """Split ``labels`` into (scores, motion codes, error) when they carry motion codes.
+
+    Returns (None, [], "") when no entry looks like a motion code, so the older free-text and
+    all-number labels behave exactly as before. A token made only of w/a/s/d/q/e/0 that contains a
+    letter, or is "00", but is not a valid code (wrong length, repeated or contradictory keys) is an
+    error rather than free text."""
+    lowered = [label.lower() for label in labels]
+    looks_like_motion = [
+        set(token) <= _MOTION_CHARS and (len(token) == 2 or any(ch != MOTION_PLACEHOLDER for ch in token))
+        for token in lowered
+    ]
+    if not any(looks_like_motion):
+        return None, [], ""
+    first = looks_like_motion.index(True)
+    codes = lowered[first:]
+    if not all(looks_like_motion[first:]):
+        return None, [], "motion codes must come last, after the three scores"
+    for code in codes:
+        if len(code) != 2:
+            return None, [], f"motion code {code!r} must be exactly 2 characters (w a s d q e, 0 = placeholder)"
+        letters = [ch for ch in code if ch != MOTION_PLACEHOLDER]
+        if len(set(letters)) != len(letters):
+            return None, [], f"motion code {code!r} repeats a key"
+        if any(a in letters and b in letters for a, b in _MOTION_OPPOSITES):
+            return None, [], f"motion code {code!r} has opposite keys (w/s, a/d, q/e)"
+    if len(codes) != MOTION_CODE_COUNT:
+        return None, [], f"need {MOTION_CODE_COUNT} motion codes after the scores, got {len(codes)}"
+    prefix = _label_scores(labels[:first]) if first else None
+    if prefix is None or len(prefix) != MOTION_SCORE_COUNT:
+        return None, [], f"need {MOTION_SCORE_COUNT} numeric scores before the motion codes, e.g. 2.0,3.0,5.0,wq,as"
+    return prefix, codes, ""
+
+
 def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
     """Validate an annotation request (2026-11-06: no giver; one click per episode).
 
@@ -3274,12 +3338,22 @@ def collection_annotation_record(body: dict) -> tuple[dict[str, Any], str]:
         "success": {"success": True, "failure": False, "invalid": None}[outcome],
     }
     if labels:
+        motion_scores, motions, motion_error = parse_motion_labels(labels)
+        if motion_error:
+            return {}, motion_error
+        if motions:
+            labels = labels[:MOTION_SCORE_COUNT] + motions  # codes are stored in lower case
         record["labels"] = labels
         if labels_text:
             record["labels_text"] = labels_text  # exactly what was typed
-        scores = _label_scores(labels)
-        if scores is not None:
-            record["scores"] = scores
+        if motion_scores is not None:
+            record["scores"] = motion_scores
+            record["motions"] = motions
+            record["motions_detail"] = [_motion_detail(code) for code in motions]
+        else:
+            scores = _label_scores(labels)
+            if scores is not None:
+                record["scores"] = scores
     note = str(body.get("note", "") or "").strip()
     if note:
         record["note"] = note
