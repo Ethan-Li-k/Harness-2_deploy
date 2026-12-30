@@ -1,0 +1,73 @@
+{
+  "task_id": "plug_in_charger",
+  "robodojo_category": "real_robot",
+  "scoring": {
+    "kind": "binary",
+    "judge": "human"
+  },
+  "native_horizon_steps": null,
+  "native_instruction": "Plug the charger into the power strip.",
+  "public_instruction": "Plug the charger into the power strip. Align it with the socket and leave it fully seated rather than tilted at the opening. Then reset the robot arm.",
+  "public_task": {
+    "task_id": "plug_in_charger",
+    "task_spec_version": "real_arx_x5_v1",
+    "native_instruction": "Plug the charger into the power strip. Align it with the socket and leave it fully seated rather than tilted at the opening. Then reset the robot arm.",
+    "robot_and_action_contract": {
+      "model": "<system model>",
+      "effort": "<system effort>",
+      "action_submission_limit": null,
+      "all_tools_limit": null,
+      "action_steps": [
+        1,
+        5
+      ],
+      "physics_backend": "real hardware (ARX X5 2023, two arms)",
+      "rgb": {
+        "cameras": 3,
+        "width": 640,
+        "height": 480,
+        "depth": null
+      },
+      "episode_wall_timeout_s": 1500
+    },
+    "episode_budgets": {
+      "native_horizon_steps": null,
+      "action_submissions": null,
+      "tool_calls": null,
+      "steps_per_action": [
+        1,
+        5
+      ],
+      "effective_model_time_limit_s": 4200,
+      "limit_source": "No action or step limit on the real robot; the episode ends at human-judged success, emergency stop, the reasoning limit, or when the agent ends its turn; physical round wall-clock budget 1500 s, including tool and motion time, cumulative across pause/resume",
+      "physical_wall_time_limit_s": 1500
+    },
+    "completion_note": "For instructions requiring an arm reset, return both arms to the episode starting pose before declaring completion. The automatic return home after grading does not count."
+  },
+  "operator": {
+    "scene": "插头和固定好的插排摆好",
+    "success": "插头对准插孔并完全插入而非歪斜停在孔口，且机械臂已复位",
+    "checklist": [
+      "插排已断开所有电源，插排固定牢靠"
+    ]
+  },
+  "source_task": {
+    "task_id": "plug_in_charger",
+    "scoring": {
+      "kind": "binary",
+      "tiers_pct": [
+        100
+      ]
+    },
+    "note": "Adapted to real hardware with human binary grading; not the simulator grader or native step budget."
+  },
+  "real_safety": {
+    "round_wall_limit_s": 1500,
+    "cooldown_s": 300,
+    "sample_period_s": 1.0,
+    "feedback_max_age_s": 2.0,
+    "warn_c": 65.0,
+    "stop_c": 70.0,
+    "resume_c": 45.0
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "task_id": "cover_blocks",
+  "robodojo_category": "real_robot",
+  "scoring": {
+    "kind": "binary",
+    "judge": "human"
+  },
+  "native_horizon_steps": null,
+  "native_instruction": "Cover the blocks from left to right, remember their colors, then uncover them in the order: red, green, and blue.",
+  "public_instruction": "Cover the blocks from left to right, remember their colors, then uncover them in the order: red, green, and blue. Leave all cups upside down after each covering or uncovering step, and avoid shifting the blocks from their original positions. Finally, reset the robot arm.",
+  "public_task": {
+    "task_id": "cover_blocks",
+    "task_spec_version": "real_arx_x5_v1",
+    "native_instruction": "Cover the blocks from left to right, remember their colors, then uncover them in the order: red, green, and blue. Leave all cups upside down after each covering or uncovering step, and avoid shifting the blocks from their original positions. Finally, reset the robot arm.",
+    "robot_and_action_contract": {
+      "model": "<system model>",
+      "effort": "<system effort>",
+      "action_submission_limit": null,
+      "all_tools_limit": null,
+      "action_steps": [
+        1,
+        5
+      ],
+      "physics_backend": "real hardware (ARX X5 2023, two arms)",
+      "rgb": {
+        "cameras": 3,
+        "width": 640,
+        "height": 480,
+        "depth": null
+      }
+    },
+    "episode_budgets": {
+      "native_horizon_steps": null,
+      "action_submissions": null,
+      "tool_calls": null,
+      "steps_per_action": [
+        1,
+        5
+      ],
+      "effective_model_time_limit_s": 4200,
+      "limit_source": "No action or step limit on the real robot; the episode ends at human-judged success, emergency stop, the reasoning limit, or when the agent ends its turn"
+    },
+    "completion_note": "For instructions requiring an arm reset, return both arms to the episode starting pose before declaring completion. The automatic return home after grading does not count."
+  },
+  "operator": {
+    "scene": "红、绿、蓝积木和不透明杯按任务布局摆好",
+    "success": "已从左到右盖住积木，再按红、绿、蓝顺序揭开；杯子保持倒扣、积木未移位，且机械臂已复位",
+    "checklist": [
+      "不透明杯能罩住积木，颜色和左右顺序已核对"
+    ]
+  },
+  "source_task": {
+    "task_id": "cover_blocks",
+    "scoring": {
+      "kind": "graded",
+      "tiers_pct": [
+        0,
+        0,
+        5,
+        15,
+        30,
+        100
+      ]
+    },
+    "note": "Adapted to real hardware with human binary grading; not the simulator grader or native step budget."
+  }
+}

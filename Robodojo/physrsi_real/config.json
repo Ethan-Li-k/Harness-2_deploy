@@ -1,0 +1,24 @@
+{
+ "_说明": "真机工位配置。左臂 can1 / 右臂 can3 按 USB2CAN 序列号固定; 共享环境系原点为两基座连线中点(两基座各距中点 0.3 m, 2026-10-30 用户确认), x 前(朝烤面包机和吐司) y 左 z 上。base_yaw_deg 为基座系 x 轴相对环境系的偏航角(绕 z): 2026-10-30 用户确认实物上 J1=±90° 才朝前, 所以左臂基座 x 指向环境 -y(yaw=-90°), 右臂基座 x 指向环境 +y(yaw=+90°)。tip_offset_m 为指尖到 link6 原点沿夹爪方向的距离, 2026-10-30 实测 13 cm (±0.5 cm)。table_z_m 为桌面在基座系下的高度, 2026-10-30 实测桌面比基座低 10 mm (±1 mm), 故为 -0.010。home_q_deg 为各臂的回零目标(软件零位, 不改电机编码器零点; FK/限位仍按原关节角): 2026-10-30 用户指定取当时的折叠姿态, 左臂 J1=+90°、右臂 J1=-90°。cameras.*.rotate_180: 相机倒装时设 true, 取图后转 180° 转正; 2026-11-02 用户反馈右腕相机(当时为 D405)受安装位置限制图像倒立; 2026-11-05 腕部换为左 D435 261922074923、右 D435i 243522074886, 两者图像均正立, 不再旋转。",
+ "arms": {
+  "left": {"can_port": "can1", "base_xyz_m": [0.0, 0.3, 0.0], "base_yaw_deg": -90.0, "home_q_deg": [90.0, 0.2, 0.5, -3.2, 0.9, -1.1]},
+  "right": {"can_port": "can3", "base_xyz_m": [0.0, -0.3, 0.0], "base_yaw_deg": 90.0, "home_q_deg": [-90.0, 0.3, 0.3, -5.4, -1.5, -4.1]}
+ },
+ "cameras": {
+  "cam_high": {"kind": "orbbec", "serial": "CP28563000VV"},
+  "cam_left_wrist": {"kind": "realsense", "serial": "261922074923"},
+  "cam_right_wrist": {"kind": "realsense", "serial": "243522074886"}
+ },
+ "gripper": {"open": 4.0, "closed": 0.0},
+ "safety": {
+  "table_z_m": -0.010,
+  "table_clearance_m": 0.010,
+  "tip_offset_m": 0.13,
+  "joint_margin_deg": 5.0,
+  "min_arm_distance_m": 0.10
+ },
+ "ready_q": {"left": [1.570796, 1.2, 1.0, -0.6, 0.0, 0.0], "right": [-1.570796, 1.2, 1.0, -0.6, 0.0, 0.0]},
+ "slow_move_min_s": 6.0,
+ "recording_fps": 2.0,
+ "runs_dir": "runs_real"
+}

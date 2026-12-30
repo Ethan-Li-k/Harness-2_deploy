@@ -1,0 +1,63 @@
+{
+  "task_id": "stack_blocks_by_language",
+  "robodojo_category": "real_robot",
+  "scoring": {
+    "kind": "binary",
+    "judge": "human"
+  },
+  "native_horizon_steps": null,
+  "native_instruction": "stack the blocks from bottom to top in the order of blue, yellow, and orange, then reset the robot arm.",
+  "public_instruction": "stack the blocks from bottom to top in the order of blue, yellow, and orange, then reset the robot arm.",
+  "public_task": {
+    "task_id": "stack_blocks_by_language",
+    "task_spec_version": "real_arx_x5_v1",
+    "native_instruction": "stack the blocks from bottom to top in the order of blue, yellow, and orange, then reset the robot arm.",
+    "robot_and_action_contract": {
+      "model": "<system model>",
+      "effort": "<system effort>",
+      "action_submission_limit": null,
+      "all_tools_limit": null,
+      "action_steps": [
+        1,
+        5
+      ],
+      "physics_backend": "real hardware (ARX X5 2023, two arms)",
+      "rgb": {
+        "cameras": 3,
+        "width": 640,
+        "height": 480,
+        "depth": null
+      }
+    },
+    "episode_budgets": {
+      "native_horizon_steps": null,
+      "action_submissions": null,
+      "tool_calls": null,
+      "steps_per_action": [
+        1,
+        5
+      ],
+      "effective_model_time_limit_s": 4200,
+      "limit_source": "No action or step limit on the real robot; the episode ends at human-judged success, emergency stop, the reasoning limit, or when the agent ends its turn"
+    },
+    "completion_note": "For instructions requiring an arm reset, return both arms to the episode starting pose before declaring completion. The automatic return home after grading does not count."
+  },
+  "operator": {
+    "scene": "蓝、黄、橙积木摆好",
+    "success": "积木自下而上按蓝、黄、橙堆叠，且机械臂已复位",
+    "checklist": [
+      "积木尺寸适合夹爪，堆叠区域稳定"
+    ]
+  },
+  "source_task": {
+    "task_id": "stack_blocks_by_language",
+    "scoring": {
+      "kind": "graded",
+      "tiers_pct": [
+        20,
+        100
+      ]
+    },
+    "note": "Adapted to real hardware with human binary grading; not the simulator grader or native step budget."
+  }
+}
