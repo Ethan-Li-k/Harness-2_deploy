@@ -5,7 +5,7 @@
 用法:
     conda activate arx5
     python scripts/rs_snapshot.py               # 所有相机, 每台 3 帧
-    python scripts/rs_snapshot.py -n 5 --serial 218622274805
+    python scripts/rs_snapshot.py -n 5 --serial 261922074923
 """
 import argparse
 import os

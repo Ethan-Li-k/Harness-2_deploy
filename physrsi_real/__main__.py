@@ -42,6 +42,7 @@ from .episode import RESUME_PROMPT, RealAgent, RealEpisode, RealToolHost, real_c
 from .hardware import GRIPPER_S, MAX_JOINT_VEL, Cameras, DualArm, FakeArm, FakeCameras, Keyboard
 from .kinematics import ARMS, DualKinematics
 from .recorder import Recorder
+from .safety import SafetySupervisor, SafetyTrip, validate_policy
 
 HERE = ROOT / 'physrsi_real'
 TASK_NAMES = ('toast_into_toaster', 'stack_blocks_by_language', 'cover_blocks', 'insert_key', 'plug_in_charger')
@@ -61,6 +62,8 @@ def load(task_name='toast_into_toaster'):
     cfg = json.loads((HERE / 'config.json').read_text())
     path = HERE / 'task.json' if task_name == 'toast_into_toaster' else HERE / 'tasks' / f'{task_name}.json'
     task = json.loads(path.read_text())
+    if task.get('real_safety'):
+        validate_policy(task['real_safety'])
     return cfg, task
 
 
@@ -108,6 +111,9 @@ def recover(robot, kin, cfg, kb, home, why):
     """异常 / Ctrl+C / 回零未完成后的复位: 先原地保持, 再由操作员选慢速回零或阻尼退出, 直到回零成功或选 x。
     期间屏蔽 Ctrl+C: 连按 Ctrl+C 不会跳过复位直接走 close() 的阻尼(非零位阻尼臂会下沉)。回零途中仍可空格急停。"""
     with no_interrupt():
+        if getattr(robot, 'unloaded', False):
+            print('机械臂已卸载，保持卸载退出。')
+            return
         robot.hold()
         while kb.ask(f'\n{why}, 臂已保持当前位置(复位期间 Ctrl+C 无效)。h = 慢速回零, x = 阻尼退出(先托住两臂)',
                      'hx') == 'h':
@@ -138,19 +144,41 @@ def restore_pose(robot, kin, cfg, kb, folder, pause):
 def run_round(system, task, kin, robot, cams, kb, contract, folder, condition='Context', k=0, chain=None,
               previous=None):
     """一轮, 流程同 physrsi_eval.loop.run_round, 只是没有仿真进程。
-    Context = K0 的一个 episode; Harness = chain 的一轮, 物理动作结束后在同一线程里修订 workspace(臂原地保持)。
+    Context = K0 的一个 episode; Harness = chain 的一轮, 物理动作结束后在同一线程里修订 workspace。
+    配置 real_safety 的任务在修订前记录结束位姿、回零卸载。
     folder 处于 paused 时是续跑: 接回 Codex 线程和 episode, 推理时间接着算, 只有这里之后才回到 running(之前出错仍可再续)。
     Codex 操控中 Ctrl+C: 臂原地保持, 操作员选原因。1 = 本轮 operator_timeout 判 0 分, 照常收尾返回; 2 = 存 pause.json 后
     把 KeyboardInterrupt 继续往外抛, 由 session 复位退出。此时 Codex 进程已随 Ctrl+C 退出, 所以修订要接回线程才能做。"""
     episode = RealEpisode(task, kin, robot, cams, kb, folder / 'client')
     workspace = folder / 'workspace' if condition == 'Harness' else None
     host = RealToolHost(task, episode, contract, condition, k, workspace=workspace, chain=chain)
+    safety = getattr(robot, 'safety', None)
+    if safety:
+        def park():
+            safety.end_round()
+            state = episode.snapshot()
+            state['eef'] = episode._current_eef({a: np.asarray(q) for a, q in state['q'].items()})
+            state['temperatures'] = safety.readings
+            write_json(folder / 'client/end_pose.json', state)
+            robot.rec.event('round_end_pose', **state)
+            # 真正的过热/反馈故障不得自动回零或自动撤力矩。
+            if safety.trip and safety.trip[0] != 'wall_time_limit':
+                raise SafetyTrip(*safety.trip)
+            safety.trip = None  # 只解除时长闩锁，以允许受监督的回零；温度监控仍运行。
+            kb.ask('\n已记录结束位姿。请取走夹爪中的物体、清空回零路径，手离开后按 y', 'y')
+            if not slow_move(robot, kin, cfg=safety.cfg, kb=kb, q_goal=home_q(safety.cfg), opening=1.0,
+                             label='本轮结束，回零卸载', joint_band=False):
+                raise RuntimeError('回零未完成，禁止卸载或开始修订')
+            robot.unload(home_q(safety.cfg))
+            safety.note_unloaded()
+        host.on_close = park
     prompt, tools = P.tool_specs(condition)
     meter = ReasoningMeter(P.REASONING_LIMIT_S)
     window = system['revision_window_s']
     pause = attempts.pause_state(folder)
-    agent = RealAgent(system, folder / 'agent')
+    agent = None
     try:
+        agent = RealAgent(system, folder / 'agent')
         if pause is None:
             agent.start_thread(tools)
         else:
@@ -163,6 +191,16 @@ def run_round(system, task, kin, robot, cams, kb, contract, folder, condition='C
         print(f'\n=== {folder.name}: Codex 开始(空格急停, g 判定完成, Ctrl+C 选择终止原因) ===', flush=True)
         try:
             status = agent.run_turn(prompt, host, meter, window)
+        except SafetyTrip as error:
+            thread_id = agent.thread_id
+            agent.close()
+            host.close(error.reason)
+            if error.reason != 'wall_time_limit':
+                raise
+            status = 'interrupted'
+            if condition == 'Harness':
+                agent = RealAgent(system, folder / 'agent')
+                agent.resume_thread(thread_id)
         except KeyboardInterrupt:
             if host.closed:  # 物理动作已关闭, Codex 在修订或收尾, 没有动作可续: 走 session 的中止流程
                 raise
@@ -190,11 +228,13 @@ def run_round(system, task, kin, robot, cams, kb, contract, folder, condition='C
             host.close('actor_completed')
         write_json(folder / 'agent' / 'reasoning-budget.json', meter.snapshot())
         if condition == 'Harness':
-            print(f'  {folder.name}: 物理动作已关闭, Codex 修订 workspace(最长 {window} s, 臂原地保持) ...', flush=True)
+            arm_state = '臂已回零卸载' if safety else '臂原地保持'
+            print(f'  {folder.name}: 物理动作已关闭, Codex 修订 workspace(最长 {window} s, {arm_state}) ...', flush=True)
             revise(agent, host, meter, window, k, previous, revised_in_turn, folder)
         return host.receipt
     finally:
-        agent.close()
+        if agent is not None:
+            agent.close()
 
 
 def run_k0(root, meta, repeats, prepare, play):
@@ -263,6 +303,8 @@ def session(args, cfg, kin, home, first, make, body):
     再让操作员复位场景、慢速去起始姿态(--start), 返回该目录; 续跑的尝试改为恢复到暂停时的现场(restore_pose)。"""
     _, task = load(getattr(args, 'task', 'toast_into_toaster'))
     operator = task['operator']
+    policy = task.get('real_safety')
+    state_path = ROOT / cfg['runs_dir'] / '.safety' / ('plug_in_charger-fake.json' if args.fake else 'plug_in_charger.json')
     with Keyboard() as kb:
         if not args.fake:
             for item in CHECKLIST + operator['checklist']:
@@ -272,8 +314,22 @@ def session(args, cfg, kin, home, first, make, body):
         pending = [(first, make(first))]
         rec = Recorder(pending[0][1] / 'recording', cams, cfg['recording_fps'])
         try:
+            if policy:
+                # 重启进程也不能跳过上一轮卸载后的五分钟冷却。连接 SDK 会使能，故先等待。
+                since = read_json(state_path, {}).get('unloaded_at')
+                while since is not None and time.time() < since + policy['cooldown_s']:
+                    remaining = since + policy['cooldown_s'] - time.time()
+                    print(f'连接前冷却：还需 {remaining:.0f} s', flush=True)
+                    time.sleep(min(30.0, remaining))
             robot = FakeArm(home, rec) if args.fake else DualArm(cfg, rec)
+            safety = None
             try:
+                if policy:
+                    safety = SafetySupervisor(robot, policy, state_path)
+                    safety.cfg = cfg
+                    # 构造函数仅进入阻尼；温度未冷却或读数无效时绝不开始位置控制。
+                    safety.ready_temperature()
+                    safety.__enter__()
                 q = robot.q()
                 if any(np.abs(q[a] - home[a]).max() > HOME_TOL for a in ARMS):
                     raise RuntimeError('连接时不在零位: ' + str({a: np.round(np.degrees(v), 1).tolist() for a, v in q.items()}))
@@ -288,12 +344,33 @@ def session(args, cfg, kin, home, first, make, body):
                     else:
                         folder = make(label)
                         rec.switch(folder / 'recording')
+                    if safety and robot.unloaded:
+                        safety.wait_cooldown()
+                        kb.ask('\n冷却完成。确认两臂仍在零位、周围安全，按 y 重新连接并检查温度', 'y')
+                        robot.reconnect()
+                        try:
+                            safety.ready_temperature()
+                            q = robot.q()
+                            if any(np.abs(q[a] - home[a]).max() > HOME_TOL for a in ARMS):
+                                raise SafetyTrip('home_position_changed', '卸载后姿态离开零位，禁止自动位置控制')
+                        except BaseException:
+                            # 重新连接处于阻尼，仍需显式 disable；失败不得进入位置保持。
+                            robot.disable_supported()
+                            raise
+                        robot.unloaded = False
+                        robot.move(q, dict(robot.opening), 3.0, kb, label='冷却后切位置保持')
                     pause = attempts.pause_state(folder)
                     if pause is not None:
+                        if safety:
+                            if 'wall_elapsed_s' not in pause:
+                                raise RuntimeError('旧暂停记录缺少实际用时，无法保证25分钟上限；请重启后选择作废重跑')
+                            safety.begin_round(pause['wall_elapsed_s'])
                         restore_pose(robot, kin, cfg, kb, folder, pause)
                     else:
                         kb.ask(f'\n[{folder.name}] 复位场景({operator["scene"]}; 夹爪里有物体请先接住)后按 y', 'y')
                         print(f'成功标准: {operator["success"]}。g = 确认全部完成。')
+                        if safety:
+                            safety.begin_round()
                         if args.start == 'home':  # 不去准备位, 留在零位只张开夹爪; Codex 自己用 EEF 动作展开
                             ok = slow_move(robot, kin, cfg, kb, home, 1.0, '张开夹爪并留在零位', joint_band=False)
                         else:
@@ -304,17 +381,36 @@ def session(args, cfg, kin, home, first, make, body):
                     return folder
 
                 body(prepare, robot, cams, kb)
-                if not slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False):
+                if not robot.unloaded and not slow_move(robot, kin, cfg, kb, home, 0.0, '评测结束, 回零(先取走夹爪里的东西)', joint_band=False):
                     recover(robot, kin, cfg, kb, home, '评测结束但未回零')
             except BaseException as e:
+                if safety:
+                    safety.end_round()
                 rec.event('abort', error=repr(e))
                 if isinstance(e, KeyboardInterrupt):
                     print('\n[Ctrl+C] 中止评测', flush=True)
                 else:
                     traceback.print_exc()
-                recover(robot, kin, cfg, kb, home, '已中止' if isinstance(e, KeyboardInterrupt) else '异常')
+                if isinstance(e, SafetyTrip):
+                    print(f'\n[安全保护] {e}。任务已停止；禁止自动带故障回零。', flush=True)
+                    if not robot.unloaded:
+                        with no_interrupt():
+                            kb.ask('请托住/支撑两臂并接住夹持物，确认不会坠落后按 y 卸载；情况紧急请直接关闭电源', 'y')
+                            robot.disable_supported()
+                    if safety and e.reason != 'unload_failed':
+                        safety.note_unloaded()
+                else:
+                    recover(robot, kin, cfg, kb, home, '已中止' if isinstance(e, KeyboardInterrupt) else '异常')
+                    if safety and not robot.unloaded:
+                        q = robot.q()
+                        if any(np.abs(q[a] - home[a]).max() > np.radians(3) for a in ARMS):
+                            kb.ask('请支撑两臂、接住夹持物，确认安全后按 y 卸载退出', 'y')
+                        robot.disable_supported()
+                        safety.note_unloaded()
                 raise
             finally:
+                if safety and safety.previous_handler is not None:
+                    safety.__exit__()
                 robot.close()
         finally:
             rec.close()  # 先停后台取图, 再关相机

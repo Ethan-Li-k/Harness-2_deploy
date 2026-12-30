@@ -85,6 +85,9 @@ class DualArm:
 
     def __init__(self, cfg, rec=None):
         self.rec = rec or NullRecorder()
+        self._command_lock = threading.RLock()
+        self._cfg = cfg
+        self.unloaded = False
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
         from arx_readonly_check import ARM_TYPE, SingleArm
         self.gripper_open = cfg['gripper']['open']
@@ -113,21 +116,98 @@ class DualArm:
             self.rec.event('sample_failed', error=repr(error), **fields)
 
     def check_health(self):
+        if getattr(self, 'safety', None):
+            self.safety.check()
         for arm, a in self.arms.items():
             st = a.get_status()
             if st.get('fault') or st.get('offline') or st.get('overlimit') or st.get('gripper_offline'):
                 raise RuntimeError(f'{arm} 臂 SDK 报告异常: {st}')
 
+    def temperatures(self):
+        """只读 SDK 缓存，不发送 CAN 指令。Feedback.ts 为 time.time() 时钟。"""
+        readings = {}
+        with getattr(self, '_command_lock', threading.RLock()):
+            for arm, a in self.arms.items():
+                rows = []
+                motors = list(a._ctrl.motors)
+                if len(motors) != 6 or a._ctrl.gripper is None:
+                    raise RuntimeError(f'{arm}: SDK 必须提供六个关节电机和独立夹爪反馈')
+                for motor in motors + [a._ctrl.gripper]:
+                    fb = motor.feedback
+                    rows.append(dict(motor_id=int(fb.motor_id), temperature_c=float(fb.temperature),
+                                     rotor_c=float(fb.temp_rotor), timestamp=float(fb.ts), error=int(fb.error),
+                                     error_name=motor.decode_error(fb.error) if fb.error else ''))
+                readings[arm] = rows
+        return readings
+
+    def protect(self, reason):
+        # 不在非零位自动撤力矩，避免双臂坠落。SDK 故障时也不尝试覆盖其保护模式。
+        if not self.unloaded and reason != 'motor_fault':
+            with self._command_lock:
+                self.hold()
+
+    def unload(self, home):
+        q = self.q()
+        if any(np.abs(q[a] - home[a]).max() > np.radians(3) for a in ARMS):
+            raise RuntimeError('未到零位，拒绝自动卸载；请先托住机械臂并人工处理')
+        self.disable_supported()
+
+    def disable_supported(self):
+        """仅在零位，或操作员已明确确认托住两臂后调用。"""
+        with self._command_lock:
+            failures = []
+            for name, a in self.arms.items():
+                try:
+                    if not a.disable():
+                        failures.append(name)
+                    # disable() 仅切换 IDLE；停止控制线程，防止残留位置包重新加载电机，
+                    # 再通过 SDK 的失能接口覆盖六个关节及独立夹爪。保留 CAN 接收以读取最后反馈。
+                    a._ctrl.stop()
+                    a._ctrl._disable_all()
+                except Exception as error:
+                    failures.append(f'{name}: {error}')
+            if failures:
+                self.unloaded = True  # 禁止后续运动和 close() 重新切阻尼；不代表确认卸载成功。
+                from .safety import SafetyTrip
+                raise SafetyTrip('unload_failed', f'卸载失败，请关闭电源: {failures}')
+            self.unloaded = True
+            self.rec.event('unloaded')
+
+    def reconnect(self):
+        """冷却后在零位重新连接，让 SDK 建立新鲜反馈；此时仅为阻尼状态。"""
+        if not self.unloaded:
+            return
+        from arx_readonly_check import ARM_TYPE, SingleArm
+        with self._command_lock:
+            for a in self.arms.values():
+                a.close()
+            self.arms = {}
+            try:
+                for arm in ARMS:
+                    self.arms[arm] = SingleArm({'can_port': self._cfg['arms'][arm]['can_port'], 'type': ARM_TYPE})
+            except BaseException:
+                for a in self.arms.values():
+                    a.disable()
+                    a._ctrl.stop()
+                    a._ctrl._disable_all()
+                raise
+            self.opening = {a: 0.0 for a in ARMS}
+            # 由调用方先验证温度和零位，再切到位置保持。
+
     def move(self, q_tgt, opening, duration, kb, label=''):
         """两臂同时运动 duration 秒; 期间轮询急停和健康状态, 并记录实测轨迹。返回 'done' 或 'estop'。"""
         self.rec.event('move_start', label=label, q_target=q_tgt, opening=opening, duration_s=duration)
-        for arm, a in self.arms.items():
-            if not a.set_joint_positions(np.asarray(q_tgt[arm], float), duration=duration):
-                self.hold()
-                raise RuntimeError(f'{arm} 臂 SDK 拒绝了关节目标')
-            if opening[arm] != self.opening[arm]:
-                a.set_gripper_pos(self.gripper_open if opening[arm] else self.gripper_closed, duration=GRIPPER_S)
-                self.opening[arm] = opening[arm]
+        with getattr(self, '_command_lock', threading.RLock()):
+            self.check_health()
+            if getattr(self, 'unloaded', False):
+                raise RuntimeError('机械臂已卸载，拒绝运动')
+            for arm, a in self.arms.items():
+                if not a.set_joint_positions(np.asarray(q_tgt[arm], float), duration=duration):
+                    self.hold()
+                    raise RuntimeError(f'{arm} 臂 SDK 拒绝了关节目标')
+                if opening[arm] != self.opening[arm]:
+                    a.set_gripper_pos(self.gripper_open if opening[arm] else self.gripper_closed, duration=GRIPPER_S)
+                    self.opening[arm] = opening[arm]
         t_end = time.time() + duration
         while time.time() < t_end:
             if kb.estop.is_set():
@@ -144,6 +224,8 @@ class DualArm:
 
     def hold(self):
         """把目标拉回当前位置并保持(位置模式, 不是阻尼, 臂不会下沉)。"""
+        if getattr(self, 'unloaded', False):
+            return
         q = self.q()
         self.rec.event('hold', q=q)
         for arm, a in self.arms.items():
@@ -153,7 +235,8 @@ class DualArm:
     def close(self):
         self.rec.event('damp')
         for a in self.arms.values():
-            a.damp(2.0)
+            if not getattr(self, 'unloaded', False):
+                a.damp(2.0)
             a.close()
 
 
@@ -245,6 +328,26 @@ class FakeArm:
         self.opening = {arm: 0.0 for arm in ARMS}
         self.log = []
         self.rec = rec or NullRecorder()
+        self.unloaded = False
+
+    def temperatures(self):
+        return {a: [dict(temperature_c=25.0, rotor_c=25.0, timestamp=time.time(), error=0)
+                    for _ in range(7)] for a in ARMS}
+
+    def protect(self, reason):
+        self.hold()
+
+    def unload(self, home):
+        if any(np.abs(self._q[a] - home[a]).max() > np.radians(3) for a in ARMS):
+            raise RuntimeError('fake arm not home')
+        self.disable_supported()
+
+    def disable_supported(self):
+        self.unloaded = True
+        self.rec.event('unloaded')
+
+    def reconnect(self):
+        pass
 
     def q(self):
         return {a: v.copy() for a, v in self._q.items()}
@@ -253,6 +356,10 @@ class FakeArm:
         pass
 
     def move(self, q_tgt, opening, duration, kb, label=''):
+        if getattr(self, 'safety', None):
+            self.safety.check()
+        if self.unloaded:
+            raise RuntimeError('fake arm unloaded')
         self.log.append(duration)
         self.rec.event('move_start', label=label, q_target=q_tgt, opening=opening, duration_s=duration)
         if kb.estop.is_set():

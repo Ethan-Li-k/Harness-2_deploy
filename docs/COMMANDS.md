@@ -50,7 +50,7 @@ python scripts/arx_keyboard_teleop.py --port can1
 ```bash
 conda activate arx5
 python scripts/rs_snapshot.py                          # 所有相机各存 3 帧 + overview.png
-python scripts/rs_snapshot.py -n 5 --serial 218622274805
+python scripts/rs_snapshot.py -n 5 --serial 261922074923
 ```
 
 输出在 `data/camera_snapshots/<时间戳>/`,每帧对应三个文件:`*_color.png`、`*_depth.png`(伪彩色,0~1 m)、`*_depth_raw.npy`(原始 z16)。
@@ -143,10 +143,38 @@ Codex 操控期间按 `Ctrl+C`(2026-11-02 起),臂先原地保持,然后按数�
 
 - 兼容本地参考仓库 `7d71057` 的 workspace 环境绑定和文件读取审计：新轮次清空旧场景绑定，暂停续跑保留本轮场景与 `reset.json` 的 episode ID；读取记录在 `client/workspace-reads.jsonl`，初始文件清单在尝试目录的 `workspace-loaded.json`。环境明确标为 `real`，不复用仿真标定。程序内首次 start 的场景绑定在程序退出后由宿主写入，避免修改运行中的只读 workspace。
 - 一条 chain 共用一个持久 workspace(`skills/ tools/ policy/ memory/`)。每轮流程:复位场景 → 一次真机尝试 → 判分 → Codex 在同一线程里修订 workspace 并写 `memory/improvements/K<k>.json` → 提交为 `snapshot/`,作为下一轮的起点。第一次判成功就停,最多跑 `--horizon` 轮(默认 17)。
-- 修订期间(最长为 system 的 `revision_window_s`,一般是 1800 s)臂原地保持,操作员不要离开。夹爪里如果有吐司,等下一轮复位时再取出。
+- 修订期间最长为 system 的 `revision_window_s`，一般为 1800 s。`plug_in_charger` 必须先记录结束位姿、回零卸载再开始修订；其它任务仍原地保持。操作员不要离开。
 - Harness 比 K0 多三个工具:`m1_files`(读写自己的 workspace)、`m1_program`(运行 workspace 里的 Python 程序,程序通过 stdio 调用 `robodojo_act`,每个动作同样经过安全校验和急停)、`m1_development`(读取本 chain 之前各轮的证据)。
 - **`m1_program` 只在 bwrap 沙箱里运行**(`physrsi_real/sandbox.py`):看不到 CAN 和网络,workspace 只读,看不到 `/home`,不继承宿主的环境变量,解释器为系统 `/usr/bin/python3`(3.8,带 numpy/PIL/cv2)。`chain` 启动时先做沙箱自检,不通过就退出,不会连接机械臂,也没有无沙箱的退路。上游的 `sandbox: auto` 在本机会退回无沙箱运行(bubblewrap 0.4.0 不支持 `--clearenv`,探测命令也没绑定 `/lib64`),所以不能用。
 - 输出在 `runs_real/<system>/toast_into_toaster/<chain>/<YYYYmmdd_HHMMSS>_K<kk>/`(`--start home` 时 chain 目录名为 `<chain>-home`)。目录结构同上;每轮尝试目录下另有 `workspace/`、`snapshot/`、`revision.json`。chain 目录下有 `curve.json`(每轮分数和 `attempt` 目录名)和 `summary.json`(`first_success_k`)。已提交的轮次在重跑时跳过;判过分但没提交的轮次标为 `void`,并另开目录重跑。Ctrl+C 选"其它原因"暂停的轮次选继续时沿用自己的 workspace。
+
+### 插头任务的时长、冷却与温度保护（K0 和 chain）
+
+配置位于 `physrsi_real/tasks/plug_in_charger.json` 的 `real_safety`，只对该任务生效，启动命令不变。
+
+- 单轮实际任务用时上限 **1500 s（25分钟）**。从确认场景、准备开始移动时计时，包括准备位/续跑恢复、模型初始化、模型思考、工具及动作耗时；暂停续跑累计已用时间。到时自动停止任务，记 `wall_time_limit`、0分。受监督的安全回零、冷却和策略修订单独计时，不承诺到时瞬间撤去力矩。旧暂停记录没有 `wall_elapsed_s` 时拒绝续跑，需要作废重跑。
+- 每轮判分后，先保存 `client/end_pose.json`（实测关节角、EEF 位姿、夹爪、温度、已用时间）。提示操作员取走夹持物并确认回零路径，再慢速回到软件零位，通过到位检查后卸载：SDK `disable()` 切 IDLE，`_ctrl.stop()` 停止控制线程，再由 `_ctrl._disable_all()` 向六个关节和独立夹爪发送失能。**回零取消、失败或卸载失败，均不能开始修订。**结束位姿只作证据保存，修订期间不恢复此姿态。
+- 零位卸载后开始至少 **300 s（5分钟）** 冷却；修订耗时计入冷却。计时保存在 `runs_real/.safety/plug_in_charger.json`，重启进程也会等待剩余冷却时间（假臂使用独立的 `-fake.json`）。下一轮先确认零位，再以 SDK 阻尼模式重新连接、获得新鲜温度反馈，全部电机降到 **45°C及以下**后才能切到位置保持；未冷却到位则保持卸载并退出，继续冷却后重启。
+- 每秒采集两臂 **J1～J6及夹爪 G** 的温度，任务终端不刷温度；另开终端运行下面的只读显示脚本。**65°C预警，70°C触发保护**；任意电机故障、缺失/异常温度或超过2秒的过期反馈也触发保护。监测独立于模型工具调用及显示脚本，模型思考、运动和等待输入期间均有效。SDK 的温度值取自 `_ctrl.motors[*].feedback` 和独立的 `_ctrl.gripper.feedback`，未使用猜测的 CAN 报文协议。
+- 过热自动停止任务并锁止后续动作，保存结束证据，禁止带故障自动回零。**非零位不能自动撤力矩以免坠落**：程序要求操作员支撑两臂、接住夹持物，确认后卸载并退出；紧急情况直接关闭电源。故障处理完成前不开始修订或下一轮。
+- 温度读数和保护事件写入本次尝试的 `recording/arm.jsonl`，事件名包括 `temperature`、`safety_trip`、`round_end_pose`、`unloaded`、`cooldown_start`。每秒原子更新 `runs_real/.safety/plug_in_charger-temperature.json`（假臂为 `plug_in_charger-fake-temperature.json`），供独立显示脚本读取。电机卸载后可能不再发送反馈，显示脚本会标注“旧值”；数据流中断或任务结束则标为历史读数。旧值不能用于允许下一轮开始。显示脚本或快照写入失败不关闭温度保护。
+- 阈值 65/70/45°C 是操作员指定的软件保护参数，不是厂商额定值。已用假臂、缓存反馈和假模型验证；真实电机温度通道、卸载状态和冷却表现仍需现场核对，不可视为已完成硬件验收。
+
+```bash
+python -m unittest physrsi_real.test_safety -v  # 假臂/假模型，不连接硬件
+python -m physrsi_real chain --system gpt-6-astra --task plug_in_charger --chain c1
+```
+
+在另一个终端（可以先于任务启动）执行：
+
+```bash
+cd /home/franka/Robodojo
+python3 scripts/watch_motor_temperature.py          # 默认每秒刷新，仅标准库，无需连接 SDK
+# python3 scripts/watch_motor_temperature.py --fake # 查看假臂演练
+# python3 scripts/watch_motor_temperature.py --once # 只打印一帧
+```
+
+该脚本只读取任务进程发布的 JSON，不连接机械臂、不占用 CAN；显示两种温度、反馈年龄、预警/保护及卸载状态。关闭显示终端不影响任务或保护。代码更新后需重启任务进程，运行中的旧进程不会自动停止刷温度或开始发布快照。
 
 ## 开机流程
 

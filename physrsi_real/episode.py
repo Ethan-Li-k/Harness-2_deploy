@@ -89,6 +89,8 @@ class RealEpisode:
         if self.episode_id is None:
             self.episode_id = uuid.uuid4().hex
             self.reset = dict(episode_id=self.episode_id, q=_lists(self.robot.q()))
+            if self.task.get('real_safety'):
+                self.reset['real_safety'] = self.task['real_safety']
             write_json(self.client / 'reset.json', self.reset)
             self.robot.rec.event('episode_start', episode_id=self.episode_id, client=str(self.client))
         else:
@@ -97,8 +99,11 @@ class RealEpisode:
 
     def snapshot(self):
         """暂停时存进 pause.json 的状态; history 和 notes 本来就在 client/ 里。"""
-        return dict(episode_id=self.episode_id, decisions=len(self.history), q=_lists(self.robot.q()),
-                    opening=dict(self.robot.opening))
+        state = dict(episode_id=self.episode_id, decisions=len(self.history), q=_lists(self.robot.q()),
+                     opening=dict(self.robot.opening))
+        if getattr(self.robot, 'safety', None):
+            state['wall_elapsed_s'] = self.robot.safety.elapsed
+        return state
 
     def resume(self, state):
         """接回暂停的 episode, 臂此时已回到暂停时的位姿。started 留 False: Codex 调一次 robodojo_start 才拿到新观测,
@@ -199,7 +204,8 @@ class RealEpisode:
             else:
                 if reason == 'native_terminal':
                     success = True
-                elif reason in ('operator_stop', 'operator_timeout'):
+                elif reason in ('operator_stop', 'operator_timeout', 'wall_time_limit', 'thermal_protection',
+                                'temperature_feedback_lost', 'motor_fault'):
                     success = False
                 else:
                     criterion = self.task['operator']['success']
@@ -224,6 +230,7 @@ class RealToolHost(ToolHost):
     def __init__(self, task, episode, contract, condition='Context', k=0, workspace=None, chain=None):
         super().__init__(condition, task, episode, k, workspace=workspace, chain=chain)
         self.real_contract = contract
+        self.on_close = None
         if self.workspace is not None:
             from physrsi_eval.workspace import initialize_environment, file_hashes
             scene = self.workspace / 'memory/environment/scene.json'
@@ -236,6 +243,16 @@ class RealToolHost(ToolHost):
             if not loaded.exists():
                 write_json(loaded, dict(condition=condition, k=k, backend='real',
                                         status='available_not_yet_read', files=file_hashes(self.workspace)))
+
+    def close(self, reason):
+        was_closed = self.closed
+        receipt = super().close(reason)
+        if not was_closed and self.on_close is not None:
+            self.on_close()
+            # 修订时间从安全回零卸载完成后开始计算。
+            import time
+            self.closed_at = time.monotonic()
+        return receipt
 
     def start(self, args):
         if not self.program_active:
@@ -328,7 +345,8 @@ def real_contract(task, cfg):
                     table_z_m=s['table_z_m'], fingertip_offset_m=s['tip_offset_m'],
                     min_distance_between_arms_m=s['min_arm_distance_m']),
                 cameras=dict(names=list(CAMERAS), image='RGB only, 640x480, no depth'),
-                action_submissions=None, tool_calls=None, wall_timeout_s=None, native_horizon=None,
+                action_submissions=None, tool_calls=None,
+                wall_timeout_s=task.get('real_safety', {}).get('round_wall_limit_s'), native_horizon=None,
                 task_definition=task['public_task'], effective_reasoning_limit_seconds=P.REASONING_LIMIT_S,
                 reset='one per assigned ticket; no retry',
                 terminal='physical actions close when the human judge confirms success, at an operator emergency '
