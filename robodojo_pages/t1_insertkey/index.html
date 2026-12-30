@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InsertKey T1 推荐摆放</title>
+<link rel="stylesheet" href="../placement/placement.css">
+<style>
+  .rank { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .rank th, .rank td { padding: 3px 6px; border-bottom: 1px solid #ddd3; text-align: left; white-space: nowrap; }
+  .rank tr.row { cursor: pointer; }
+  .rank tr.row:hover { background: #8882; }
+  .rank tr.cur { background: #3b9bff33; }
+  .tag { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 12px; }
+  .t1 { background: #2e9d4e33; color: #2e9d4e; } .t2 { background: #d9a10033; color: #b08400; } .t3 { background: #d6454533; color: #d64545; }
+  .test { background: #3b9bff33; color: #2a7ad0; } .train { background: #8883; }
+  .scroll { max-height: 420px; overflow: auto; }
+  .cmd { font-family: ui-monospace, Consolas, monospace; background: #8882; padding: 2px 6px; border-radius: 4px; user-select: all; }
+  .warnbox { border-left: 4px solid #d9a100; padding: 6px 10px; background: #d9a10014; margin: 10px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>InsertKey T1 推荐摆放（零样本：仿真 pi05 学生 + 仿真数据 KPNet）</h1>
+  <p class="lead">从 RoboDojo 官方 165 个评测布局里，按 <b>T1 实际会走的流程</b>挑出在真机上最可能做成的：
+  仿真学生在该布局成功 → 递出手能抓到钥匙 → 仿真 A2.5 交接位在真机限位内 → 接收手的预插入 / 落座位姿够得到、顺时针能转 ≥ 35°（真机 j6 只有 ±120°）、
+  预插入时锁孔在真机腕部画面里 → 锁偏 ±1 cm / 转 ±10° 时以上仍成立。全部用真机 FK、关节限位（含执行余量）和标定 v3.1 离线算出，不动臂。
+  坐标是工位系：原点在两基座中点、基座高度，x 向前，y 向左，单位 cm。win/claude/c6f804ba · 2026-11-15 · 总线 T040。</p>
+
+  <div class="warnbox"><b>结论：T1 先用右手递出（钥匙在右、锁在左，左手接收插锁）。</b>
+  右手递出 78 个布局在真机上全部够得到，其中 47 个转动余量 ≥ 35° 且对摆放误差稳（下面的"推荐"）。
+  左手递出（真机示教的方向）按仿真流程：87 个里 40 个右臂够不到落座位姿（右腕 j4 卡 −90° 限位，和 T033 遇到的一样），够得到的转动余量也都 &lt; 35°，没有一个进"推荐"。</div>
+
+  <div class="controls">
+    <b>显示：</b>
+    <label><input type="radio" name="filter" value="rec" checked> 推荐（右手递出，A 档 47 个）</label>
+    <label><input type="radio" name="filter" value="right"> 右手递出全部 78</label>
+    <label><input type="radio" name="filter" value="left"> 左手递出全部 87（不推荐）</label>
+    <label style="margin-left:14px"><input type="checkbox" id="testonly"> 只看测试集（正式测 T1 用；训练集留给 T2）</label>
+  </div>
+  <div class="muted" id="counts"></div>
+
+  <h2>1. 推荐范围和布局列表</h2>
+  <div class="grid2">
+    <div>
+      <svg id="topview" role="img" aria-label="InsertKey T1 俯视坐标图"></svg>
+      <div class="legend">
+        <span><span class="sw key"></span>钥匙</span><span><span class="sw lock"></span>锁</span>
+        <span>实线框 = 推荐布局的范围（p5–p95）</span><span>虚线框 = 仿真采样框</span>
+        <span>实心点 = A 档（推荐）；灰点 = B 档；空心红圈 = C 档（不建议）</span><span>点圆点 / 表格行 = 设为目标</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>推荐范围（照着摆）</h3>
+      <div id="ranges"></div>
+      <h3 style="margin-top:12px">布局（按推荐程度排序）</h3>
+      <div class="scroll"><table class="rank" id="ranktab"></table></div>
+      <p class="muted">档位：A = 全部条件满足且对 ±1 cm / ±10° 稳；B = 主要条件满足但转动余量不足 35°（A4 要换握）或对摆放误差敏感；C = 仿真失败、抓不到、够不到落座位姿或锁孔不在腕部画面里。
+      转 = 落座时还能顺时针转的角度；稳 = 锁偏 ±1 cm / 转 ±10° 的 8 种情况里转动余量仍 ≥ 35° 的比例。</p>
+    </div>
+  </div>
+
+  <h2>2. 摆放引导（头部相机实时叠加）</h2>
+  <div class="controls">
+    <label>布局 <select id="layoutsel"></select></label>
+    <button id="rand" type="button">随机抽一个（当前列表里非 C 档）</button>
+    <label><input type="checkbox" id="showregions" checked> 画面上显示范围框</label>
+    <label><input type="checkbox" id="shim"> 桌面已垫高 1 cm（和仿真同高）</label>
+  </div>
+  <div class="manual">
+    <span id="in_key"><b style="color:var(--key)">钥匙</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"> 朝向 <input class="iyaw" type="number" step="1"></span>
+    <span id="in_lock"><b style="color:var(--lock)">锁</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"> 朝向 <input class="iyaw" type="number" step="1"></span>
+    <button id="manual" type="button">按输入的坐标显示</button>
+  </div>
+  <div class="grid2">
+    <div>
+      <div class="camwrap"><img id="camimg" alt="头部相机实时画面"><svg id="camsvg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg></div>
+      <div class="status" id="camstatus">正在连接头部画面…</div>
+    </div>
+    <div class="card">
+      <h3>当前目标：<span id="targetid"></span></h3>
+      <div id="targetinfo"></div>
+      <h3 style="margin-top:14px">怎么用</h3>
+      <ol>
+        <li>在表格或俯视图里选一个布局（建议先从排在最前、标"测试集"的开始）。</li>
+        <li>按画面线框摆：<b style="color:#ff7a1a">橙色</b> = 钥匙（橙点 = 头部 / 柄），<b style="color:#3b9bff">蓝色</b> = 锁（白点 = 锁孔，短线指向槽端）。让实物底边和线框底边重合，再转到顶面也对上。</li>
+        <li>两个基座上各有一个红十字；<b>红十字没落在基座上，说明头部相机被碰过</b>，叠加不准。</li>
+        <li>摆好后在 franka 终端运行右侧给出的命令（会动臂，人站在急停旁）。先跑到 <code>a2</code>，再 <code>a3</code>、<code>carry</code>，最后全流程。</li>
+      </ol>
+      <p class="muted">头部画面来自 franka 上的只读查看器 <code>cam_view.py</code>（:8090），本页不连机械臂、不发任何指令。投影用标定 v3.1 的头部相机（11-11 调整后）。
+      正式 T1 测试（每档每任务 ≥ 30 局）只用测试集布局，顺序随机；推荐里测试集 15 个，每个跑 2 次即可凑满 30 局。</p>
+    </div>
+  </div>
+</div>
+<script src="../placement/layout_data.js"></script>
+<script src="t1_data.js"></script>
+<script src="../placement/placement.js"></script>
+<script>
+(function () {
+  const { cm, fmt } = window.PlacementUtil;
+  const T = window.T1_DATA, IK = window.LAYOUT_DATA.insertkey;
+  const TIER = { 1: "A", 2: "B", 3: "C" };
+  const testOnly = () => document.querySelector("#testonly").checked;
+  const pick = (f) => T.layouts.filter((L) => (f === "rec" ? L.tier === 1 : L.giver === f) && (!testOnly() || L.split === "test"));
+  const rng = (a) => `${cm(a[0])} – ${cm(a[1])}`;
+  const yrng = (a) => `${fmt(a[0] * 100)} – ${fmt(a[1] * 100)}`;
+  const wrap = (a) => ((a + 180) % 360 + 360) % 360 - 180;
+  const why = (L) => {
+    const w = [];
+    if (!L.sim_ok) w.push("仿真学生这个布局失败");
+    if (!L.grasp_ok) w.push("递出手抓钥匙的位姿够不到");
+    if (L.a25 > 25) w.push(`A2.5 交接位误差 ${L.a25} mm`);
+    if (!L.reach) w.push("接收手够不到预插入 / 落座位姿（腕部 j4 限位）");
+    else if (L.turn < 35) w.push(`落座后只能转 ${L.turn}°（< 35°，A4 要松手换握）`);
+    if (L.lockview < 3) w.push(`预插入时腕部画面只看到 ${L.lockview}/3 个锁点`);
+    if (L.reach && L.rob_reach < 1) w.push(`锁偏 1 cm / 转 10° 时 ${Math.round((1 - L.rob_reach) * 8)}/8 种情况够不到`);
+    return w;
+  };
+  function info(L) {
+    const w = why(L);
+    return `<p><span class="tag t${L.tier}">${TIER[L.tier]} 档</span> <span class="tag ${L.split}">${L.split === "test" ? "测试集" : "训练集"}</span>
+      ${L.giver === "right" ? "右手递出 → 左手插锁" : "左手递出 → 右手插锁"}</p>
+      <table><tr><td>仿真学生</td><td>${L.sim_ok ? "成功" : "失败"}</td></tr>
+      <tr><td>A2.5 交接位 IK 误差</td><td>${L.a25} mm（≤ 25 正常）</td></tr>
+      <tr><td>落座可达 / 顺时针余量</td><td>${L.reach ? "可达" : "不可达"} / ${L.turn}°</td></tr>
+      <tr><td>预插入时锁点在腕部画面</td><td>${L.lockview} / 3</td></tr>
+      <tr><td>±1 cm / ±10° 稳健</td><td>可达 ${Math.round(L.rob_reach * 100)}%，余量 ≥ 35° ${Math.round(L.rob_turn * 100)}%</td></tr></table>
+      ${w.length ? `<p class="muted">注意：${w.join("；")}。</p>` : ""}
+      <p>摆好后运行（会动臂）：<br><span class="cmd">bash robodojo/zs/ik_real.sh run ${L.id} a2</span><br>
+      全流程：<span class="cmd">bash robodojo/zs/ik_real.sh run ${L.id}</span></p>`;
+  }
+  let curList = [];
+  function table(f) {
+    curList = pick(f);
+    const h = [`<tr><th>#</th><th>布局</th><th>档</th><th>集</th><th>钥匙 x, y, 朝向</th><th>锁 x, y, 朝向</th><th>转</th><th>稳</th></tr>`];
+    curList.forEach((L, i) => h.push(`<tr class="row" data-i="${i}"><td>${i + 1}</td><td><b>${L.id}</b></td><td><span class="tag t${L.tier}">${TIER[L.tier]}</span></td>
+      <td><span class="tag ${L.split}">${L.split === "test" ? "测" : "训"}</span></td>
+      <td>${cm(L.key[0])}, ${fmt(L.key[1] * 100)}, ${fmt(L.key[2], 0)}°</td><td>${cm(L.lock[0])}, ${fmt(L.lock[1] * 100)}, ${fmt(L.lock[2], 0)}°</td>
+      <td>${L.turn}°</td><td>${Math.round(L.rob_turn * 100)}%</td></tr>`));
+    const tab = document.querySelector("#ranktab");
+    tab.innerHTML = h.join("");
+    tab.querySelectorAll("tr.row").forEach((tr) => tr.addEventListener("click", () => {
+      const s = document.querySelector("#layoutsel"); s.value = tr.dataset.i; s.dispatchEvent(new Event("change"));
+    }));
+  }
+  function mark(id) {
+    document.querySelectorAll("#ranktab tr.row").forEach((tr) => tr.classList.toggle("cur", curList[+tr.dataset.i] && curList[+tr.dataset.i].id === id));
+  }
+  new MutationObserver(() => mark(document.querySelector("#targetid").textContent)).observe(document.querySelector("#targetid"), { childList: true, characterData: true, subtree: true });
+  let filterNow = "rec";
+  window.PlacementPage({
+    defaultFilter: "rec",
+    objs: ["key", "lock"],
+    yawName: { key: "朝向", lock: "锁孔朝向" },
+    regions(f) {
+      filterNow = f;
+      const R = [];
+      const giver = f === "left" ? "left" : "right";
+      for (const obj of ["key", "lock"]) {
+        const s = (obj === "key") === (giver === "left") ? 1 : -1, sp = IK.spawn[obj];
+        R.push({ kind: "spawn", obj, x: sp.x, y: s > 0 ? sp.ay : [-sp.ay[1], -sp.ay[0]] });
+        if (giver === "right") { const c = T.core_rec[obj]; R.push({ kind: "core", obj, x: c.x, y: c.y, label: obj === "key" ? "推荐·钥匙" : "推荐·锁" }); }
+      }
+      return R;
+    },
+    layouts(f) {
+      table(f);
+      return curList.map((L) => ({ id: L.id, ok: L.tier === 1 ? true : L.tier === 3 ? false : null, objs: [["key", L.key], ["lock", L.lock]], info: info(L) }));
+    },
+    demoPts() { return []; },
+    counts(f) {
+      const n = (c) => T.layouts.filter(c).length;
+      return `当前列表 ${curList.length} 个 · 全部 165：A 档 ${n((L) => L.tier === 1)}（测试集 ${n((L) => L.tier === 1 && L.split === "test")}）· B 档 ${n((L) => L.tier === 2)} · C 档 ${n((L) => L.tier === 3)}`;
+    },
+    rangesHtml() {
+      const c = T.core_rec;
+      const yaw = (o) => `${fmt(o.yaw_med, 0)}° （${fmt(wrap(o.yaw[0]), 0)}° – ${fmt(wrap(o.yaw[1]), 0)}°）`;
+      return `<table><tr><th></th><th>x（前后）</th><th>y（左 + / 右 −）</th><th>朝向</th></tr>
+        <tr><td><span class="sw key"></span><b>钥匙</b>（右侧）</td><td>${rng(c.key.x)}</td><td>${yrng(c.key.y)}</td><td>${yaw(c.key)}</td></tr>
+        <tr><td><span class="sw lock"></span><b>锁</b>（左侧）</td><td>${rng(c.lock.x)}</td><td>${yrng(c.lock.y)}</td><td>${yaw(c.lock)}</td></tr></table>
+        <p class="muted">A 档 47 个布局的 p5–p95。锁孔朝向越接近 −65° ~ −70°（槽端朝右前方），落座后能转的角度越大（70–80°）；接近 −95° 时只剩 40°。
+        朝向：钥匙 = 长轴从根部指向柄；锁 = 锁孔指向槽端；俯视逆时针，0° = 正前方（x+），90° = 左（y+）。
+        位置是资产原点：钥匙 = 包围盒中心；锁 = 底面圆心（Ø100 × 55 mm）。</p>`;
+    },
+  });
+  document.querySelector("#testonly").addEventListener("change", () => {
+    const r = document.querySelector(`input[name=filter][value=${filterNow}]`); r.dispatchEvent(new Event("change"));
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InsertKey 摆放 demo_best</title>
+<style>
+:root { --bg: #f4f5f2; --paper: #ffffff; --ink: #1c2320; --muted: #5b6560; --rule: #d5dad6; --key: #c26a00; --lock: #1f6fb2; --ghost: #9aa3a0; --ok: #2c7a3f; --warn: #a33a1f; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg: #121614; --paper: #1a201d; --ink: #e4e9e6; --muted: #9aa49f; --rule: #2e3632; --key: #f0a03a; --lock: #5fb0f0; --ghost: #5d6763; --ok: #6cc486; --warn: #e88a6a; color-scheme: dark; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.65 "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 24px; margin: 0 0 4px; }
+.sub { color: var(--muted); margin: 0 0 18px; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+.card { background: var(--paper); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; }
+.card h2 { font-size: 17px; margin: 0 0 8px; }
+ol { padding-left: 20px; margin: 6px 0; }
+li { margin: 4px 0; }
+.k { color: var(--key); font-weight: 700; }
+.l { color: var(--lock); font-weight: 700; }
+.num { font-variant-numeric: tabular-nums; font-weight: 700; }
+code { background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+pre { background: rgba(127,127,127,.12); padding: 8px 10px; border-radius: 4px; overflow-x: auto; font-size: 13px; margin: 6px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+td, th { border-bottom: 1px solid var(--rule); padding: 5px 6px; text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+svg text { font-family: inherit; }
+.camwrap { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: 4px; overflow: hidden; }
+.camwrap img, .camwrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.status { font-size: 13px; margin-top: 6px; }
+.status.bad { color: var(--warn); } .status.ok { color: var(--ok); }
+.note { color: var(--muted); font-size: 13px; }
+label { font-size: 13px; color: var(--muted); margin-right: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>InsertKey 摆放：demo_best</h1>
+  <p class="sub">2026-11-15 · T033 · win/claude/bcd30546。钥匙和 demo_c 一样，锁往机器人方向挪近约 8 cm、槽口再往右转一点。运行：<code>bash robodojo/insertkey_real.sh demo_best</code></p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>怎么摆</h2>
+      <p class="note">量法：<b>x</b> = 从两个机械臂基座中心的连线往正前方量；左右从各自基座中心量（往桌子中线方向为"往里"）。允许误差约 ±1 cm、±10°，开局 KPNet 会实测锁孔。</p>
+      <ol>
+        <li>两臂在 HOME，桌面清空。</li>
+        <li><span class="k">钥匙</span>：平放；<b>圆柄朝机器人</b>，<b>钥匙尖朝正前方</b>（比正前方往右偏 4°，基本就是正前）。<br>
+          圆柄中心：左臂基座中心往前 <span class="num">30.1 cm</span>，往里 <span class="num">1.8 cm</span>（工位系 x = 30.1、y = +28.2）。<b>和前几局 demo_c 完全一样，不用动。</b></li>
+        <li><span class="l">锁</span>：圆柱立放；圆柱中心：右臂基座中心往前 <span class="num">25.0 cm</span>，往里 <span class="num">5.0 cm</span>（x = 25.0、y = −25.0）。<br>
+          锁孔在顶面中心，<b>细槽从锁孔往"正前方往右转 55°"的方向伸出</b>（比 45° 斜线再往右 10°）。</li>
+        <li>对照右边的实时画面：把实物对到线框上（<span class="l">蓝</span> = 锁的圆和槽的方向线，<span class="k">橙</span> = 钥匙的柄和尖）。灰色虚线是原来 demo_c 的锁位置。</li>
+        <li>运行（开局按 r 录制）：<pre>cd ~/arx-x5-teleop
+bash robodojo/ik_version.sh            # 当前应为 * t033b_h
+bash robodojo/insertkey_real.sh demo_best</pre></li>
+      </ol>
+    </div>
+    <div class="card">
+      <h2>为什么换这个位置</h2>
+      <table>
+        <tr><th></th><th>demo_c（原）</th><th>demo_best（新）</th></tr>
+        <tr><td>锁中心</td><td>x 32.8、y −26.2 cm</td><td><b>x 25.0、y −25.0 cm</b></td></tr>
+        <tr><td>槽向</td><td>−51.8°</td><td><b>−55°</b></td></tr>
+        <tr><td>插入时可达比例</td><td>70%</td><td><b>83%</b></td></tr>
+        <tr><td>±1 cm / ±10° 摆放误差下平均</td><td>68%</td><td><b>80%</b></td></tr>
+        <tr><td>插到底后顺时针还能转</td><td>55°</td><td>≥ 35°（需要 30°）</td></tr>
+      </table>
+      <p class="note">00:30 / 00:35 两局都停在 A4："A4 pose not reachable inside the joint limits"。卡住的是<b>右臂 J4（腕部俯仰，下限 −90°）</b>：执行余量后只能到 −87.5°，A4 要把钥匙扶正时需要 −88.8° ~ −90° 甚至超出。原因是真机钥匙比名义多伸出 25 mm、在手里还歪了 8–12°，扶正要把手腕再往下压。
+        "可达比例"是用真机运动学把 90 种情况（两种抓法 × 5 种在手里的倾斜 × 3 个插入深度 × 3 个朝向偏差）逐一求逆解的结果；锁离机器人越近，J4 越不用压到底。在 x 14–38 cm、y −38…−16 cm、槽向 −90…0° 里，x 24–26 cm 最好，但没有哪个位置能到 100%，剩下的失败都还是 J4。</p>
+    </div>
+  </div>
+
+  <div class="grid" style="margin-top:16px">
+    <div class="card">
+      <h2>俯视图（机器人在下方，单位 cm）</h2>
+      <svg id="top" viewBox="0 0 560 400" style="width:100%;height:auto"></svg>
+    </div>
+    <div class="card">
+      <h2>头部相机实时画面 + 目标线框</h2>
+      <div class="camwrap"><img id="cam" alt="头部相机实时画面"><svg id="camsvg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg></div>
+      <div id="camstatus" class="status">连接头部画面中…</div>
+      <div style="margin-top:6px"><label><input type="checkbox" id="ghost" checked> 显示原 demo_c 锁位置</label></div>
+      <p class="note">线框用标定 v3.1 的 cam_high 投影（桌面 z = −1 cm）。画面来自 franka 上只读的 <code>cam_view.py</code>（:8090），本页不连机械臂。若画面打不开：在 franka 上运行 <code>~/anaconda3/envs/eva-teleop/bin/python robodojo/cam_view.py --host 0.0.0.0</code>。</p>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  const DEG = Math.PI / 180, TZ = -0.01;
+  const KEY = { x: 0.3009, y: 0.2822, yaw: 176.0 };           // root (bow end) + heading root -> bow
+  const LOCK = { x: 0.25, y: -0.25, yaw: -55.0 };              // bottom centre + heading keyhole -> slot end
+  const LOCK_OLD = { x: 0.3277, y: -0.2623, yaw: -51.8 };
+  const CAMD = { K: [[368.2336, 0, 320.5533], [0, 368.2816, 241.076], [0, 0, 1]], dist: [-0.029997, 0.032028, -0.000529, 0.000102, -0.010869],
+    T: [[0.004306372346867742, -0.8816736779517552, 0.47183999487562966, 0.003970104736029045], [-0.9985326638854962, -0.029262294781820672, -0.045565746540970176, 0.0318215635938045],
+        [0.053981240361298095, -0.4709514239400131, -0.8805059806599438, 0.5956339053284143]] };
+  function project(P) {
+    const T = CAMD.T, K = CAMD.K, d = CAMD.dist;
+    const q = [P[0] - T[0][3], P[1] - T[1][3], P[2] - T[2][3]];
+    const X = T[0][0] * q[0] + T[1][0] * q[1] + T[2][0] * q[2], Y = T[0][1] * q[0] + T[1][1] * q[1] + T[2][1] * q[2], Z = T[0][2] * q[0] + T[1][2] * q[1] + T[2][2] * q[2];
+    if (Z < 0.02) return null;
+    const x = X / Z, y = Y / Z, r2 = x * x + y * y, rad = 1 + d[0] * r2 + d[1] * r2 * r2 + d[4] * r2 * r2 * r2;
+    const xd = x * rad + 2 * d[2] * x * y + d[3] * (r2 + 2 * x * x), yd = y * rad + d[2] * (r2 + 2 * y * y) + 2 * d[3] * x * y;
+    return [K[0][0] * xd + K[0][2], K[1][1] * yd + K[1][2]];
+  }
+  const frame = (o) => (lx, ly, lz) => { const h = o.yaw * DEG; return [o.x + lx * Math.cos(h) - ly * Math.sin(h), o.y + lx * Math.sin(h) + ly * Math.cos(h), TZ + lz]; };
+  const circ = (F, r, z, cx) => { const P = []; for (let i = 0; i <= 48; i++) P.push(F((cx || 0) + r * Math.cos(i / 48 * 2 * Math.PI), r * Math.sin(i / 48 * 2 * Math.PI), z)); return P; };
+  // models (station 3-D polylines): key = bow ring around the root + blade to the tip (5.3 cm opposite the heading)
+  function keyLines() {
+    const F = frame(KEY);
+    return { lines: [circ(F, 0.0115, 0.01, 0.004), [F(-0.0075, 0.004, 0.01), F(-0.0528, 0.004, 0.01), F(-0.0528, -0.004, 0.01), F(-0.0075, -0.004, 0.01)]],
+             marks: [[F(-0.0528, 0, 0.01), "tip"], [F(0.004, 0, 0.01), "bow"]] };
+  }
+  function lockLines(o) {
+    const F = frame(o), L = [circ(F, 0.05, 0), circ(F, 0.05, 0.055)];
+    for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4; L.push([F(0.05 * Math.cos(a), 0.05 * Math.sin(a), 0), F(0.05 * Math.cos(a), 0.05 * Math.sin(a), 0.055)]); }
+    L.push([F(-0.002, 0, 0.055), F(0.04, 0, 0.055)]);
+    return { lines: L, marks: [[F(-0.002, 0, 0.055), "hole"]] };
+  }
+  const NS = "http://www.w3.org/2000/svg";
+  const mk = (tag, a, p) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+  // ---------------- top view: station x up (0..45 cm), y left (+40..-40 cm)
+  function drawTop() {
+    const svg = document.getElementById("top"); svg.innerHTML = "";
+    const S = 560 / 0.80, tv = (x, y) => [(0.40 - y) * S, (0.48 - x) * S];
+    const ink = css("--ink"), rule = css("--rule"), muted = css("--muted");
+    for (let x = 0; x <= 0.451; x += 0.05) { const a = tv(x, 0.40), b = tv(x, -0.40); mk("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: rule, "stroke-width": 1 }, svg);
+      mk("text", { x: 4, y: a[1] - 3, fill: muted, "font-size": 11 }, svg).textContent = `x ${Math.round(x * 100)}`; }
+    for (let y = -0.40; y <= 0.401; y += 0.05) { const a = tv(0.48, y), b = tv(-0.02, y); mk("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: rule, "stroke-width": 1 }, svg);
+      if (Math.round(y * 100) % 10 === 0) mk("text", { x: a[0] + 2, y: 362, fill: muted, "font-size": 11 }, svg).textContent = `y ${Math.round(y * 100)}`; }
+    const m0 = tv(0.48, 0), m1 = tv(-0.02, 0); mk("line", { x1: m0[0], y1: m0[1], x2: m1[0], y2: m1[1], stroke: muted, "stroke-dasharray": "4 4" }, svg);
+    for (const [y, n] of [[0.3, "左臂基座"], [-0.3, "右臂基座"]]) { const b = tv(0, y); mk("circle", { cx: b[0], cy: b[1], r: 14, fill: "none", stroke: ink, "stroke-width": 2 }, svg);
+      mk("text", { x: b[0], y: b[1] + 30, "text-anchor": "middle", fill: ink, "font-size": 12 }, svg).textContent = n; }
+    const poly = (P, a) => mk("polyline", Object.assign({ points: P.map((p) => tv(p[0], p[1]).join(",")).join(" "), fill: "none" }, a), svg);
+    if (document.getElementById("ghost").checked) for (const L of lockLines(LOCK_OLD).lines.slice(0, 1)) poly(L, { stroke: css("--ghost"), "stroke-dasharray": "5 4", "stroke-width": 1.5 });
+    const lk = lockLines(LOCK), ky = keyLines();
+    poly(lk.lines[0], { stroke: css("--lock"), "stroke-width": 2.5 });
+    poly(lk.lines[lk.lines.length - 1], { stroke: css("--lock"), "stroke-width": 3 });
+    poly(ky.lines[0], { stroke: css("--key"), "stroke-width": 2.5 }); poly(ky.lines[1].concat([ky.lines[1][0]]), { stroke: css("--key"), "stroke-width": 2.5 });
+    // dimension text
+    const t = (x, y, s, c) => { const p = tv(x, y); mk("text", { x: p[0], y: p[1], fill: c, "font-size": 12, "text-anchor": "middle" }, svg).textContent = s; };
+    t(LOCK.x - 0.075, LOCK.y, "锁：前 25.0、y −25.0", css("--lock"));
+    t(LOCK.x - 0.095, LOCK.y, "槽 → 前方右转 55°", css("--lock"));
+    t(KEY.x + 0.105, KEY.y, "钥匙柄：前 30.1、y +28.2", css("--key"));
+    t(KEY.x + 0.085, KEY.y, "尖朝正前方", css("--key"));
+    mk("text", { x: 280, y: 390, "text-anchor": "middle", fill: muted, "font-size": 12 }, svg).textContent = "↑ 前方（x+）· 机器人在下方 · 灰色虚线 = 原 demo_c 锁";
+  }
+
+  // ---------------- camera overlay
+  function drawCam() {
+    const svg = document.getElementById("camsvg"); svg.innerHTML = "";
+    const pl = (L, col, w, dash) => {
+      const pts = L.map(project); let cur = [];
+      const flush = () => { if (cur.length > 1) mk("polyline", { points: cur.map((q) => q.join(",")).join(" "), fill: "none", stroke: col, "stroke-width": w, "stroke-dasharray": dash || "" }, svg); cur = []; };
+      for (const q of pts) { if (q) cur.push(q); else flush(); } flush();
+    };
+    if (document.getElementById("ghost").checked) for (const L of lockLines(LOCK_OLD).lines.slice(0, 2)) pl(L, "#b0b8b4", 1.2, "4 3");
+    const lk = lockLines(LOCK), ky = keyLines();
+    for (const L of lk.lines) pl(L, "#4aa8ff", 1.6);
+    pl(lk.lines[lk.lines.length - 1], "#4aa8ff", 3);
+    for (const L of ky.lines) pl(L, "#ff9d2e", 2);
+    for (const [P, kind] of lk.marks.concat(ky.marks)) { const q = project(P); if (q) mk("circle", { cx: q[0], cy: q[1], r: kind === "tip" ? 3 : 4, fill: kind === "hole" ? "#4aa8ff" : "#ff9d2e" }, svg); }
+    for (const s of [1, -1]) { const q = project([0, 0.299 * s, 0]); if (q) mk("path", { d: `M${q[0] - 8},${q[1]} h16 M${q[0]},${q[1] - 8} v16`, stroke: "#ff3b3b", "stroke-width": 2 }, svg); }
+  }
+  // live head camera: MJPEG through this server (/cam -> cam_view.py :8090, same origin so the frame age can be read);
+  // ?cam=http://host:8090 talks to cam_view directly (no age then). The stream is reopened when it breaks or when the
+  // frames come back after the hardware node was stopped (cam_view keeps sending its last frame while the node is down).
+  const qcam = new URLSearchParams(location.search).get("cam");
+  const camBase = qcam || "/cam";
+  const img = document.getElementById("cam"), stt = document.getElementById("camstatus");
+  let wasStale = null, lastOpen = 0;
+  const openStream = () => { lastOpen = Date.now(); img.src = `${camBase}/stream/cam_high?t=${lastOpen}`; };
+  const say = (t, cls) => { stt.textContent = t; stt.className = "status " + cls; };
+  img.addEventListener("error", () => { say(`连不上头部画面（${camBase}）。franka 上要有 cam_view.py --host 0.0.0.0 在跑（只读）；3 秒后重连`, "bad"); setTimeout(openStream, 3000); });
+  async function poll() {
+    if (qcam) return;
+    try {
+      const r = await fetch(`${camBase}/state?t=${Date.now()}`, { cache: "no-store" });
+      const s = await r.json();
+      const age = s.age_ms && s.age_ms.cam_high;
+      const stale = age === undefined || age === null || age > 2000;
+      if (stale) {
+        const mins = age ? (age / 60000).toFixed(1) : "?";
+        say(`⚠ 画面不是实时的：最后一帧是 ${mins} 分钟前的。硬件节点（node.py）没在运行，相机不出图；在 franka 上运行 bash robodojo/insertkey_prep.sh（或 start_real.sh）启动后，这里自动变成实时`, "bad");
+      } else {
+        say(`● 实时 · 头部画面延迟 ${age} ms（红十字 = 两个基座，自检用）`, "ok");
+        if (wasStale === true || Date.now() - lastOpen > 600000) openStream();   // frames are back / refresh every 10 min
+      }
+      wasStale = stale;
+    } catch (e) {
+      say(`读不到画面状态（${camBase}/state）：${e}`, "bad");
+    }
+  }
+  openStream();
+  poll();
+  setInterval(poll, 1000);
+  document.getElementById("ghost").addEventListener("change", () => { drawTop(); drawCam(); });
+  drawTop(); drawCam();
+  if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawTop);
+})();
+</script>
+</body>
+</html>

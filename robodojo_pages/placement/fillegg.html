@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FillEggHolder 真机摆放</title>
+<link rel="stylesheet" href="placement.css">
+<style>
+  :root { --basket: #a16207; --holder: #0f766e; --egg: #db2777; --rec: #15803d; }
+  .sw.basket { background: var(--basket); } .sw.holder { background: var(--holder); } .sw.egg { background: var(--egg); }
+  rect.rec { fill: var(--rec); fill-opacity: 0.10; stroke: var(--rec); stroke-width: 2; }
+  rect.spawn.basket { stroke: var(--basket); } rect.spawn.holder { stroke: var(--holder); }
+  .rlabel.rec { fill: var(--rec); } .rlabel.basket { fill: var(--basket); } .rlabel.holder { fill: var(--holder); }
+  .pt.basket { fill: var(--basket); } .pt.holder { fill: var(--holder); }
+  .pt.realbad { stroke: #111; stroke-width: 1.4; }
+  .foot.basket { fill: var(--basket); stroke: var(--basket); fill-opacity: 0.12; } .foot.holder { fill: var(--holder); stroke: var(--holder); }
+  .foot.egg { fill: var(--egg); stroke: var(--egg); fill-opacity: 0.5; stroke-width: 1; }
+  .camobj.basket { stroke: #ffb020; } .camobj.holder { stroke: #19e0c4; } .camobj.egg { stroke: #ff5fb0; stroke-width: 1.6; }
+  .camobj.zone { stroke: #ffb020; stroke-dasharray: 5 4; stroke-width: 1.4; }
+  .camregion.rec { stroke: #39ff14; } .camregion.spawn.basket { stroke: #ffb020; } .camregion.spawn.holder { stroke: #19e0c4; }
+  .cammark.cup { fill: #19e0c4; } .cammark.centre { fill: #ffb020; }
+  .rec-box { border-left: 4px solid var(--rec); }
+  .pbox { fill: none; stroke-width: 1.6; } .pbox.basket { stroke: var(--basket); } .pbox.holder { stroke: var(--holder); } .pbox.egg { stroke: var(--egg); }
+  .pboxlabel { font-size: 10px; } .pboxlabel.basket { fill: var(--basket); } .pboxlabel.holder { fill: var(--holder); } .pboxlabel.egg { fill: var(--egg); font-weight: 600; }
+  .campbox { fill: none; stroke-width: 2.4; } .campbox.basket { stroke: #ffe600; } .campbox.holder { stroke: #00ffd5; } .campbox.egg { stroke: #ff4fd8; }
+  .campboxlabel { fill: #ff4fd8; font-size: 15px; font-weight: 700; paint-order: stroke; stroke: #000; stroke-width: 3px; }
+  .num { font-variant-numeric: tabular-nums; }
+  td.ok { color: var(--ok); } td.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>FillEggHolder 真机摆放（of3 流程）</h1>
+  <p class="lead">依据：RoboDojo 官方 195 个评测布局上 of3（<code>…_ntr</code>，全程无真值）的仿真结果，同一布局在 of4 / of2 / of1 上的复跑结果；
+  再用真机运动学（标定 v3.1 零偏、官方关节限位、safety.yaml 执行余量）检查每个布局能否够到，用真机头部相机（标定 v3.1，11-11 调整后）检查篮子和蛋托是否完整入画。
+  坐标是工位系：原点在两基座中点、基座高度，x 向前，y 向左，单位 cm。T042 · win/claude · 2026-11-16。</p>
+
+  <div class="card rec-box">
+    <h3>推荐：右手做全程（篮子放右侧，蛋托放中线附近）</h3>
+    <div id="recsummary"></div>
+  </div>
+
+  <div class="controls" style="margin-top:12px">
+    <b>负责的手：</b>
+    <label><input type="radio" name="filter" value="right" checked> 右手（篮子在右，推荐）</label>
+    <label><input type="radio" name="filter" value="left"> 左手（篮子在左）</label>
+  </div>
+  <div class="muted" id="counts"></div>
+
+  <h2>1. 摆放范围（俯视坐标图）</h2>
+  <div class="grid2">
+    <div>
+      <svg id="topview" role="img" aria-label="FillEggHolder 俯视坐标图"></svg>
+      <div class="legend">
+        <span><span class="sw basket"></span>篮子中心</span><span><span class="sw holder"></span>蛋托中心（4 个杯的中心）</span><span><span class="sw egg"></span>蛋</span>
+        <span style="color:var(--rec)">绿框 = 推荐范围</span><span>虚线框 = 仿真采样框</span>
+        <span>实心点 = of3 成功；空心红圈 = of3 失败；黑边 = 真机够不到或头部相机看不全</span><span>点任一圆点可把它设为目标</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>推荐范围（直接照着摆）</h3>
+      <div id="ranges"></div>
+      <h3 style="margin-top:12px">摆法</h3>
+      <ul>
+        <li><b>篮子</b>：圆形，转角无所谓；位置按篮子中心（俯视圆心）摆。</li>
+        <li><b>蛋托</b>：灰色 2 × 2 方托（真机没有盖子；仿真里的蛋托带盖，开局盖子竖在远侧），正对机器人摆正（不转）；位置按 4 个杯的中心摆。</li>
+        <li><b>蛋</b>：按所选官方布局自己的 4 个蛋位摆（粉色椭圆 = 位置和长轴朝向；"当前目标"里列了坐标），4 个都横躺、彼此分开、不叠放、不贴篮壁。
+          官方 195 个布局：蛋离篮子中心 3.6–5.7 cm，相邻两蛋中心距 5.1–6.8 cm（中位 6 cm，蛋宽 4.2 cm，所以彼此留 1–2 cm 空隙）；
+          长轴偏左右方向，和左右方向夹角中位 22°（10–90 %：5°–41°）。仿真里蛋落进篮子后停在离中心 3.1–5.3 cm、中心距中位 5.6 cm。
+          画面上虚线圈 = 离中心 5.5 cm（仿真 90 % 的蛋在圈内）。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>2. 摆放引导（头部相机实时叠加）</h2>
+  <div class="controls">
+    <label>布局 <select id="layoutsel"></select></label>
+    <button id="userec" type="button">回到推荐布局</button>
+    <label><input type="checkbox" id="showregions" checked> 画面上显示推荐框</label>
+    <label><input type="checkbox" id="showboxes" checked> 显示摆放框（篮子 ±2 cm、蛋托 ±1.5 cm、每个蛋 ±1.5 cm）</label>
+    <label><input type="checkbox" id="shim"> 按旧桌面高度（−10 mm）画；默认 −23 mm（11-16 底座垫高后）</label>
+  </div>
+  <div class="manual">
+    <span id="in_basket"><b style="color:var(--basket)">篮子</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"></span>
+    <span id="in_holder"><b style="color:var(--holder)">蛋托</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"></span>
+    <button id="manual" type="button">按输入的坐标显示</button>
+  </div>
+  <div class="grid2">
+    <div>
+      <div class="camwrap"><img id="camimg" alt="头部相机实时画面"><svg id="camsvg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg></div>
+      <div class="status" id="camstatus">正在连接头部画面…</div>
+    </div>
+    <div class="card">
+      <h3>当前目标：<span id="targetid"></span></h3>
+      <div id="targetinfo"></div>
+      <h3 style="margin-top:14px">怎么用</h3>
+      <ol>
+        <li>先看两个基座上的<b style="color:#ff3b3b">红十字</b>：没落在基座上 = 头部相机被碰过，叠加不准，先别摆，要重标头部相机。</li>
+        <li><b style="color:#ffb020">黄色</b> = 篮子：外圈对篮口、内圈对篮底，黄点 = 中心。</li>
+        <li><b style="color:#19e0c4">青色</b> = 蛋托：方框 + 4 个杯口圆 + 杯心点。</li>
+        <li><b style="color:#ff5fb0">粉色</b> = 这个布局的 4 个蛋（官方布局里的位置和长轴朝向；外圈 = 蛋最宽处，内圈 = 蛋底）；黄色虚线圈 = 离篮子中心 5.5 cm。</li>
+        <li>单目叠加在桌面高度最准（约 2–3 mm）；先对齐底边，再看顶面。</li>
+      </ol>
+    </div>
+  </div>
+  <div class="grid2" style="margin-top:12px">
+    <div>
+      <div class="camwrap"><img id="wristR" alt="右腕相机实时画面"></div>
+      <div class="status" id="wristRstatus">正在连接右腕画面…</div>
+    </div>
+    <div>
+      <div class="camwrap"><img id="wristL" alt="左腕相机实时画面"></div>
+      <div class="status" id="wristLstatus">正在连接左腕画面…</div>
+    </div>
+  </div>
+  <p class="muted">腕部相机实时画面（只读，来自同一个 <code>cam_view.py</code>）。右手负责抓蛋：开局两臂在 HOME 时，右腕画面应能看到篮子里的蛋；
+  如果摆放后右腕画面里篮子 / 蛋被遮挡，或者右腕画面整体歪了、黑了，先别开跑（腕部相机被碰过或松了，KPNet 测蛋会不准）。</p>
+
+  <h2>3. 按相机位置的注意事项</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3>头部相机：真机和仿真不一样，<b>不要为了"像仿真"去挪它</b></h3>
+      <table class="num">
+        <tr><th></th><th>真机（标定 v3.1）</th><th>仿真（官方）</th><th>差</th></tr>
+        <tr><td>位置 x / y / z（cm）</td><td id="c_rp"></td><td id="c_sp"></td><td id="c_dp"></td></tr>
+        <tr><td>俯角</td><td id="c_ra"></td><td id="c_sa"></td><td id="c_da"></td></tr>
+        <tr><td>视场 水平 × 垂直</td><td id="c_rf"></td><td id="c_sf"></td><td></td></tr>
+      </table>
+      <ul style="margin-top:8px">
+        <li>流程开局只用<b>一张头部图</b>定位蛋托的 4 个杯和篮子中心（KPNet），所以两样东西必须<b>完整</b>在真机画面里，并且不能被手臂挡住（开局两臂在 HOME）。</li>
+        <li>真机视场比仿真窄（82° 对 96°）。篮子往外放：仿真里还完整，真机画面边上就被切掉了。右手布局里篮子中心 <b>y 不要超过 −34 cm</b>（x ≥ 28 cm 时）；x 越靠近机器人，横向能放的范围越小。推荐范围离画面边 ≥ 70 px。</li>
+        <li>真机相机比仿真高 5.3 cm、靠后 3.6 cm，看到的物体位置和仿真图里不同。所以要照<b>本页的叠加</b>（按真机标定投影）摆，不要对照仿真截图摆。</li>
+        <li>桌面：底座垫高后，桌面在基座下 23 mm（11-16 按 757 次遥操作抓蛋高度推算；部署配置 robot.table_z_m = −0.023）。流程用这个高度把头部图上的点投到桌面。叠加按 −23 mm 画；再改垫高的话，两处要一起改。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>腕部相机：比仿真窄，影响抓前测蛋</h3>
+      <table class="num">
+        <tr><th></th><th>真机 左 / 右</th><th>仿真</th></tr>
+        <tr><td>视场 水平 × 垂直</td><td>70° × 43° / 70° × 43°</td><td>78° × 62°</td></tr>
+        <tr><td>安装（相对夹爪接近方向）</td><td>约 31° / 34°</td><td>30°</td></tr>
+      </table>
+      <ul style="margin-top:8px">
+        <li>抓前在蛋上方 12 cm 用腕部 KPNet 测蛋。真机腕部相机的垂直视场只有仿真的约 2/3，同样高度下看到的桌面范围小一圈。所以蛋要按上面的摆法聚在篮子中间，彼此不要遮挡。</li>
+        <li>腕部 KPNet 是用仿真腕部图训练的。上真机要先把真机图换到仿真相机模型（同 InsertKey T1 的 camadapt），换完画面四周是黑边，蛋要落在中间区域。</li>
+        <li>放蛋时手朝蛋托远侧前倾 50°（仿真放置教师的参考姿态），蛋托远侧（x+）留出 10 cm 空地，别放别的东西。</li>
+      </ul>
+      <h3 style="margin-top:12px">为什么右手、为什么这个范围</h3>
+      <ul id="why"></ul>
+    </div>
+  </div>
+</div>
+<script src="egg_data.js"></script>
+<script>
+(function () {
+  "use strict";
+  const D = window.EGG_DATA, DEG = Math.PI / 180;
+  const $ = (s) => document.querySelector(s);
+  const el = (tag, attrs, parent) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs || {}) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+  const cm = (m) => (m * 100).toFixed(1), sg = (m) => (m >= 0 ? "+" : "−") + Math.abs(m * 100).toFixed(1);
+
+  // ---------------- camera (real cam_high, OpenCV k1 k2 p1 p2 k3)
+  function camModel(C, dist) {
+    const T = C.T_station_cam, K = C.K, d = dist || [0, 0, 0, 0, 0];
+    const R = [0, 1, 2].map((i) => [T[i][0], T[i][1], T[i][2]]), t = [T[0][3], T[1][3], T[2][3]];
+    return { t, R, K, project(P) {
+      const q = [P[0] - t[0], P[1] - t[1], P[2] - t[2]];
+      const X = R[0][0] * q[0] + R[1][0] * q[1] + R[2][0] * q[2], Y = R[0][1] * q[0] + R[1][1] * q[1] + R[2][1] * q[2], Z = R[0][2] * q[0] + R[1][2] * q[1] + R[2][2] * q[2];
+      if (Z < 0.02) return null;
+      const x = X / Z, y = Y / Z, r2 = x * x + y * y, rad = 1 + d[0] * r2 + d[1] * r2 * r2 + (d[4] || 0) * r2 * r2 * r2;
+      return [K[0][0] * (x * rad + 2 * d[2] * x * y + d[3] * (r2 + 2 * x * x)) + K[0][2], K[1][1] * (y * rad + d[2] * (r2 + 2 * y * y) + 2 * d[3] * x * y) + K[1][2]];
+    } };
+  }
+  const CAM = camModel(D.cam_high, D.cam_high.dist), SIMCAM = camModel(D.cam_sim);
+
+  // ---------------- object models (station metres)
+  const BASKET_R = 0.1097, BASKET_H = 0.0874, BASE_R = 0.07, ZONE_R = 0.055;   // ZONE = 5.5 cm: sim settled eggs 90 % within 5.3 cm
+  const CUPS = [[-0.028, 0.027], [-0.028, -0.027], [0.028, 0.027], [0.028, -0.027]];   // station (dx, dy) of the 4 cup centres
+  const circ = (cx, cy, r, z, n) => { const P = []; for (let i = 0; i <= n; i++) P.push([cx + r * Math.cos(2 * Math.PI * i / n), cy + r * Math.sin(2 * Math.PI * i / n), z]); return P; };
+  // T042 11-16 (user: the eggs should not be that tight): eggs = the selected official layout's own 4 eggs (spawn pose, relative
+  // to its basket centre, long-axis heading). Official: 3.6-5.7 cm from the centre, neighbours 5.1-6.8 cm apart (median 6.0);
+  // settled in the sim basket: radius median 4.8 cm (90 % <= 5.3), neighbours median 5.6 cm.
+  const EGG_DZ = 0.038;   // egg centre above the table (fillegg.yaml egg_centre_dz)
+  let EGGS_REL = [];      // [dx, dy, heading deg] relative to the basket centre; set from the selected layout
+  function setEggs(L) { EGGS_REL = (L && L.eggs ? L.eggs : []).map((e) => [e[0] - L.b[0], e[1] - L.b[1], e[2]]); }
+  function eggEllipse(cx, cy, hd, z, s) {
+    const a = hd * DEG, P = [];
+    for (let i = 0; i <= 28; i++) { const t = 2 * Math.PI * i / 28, u = 0.029 * s * Math.cos(t), v = 0.0205 * s * Math.sin(t);
+      P.push([cx + u * Math.cos(a) - v * Math.sin(a), cy + u * Math.sin(a) + v * Math.cos(a), z]); }
+    return P;
+  }
+  function basketModel(b, tz) {
+    const lines = [circ(b[0], b[1], BASKET_R, tz + BASKET_H, 48), circ(b[0], b[1], BASE_R, tz, 36)];
+    for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4; lines.push([[b[0] + BASE_R * Math.cos(a), b[1] + BASE_R * Math.sin(a), tz], [b[0] + BASKET_R * Math.cos(a), b[1] + BASKET_R * Math.sin(a), tz + BASKET_H]]); }
+    const eggs = [], marks = [{ P: [b[0], b[1], tz + 0.01], cls: "centre" }];
+    for (const e of EGGS_REL) { eggs.push(eggEllipse(b[0] + e[0], b[1] + e[1], e[2], tz + EGG_DZ, 1.0)); eggs.push(eggEllipse(b[0] + e[0], b[1] + e[1], e[2], tz + EGG_DZ - 0.016, 0.6)); }
+    return { lines, zone: [circ(b[0], b[1], ZONE_R, tz + 0.01, 36)], eggs, marks,
+      foot: circ(b[0], b[1], BASKET_R, 0, 48), eggFoot: EGGS_REL.map((e) => eggEllipse(b[0] + e[0], b[1] + e[1], e[2], 0, 1.0)) };
+  }
+  function holderModel(h, tz) { // real holder: grey square tray ~100 x 100 mm, no lid (11-16 head image); cup rims ~40 mm up (sim)
+    const box = (x0, x1, y0, y1, z0, z1) => { const c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]; const L = [c.map((p) => [h[0] + p[0], h[1] + p[1], z0]), c.map((p) => [h[0] + p[0], h[1] + p[1], z1])];
+      for (const p of c.slice(0, 4)) L.push([[h[0] + p[0], h[1] + p[1], z0], [h[0] + p[0], h[1] + p[1], z1]]); return L; };
+    const lines = box(-0.05, 0.05, -0.05, 0.05, tz, tz + 0.04);
+    for (const c of CUPS) lines.push(circ(h[0] + c[0], h[1] + c[1], 0.019, tz + 0.045, 20));
+    return { lines, marks: CUPS.map((c) => ({ P: [h[0] + c[0], h[1] + c[1], tz + 0.04], cls: "cup" })),
+      foot: [[-0.05, -0.05], [0.05, -0.05], [0.05, 0.05], [-0.05, 0.05]].map((p) => [h[0] + p[0], h[1] + p[1]]) };
+  }
+
+  // ---------------- top view
+  const TV = { x0: -0.08, x1: 0.62, y0: -0.56, y1: 0.56, W: 760 }; TV.H = TV.W * (TV.x1 - TV.x0) / (TV.y1 - TV.y0);
+  const tv = (x, y) => [TV.W * (TV.y1 - y) / (TV.y1 - TV.y0), TV.H * (TV.x1 - x) / (TV.x1 - TV.x0)];
+  function rectXY(svg, x0, x1, y0, y1, cls, label) {
+    const a = tv(x1, Math.max(y0, y1)), b = tv(x0, Math.min(y0, y1));
+    el("rect", { x: a[0], y: a[1], width: b[0] - a[0], height: b[1] - a[1], class: cls }, svg);
+    if (label) { const t = el("text", { x: a[0] + 4, y: a[1] + 14, class: "rlabel " + cls.split(" ").pop() }, svg); t.textContent = label; }
+  }
+  const mir = (y, f) => (f === "right" ? y : -y);
+  function regions(f) {
+    const R = [], s = D.spawn, r = D.rec;
+    R.push({ kind: "spawn", obj: "basket", x: s.basket.x, y: f === "right" ? [-s.basket.ay[1], -s.basket.ay[0]] : s.basket.ay, label: "篮子采样框" });
+    R.push({ kind: "spawn", obj: "holder", x: s.holder.x, y: s.holder.y, label: "蛋托采样框" });
+    R.push({ kind: "rec", obj: "basket", x: r.basket.x, y: [mir(r.basket.y[0], f), mir(r.basket.y[1], f)], label: "推荐·篮子" });
+    R.push({ kind: "rec", obj: "holder", x: r.holder.x, y: [mir(r.holder.y[0], f), mir(r.holder.y[1], f)], label: "推荐·蛋托" });
+    return R;
+  }
+  const realOk = (L) => L.rb >= 10 && L.rh >= 10 && L.cb >= 30 && L.ch >= 30;
+  function drawTop(svg, st) {
+    svg.innerHTML = ""; svg.setAttribute("viewBox", `0 0 ${TV.W} ${TV.H}`);
+    for (let x = 0; x <= 0.601; x += 0.05) { const a = tv(x, TV.y1), b = tv(x, TV.y0), maj = Math.abs(Math.round(x * 100) % 10) === 0;
+      el("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], class: maj ? "grid major" : "grid" }, svg); if (maj) { const t = el("text", { x: 4, y: a[1] - 3, class: "tick" }, svg); t.textContent = `x ${Math.round(x * 100)}`; } }
+    for (let y = -0.55; y <= 0.551; y += 0.05) { const a = tv(TV.x1, y), b = tv(TV.x0, y), maj = Math.abs(Math.round(y * 100) % 10) === 0;
+      el("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], class: maj ? "grid major" : "grid" }, svg); if (maj) { const t = el("text", { x: a[0] + 2, y: TV.H - 4, class: "tick" }, svg); t.textContent = `y ${Math.round(y * 100)}`; } }
+    const m0 = tv(TV.x1, 0), m1 = tv(TV.x0, 0); el("line", { x1: m0[0], y1: m0[1], x2: m1[0], y2: m1[1], class: "midline" }, svg);
+    for (const s of [1, -1]) { const b = tv(0, 0.299 * s); el("circle", { cx: b[0], cy: b[1], r: 13, class: "base" }, svg); const t = el("text", { x: b[0], y: b[1] + 4, class: "baselabel" }, svg); t.textContent = s > 0 ? "左臂" : "右臂"; }
+    const lbl = el("text", { x: TV.W / 2, y: TV.H - 18, class: "robotlabel" }, svg); lbl.textContent = "↑ 前方（x+）  ·  机器人在下方  ·  单位 cm";
+    // head-camera field on the table (real: solid, sim: dashed)
+    for (const R of st.regions) rectXY(svg, R.x[0], R.x[1], R.y[0], R.y[1], R.kind === "rec" ? "rec" : "spawn " + R.obj, R.label);
+    for (const L of st.layouts) for (const [obj, p] of [["basket", L.b], ["holder", L.h]]) {
+      const a = tv(p[0], p[1]);
+      const c = el("circle", { cx: a[0], cy: a[1], r: L === st.sel ? 0 : 3.4, class: `pt ${obj} ${L.ok === false ? "fail" : L.ok ? "ok" : "unk"} ${realOk(L) ? "" : "realbad"}` }, svg);
+      c.addEventListener("click", () => st.pick(L));
+      const tt = el("title", {}, c); tt.textContent = `${L.id} ${obj === "basket" ? "篮子" : "蛋托"} (${cm(p[0])}, ${sg(p[1])}) · of3 ${L.ok === null ? "无结果" : L.ok ? "成功" : "失败"}${realOk(L) ? "" : " · 真机不推荐"}`;
+    }
+    if (st.target) {
+      const B = basketModel(st.target.b, 0), H = holderModel(st.target.h, 0);
+      el("polygon", { points: B.foot.map((P) => tv(P[0], P[1]).join(",")).join(" "), class: "foot basket" }, svg);
+      for (const E of B.eggFoot) el("polygon", { points: E.map((P) => tv(P[0], P[1]).join(",")).join(" "), class: "foot egg" }, svg);
+      el("polygon", { points: H.foot.map((P) => tv(P[0], P[1]).join(",")).join(" "), class: "foot holder" }, svg);
+      for (const bx of placeBoxes(st.target)) {
+        const a = tv(bx.x1, bx.y1), c = tv(bx.x0, bx.y0);
+        el("rect", { x: a[0], y: a[1], width: c[0] - a[0], height: c[1] - a[1], class: "pbox " + bx.cls }, svg);
+        if (bx.label) { const t = el("text", { x: a[0] + 2, y: a[1] - 3, class: "pboxlabel " + bx.cls }, svg); t.textContent = bx.label; }
+      }
+    }
+  }
+  // T042 11-16 (user): position boxes ("框图") for the selected layout: basket centre +-2 cm, holder centre +-1.5 cm, each egg +-1.5 cm
+  const TOL = { basket: 0.02, holder: 0.015, egg: 0.015 };
+  function placeBoxes(t) {
+    const out = [], box = (x, y, r, cls, label) => out.push({ x0: x - r, x1: x + r, y0: y - r, y1: y + r, cls, label, cx: x, cy: y });
+    box(t.b[0], t.b[1], TOL.basket, "basket", "篮子中心 ±2"); box(t.h[0], t.h[1], TOL.holder, "holder", "蛋托中心 ±1.5");
+    EGGS_REL.forEach((e, i) => box(t.b[0] + e[0], t.b[1] + e[1], TOL.egg, "egg", String(i + 1)));
+    return out;
+  }
+  // ---------------- camera overlay
+  function seg2d(P3, step) {
+    const out = [];
+    for (let i = 0; i + 1 < P3.length; i++) { const a = P3[i], b = P3[i + 1], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / step));
+      for (let k = 0; k <= n; k++) { if (k === 0 && i > 0) continue; const s = k / n; out.push(CAM.project([a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2])])); } }
+    const segs = []; let cur = []; for (const q of out) { if (q) cur.push(q); else { if (cur.length > 1) segs.push(cur); cur = []; } } if (cur.length > 1) segs.push(cur); return segs;
+  }
+  const poly = (svg, P3, cls) => { for (const s of seg2d(P3, 0.004)) el("polyline", { points: s.map((q) => q.join(",")).join(" "), class: cls }, svg); };
+  function drawCam(svg, st) {
+    svg.innerHTML = ""; const tz = st.tableZ;
+    for (const R of st.regions) { if (R.kind !== "rec") continue;
+      poly(svg, [[R.x[0], R.y[0]], [R.x[1], R.y[0]], [R.x[1], R.y[1]], [R.x[0], R.y[1]], [R.x[0], R.y[0]]].map((q) => [q[0], q[1], tz]), "camregion rec"); }
+    for (const s of [1, -1]) { const q = CAM.project([0, 0.299 * s, 0]); if (q) el("path", { d: `M${q[0] - 8},${q[1]} h16 M${q[0]},${q[1] - 8} v16`, class: "basecross" }, svg); }
+    if (!st.target) return;
+    const B = basketModel(st.target.b, tz), H = holderModel(st.target.h, tz);
+    for (const L of B.lines) poly(svg, L, "camobj basket");
+    for (const L of B.zone) poly(svg, L, "camobj zone");
+    for (const L of B.eggs) poly(svg, L, "camobj egg");
+    for (const L of H.lines) poly(svg, L, "camobj holder");
+    for (const m of B.marks.concat(H.marks)) { const q = CAM.project(m.P); if (q) el("circle", { cx: q[0], cy: q[1], r: 3.5, class: "cammark " + m.cls }, svg); }
+    if (!cam.classList.contains("noboxes")) for (const bx of placeBoxes(st.target)) {      // boxes on the table (basket / holder) or at the egg centre height
+      const z = bx.cls === "egg" ? tz + EGG_DZ : tz;
+      poly(svg, [[bx.x0, bx.y0, z], [bx.x1, bx.y0, z], [bx.x1, bx.y1, z], [bx.x0, bx.y1, z], [bx.x0, bx.y0, z]], "campbox " + bx.cls);
+      if (bx.cls === "egg") { const q = CAM.project([bx.cx, bx.cy, z]); if (q) { const t = el("text", { x: q[0] + 7, y: q[1] - 6, class: "campboxlabel" }, svg); t.textContent = bx.label; } }
+    }
+  }
+
+  // ---------------- controller
+  // T042 11-16：真机底座垫高，桌面 = -23 mm（zs/configs/fillegg.yaml robot.table_z_m；依据 757 次遥操作抓蛋高度）
+  const TABLE_Z = -0.023, TABLE_Z_OLD = D.meta.table_z_real;
+  const QS = new URLSearchParams(location.search), WANT = (QS.get("layout") || "").replace(/^S/, "s");
+  const WL = D.layouts.find((L) => L.id === WANT);
+  const st = { tableZ: TABLE_Z, filter: WL ? WL.arm : "right", regions: [], layouts: [], target: null, sel: null };
+  if (WL) { for (const r of document.querySelectorAll("input[name=filter]")) r.checked = r.value === WL.arm; }
+  const top = $("#topview"), cam = $("#camsvg"), img = $("#camimg");
+  const host = location.hostname || "127.0.0.1", camBase = new URLSearchParams(location.search).get("cam") || `http://${host}:8090`;
+  img.src = `${camBase}/stream/cam_high`;
+  img.addEventListener("error", () => { $("#camstatus").textContent = `连不上 ${camBase} —— 在 franka 上开头部画面：~/anaconda3/envs/eva-teleop/bin/python robodojo/cam_view.py --host 0.0.0.0（只读，不动臂）`; $("#camstatus").className = "status bad"; });
+  img.addEventListener("load", () => { $("#camstatus").textContent = `头部画面：${camBase}/stream/cam_high`; $("#camstatus").className = "status ok"; });
+  for (const [id, camn, nm] of [["wristR", "cam_right_wrist", "右腕"], ["wristL", "cam_left_wrist", "左腕"]]) {   // T042 11-16 (user): wrist streams too
+    const im = $("#" + id), stt = $("#" + id + "status");
+    im.src = `${camBase}/stream/${camn}`;
+    im.addEventListener("error", () => { stt.textContent = `连不上 ${camBase}/stream/${camn}`; stt.className = "status bad"; });
+    im.addEventListener("load", () => { stt.textContent = `${nm}画面：${camBase}/stream/${camn}`; stt.className = "status ok"; });
+  }
+  const repTxt = (L) => ["of3", "of4", "of2", "of1"].map((n, i) => L.reps[i] === null ? null : `${n} ${L.reps[i] ? "✓" : "✗"}`).filter(Boolean).join(" · ");
+  function setTarget(b, h, id, L) {
+    st.target = { b, h }; $("#targetid").textContent = id;
+    let s = `<div class="tline"><span class="sw basket"></span><b>篮子中心</b> x ${cm(b[0])} cm · y ${sg(b[1])} cm</div>`;
+    s += `<div class="tline"><span class="sw holder"></span><b>蛋托（4 杯中心）</b> x ${cm(h[0])} cm · y ${sg(h[1])} cm · 正对机器人摆正</div>`;
+    s += `<div class="tline">篮子–蛋托左右间距 ${cm(Math.abs(b[1] - h[1]))} cm</div>`;
+    if (EGGS_REL.length) {
+      const nn = EGGS_REL.map((e, i) => Math.min(...EGGS_REL.filter((_, j) => j !== i).map((f) => Math.hypot(e[0] - f[0], e[1] - f[1]))));
+      s += `<div class="tline"><span class="sw egg"></span><b>4 个蛋</b>（相对篮子中心，x 前 / y 左；长轴和左右方向的夹角）：</div><table class="num" style="font-size:13px"><tr><th>#</th><th>dx</th><th>dy</th><th>离中心</th><th>长轴偏左右</th><th>离最近的蛋</th></tr>`
+        + EGGS_REL.map((e, i) => `<tr><td>${i + 1}</td><td>${sg(e[0])}</td><td>${sg(e[1])}</td><td>${cm(Math.hypot(e[0], e[1]))} cm</td><td>${Math.round(Math.abs(90 - Math.abs(e[2])))}°</td><td>${cm(nn[i])} cm</td></tr>`).join("") + `</table>`;
+    }
+    if (L) s += `<p class="muted">${L.real ? "真机基准：11-16 15:38 全程 4/4 放进蛋托" : "仿真：" + repTxt(L)}。真机检查：篮子侧离关节限位 ≥ ${L.rb.toFixed(0)}°，蛋托侧 ≥ ${L.rh.toFixed(0)}°（含执行余量；≥ 15° 宽裕）；头部画面里篮子离边 ${L.cb.toFixed(0)} px，蛋托离边 ${L.ch.toFixed(0)} px。</p>`;
+    $("#targetinfo").innerHTML = s;
+    for (const [obj, p] of [["basket", b], ["holder", h]]) { const f = $(`#in_${obj}`); f.querySelector(".ix").value = cm(p[0]); f.querySelector(".iy").value = (p[1] * 100).toFixed(1); }
+    redraw();
+  }
+  st.pick = (L) => { st.sel = L; setEggs(L); $("#layoutsel").value = st.layouts.indexOf(L); setTarget(L.b, L.h, L.id, L); };
+  function rebuild() {
+    const f = st.filter;
+    st.regions = regions(f);
+    const good = (L) => L.ok && realOk(L), rank = (L) => (L.id === D.rec.primary ? -10 : D.rec.backup.includes(L.id) ? -5 : 0) - (good(L) ? 1 : 0);
+    st.layouts = D.layouts.filter((L) => L.arm === f).sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id, "en", { numeric: true }));
+    $("#layoutsel").innerHTML = st.layouts.map((L, i) => `<option value="${i}">${L.id}${L.id === D.rec.primary ? "（真机基准 4/4）" : D.rec.backup.includes(L.id) ? "（备选）" : ""}${L.ok === true ? " ✓" : L.ok === false ? " ✗" : ""}${realOk(L) ? "" : " · 真机不推荐"}</option>`).join("");
+    const n = st.layouts.filter((L) => L.ok !== null && !L.real), ok = n.filter((L) => L.ok).length;
+    $("#counts").textContent = `${f === "right" ? "右" : "左"}手布局：of3 成功 ${ok} / ${n.length}（${(100 * ok / n.length).toFixed(0)}%）；其中真机能够到且头部看全的 ${st.layouts.filter(realOk).length} / ${st.layouts.length}`;
+    const r = D.rec, yr = (a) => `${sg(Math.min(mir(a[0], f), mir(a[1], f)))} – ${sg(Math.max(mir(a[0], f), mir(a[1], f)))}`;
+    $("#ranges").innerHTML = `<table class="num"><tr><th></th><th>x（前后）</th><th>y（左 + / 右 −）</th></tr>
+      <tr><td><span class="sw basket"></span><b>篮子中心</b></td><td>${cm(r.basket.x[0])} – ${cm(r.basket.x[1])}</td><td>${yr(r.basket.y)}</td></tr>
+      <tr><td><span class="sw holder"></span><b>蛋托中心</b></td><td>${cm(r.holder.x[0])} – ${cm(r.holder.x[1])}</td><td>${yr(r.holder.y)}</td></tr>
+      <tr><td colspan="3">篮子和蛋托左右间距 ≥ 25 cm</td></tr></table>
+      ${f === "left" ? '<p class="muted">左手是右手推荐范围的镜像，仿真成功率低一些（of3 56% 对 67%），只作备选。</p>' : ""}`;
+    const P = st.layouts.find((L) => L.id === WANT) || st.layouts.find((L) => L.id === D.rec.primary) || st.layouts[0];
+    if (P) st.pick(P); else redraw();
+  }
+  function redraw() { drawTop(top, st); drawCam(cam, st); }
+  $("#layoutsel").addEventListener("change", (e) => st.pick(st.layouts[+e.target.value]));
+  $("#userec").addEventListener("click", () => { const P = st.layouts.find((L) => L.id === D.rec.primary) || st.layouts[0]; st.pick(P); });
+  $("#manual").addEventListener("click", () => { const g = (o) => { const f = $(`#in_${o}`); return [+f.querySelector(".ix").value / 100, +f.querySelector(".iy").value / 100]; }; st.sel = null; setTarget(g("basket"), g("holder"), "手动输入"); });
+  $("#shim").addEventListener("change", (e) => { st.tableZ = e.target.checked ? TABLE_Z_OLD : TABLE_Z; redraw(); });
+  for (const r of document.querySelectorAll("input[name=filter]")) r.addEventListener("change", (e) => { st.filter = e.target.value; rebuild(); });
+  $("#showregions").addEventListener("change", (e) => cam.classList.toggle("noregions", !e.target.checked));
+  $("#showboxes").addEventListener("change", (e) => { cam.classList.toggle("noboxes", !e.target.checked); redraw(); });
+
+  // ---------------- summaries
+  const P = D.layouts.find((L) => L.id === D.rec.primary);
+  $("#recsummary").innerHTML = `<p style="margin:0 0 6px"><b>新基准 ${P.id}</b>（11-16 15:38 真机全程：4 个蛋都抓起、都放进杯里）：<span class="sw basket"></span>篮子中心 <b>x ${cm(P.b[0])} cm、y ${sg(P.b[1])} cm</b>；<span class="sw holder"></span>蛋托中心 <b>x ${cm(P.h[0])} cm、y ${sg(P.h[1])} cm</b>（正对机器人摆正）；
+    4 个蛋的位置见"当前目标"表格和画面上的编号框。篮子和蛋托位置是那一局开局时头部 KPNet 测的，蛋的位置是每次合爪时手的位置（和腕部测量相差 ≤ 5 mm）。录像：franka <code>~/arx-x5-teleop/robodojo/data/videos/20261116_153827_zsik_egg_s1_L21/</code>。</p>
+    <p class="muted" style="margin:0">仿真推荐 / 备选：${D.rec.backup.map((id) => { const L = D.layouts.find((x) => x.id === id); return `${id}（篮 ${cm(L.b[0])}, ${sg(L.b[1])}；托 ${cm(L.h[0])}, ${sg(L.h[1])}；${repTxt(L)}）`; }).join("；")}。
+    推荐范围里的 5 个官方布局在 of3 和 of4 上全部成功。</p>`;
+  const R = D.layouts.filter((L) => L.arm === "right" && L.ok !== null && !L.real), Lf = D.layouts.filter((L) => L.arm === "left" && L.ok !== null && !L.real);
+  const rate = (A) => `${A.filter((L) => L.ok).length}/${A.length}`;
+  const gapOk = R.filter((L) => L.gap >= 0.25 && L.b[0] >= 0.28), rest = R.filter((L) => !(L.gap >= 0.25 && L.b[0] >= 0.28)), near = R.filter((L) => L.gap < 0.2);
+  $("#why").innerHTML = `<li>of3：右手 ${rate(R)}，左手 ${rate(Lf)}。和 InsertKey 推荐的右手递出一致，操作员不用换边。</li>
+    <li>右手里，篮子和蛋托左右间距 ≥ 25 cm 且篮子 x ≥ 28 cm 的布局成功 ${rate(gapOk)}，其余 ${rate(rest)}；间距 &lt; 20 cm 只有 ${rate(near)}（篮子挨着蛋托，搬运时互相挡）。</li>
+    <li>真机运动学：篮子 x &lt; 26 cm 时，在蛋上方 12–16 cm 悬停 / 抬起需要手腕 j4 贴近 ±90° 限位（剩 5–14°）；x ≥ 28 cm 都宽裕。右手伸到左边放蛋托时，蛋托越靠前、越靠左越难（例如 x 30 cm 时 y 到 +10 cm 就够不到）；推荐范围里各姿态离限位 ≥ 11°。</li>
+    <li>头部相机：推荐范围里篮子离画面边 ≥ 70 px、蛋托 ≥ 160 px。</li>`;
+  // camera table
+  const ang = (C) => { const z = [C.T_station_cam[0][2], C.T_station_cam[1][2], C.T_station_cam[2][2]]; return Math.asin(-z[2]) / DEG; };
+  const pos = (C) => [0, 1, 2].map((i) => C.T_station_cam[i][3]);
+  const fov = (K) => `${(2 * Math.atan(320 / K[0][0]) / DEG).toFixed(0)}° × ${(2 * Math.atan(240 / K[1][1]) / DEG).toFixed(0)}°`;
+  const pr = pos(D.cam_high), ps = pos(D.cam_sim);
+  $("#c_rp").textContent = pr.map((v) => (v * 100).toFixed(1)).join(" / "); $("#c_sp").textContent = ps.map((v) => (v * 100).toFixed(1)).join(" / ");
+  $("#c_dp").textContent = pr.map((v, i) => ((v - ps[i]) * 100 >= 0 ? "+" : "") + ((v - ps[i]) * 100).toFixed(1)).join(" / ");
+  $("#c_ra").textContent = ang(D.cam_high).toFixed(1) + "°"; $("#c_sa").textContent = ang(D.cam_sim).toFixed(1) + "°"; $("#c_da").textContent = ((ang(D.cam_high) - ang(D.cam_sim)) >= 0 ? "+" : "") + (ang(D.cam_high) - ang(D.cam_sim)).toFixed(1) + "°";
+  $("#c_rf").textContent = fov(D.cam_high.K); $("#c_sf").textContent = fov(D.cam_sim.K);
+  rebuild();
+})();
+</script>
+</body>
+</html>

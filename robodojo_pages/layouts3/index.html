@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三任务摆放引导</title>
+<link rel="stylesheet" href="../placement/placement.css">
+<style>
+  :root { --basket: #a16207; --holder: #0f766e; --egg: #db2777; --okbox: #15803d; }
+  .tabs { display: flex; gap: 6px; margin: 14px 0 0; border-bottom: 2px solid var(--rule); flex-wrap: wrap; }
+  .tabs button { font: inherit; font-size: 15px; padding: 8px 18px; border: 1px solid var(--rule); border-bottom: none; background: #f3f5f3;
+    border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); }
+  .tabs button.on { background: var(--paper); color: var(--ink); font-weight: 700; border-color: var(--accent); border-width: 2px 2px 0; margin-bottom: -2px; }
+  .tabs button .n { font-size: 12px; font-weight: 400; color: var(--muted); margin-left: 6px; }
+  .verdict { border-left: 4px solid var(--ok); padding: 10px 14px; background: #15803d0d; margin: 14px 0; }
+  .verdict ol { margin: 4px 0 0 20px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 8px 0 4px; }
+  .stat { background: var(--paper); border: 1px solid var(--rule); border-radius: 6px; padding: 8px 12px; }
+  .stat .v { font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .stat .k { font-size: 12px; color: var(--muted); }
+  .rank { font-size: 13px; }
+  .rank th, .rank td { padding: 3px 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .rank th { position: sticky; top: 0; background: var(--paper); z-index: 1; }
+  .rank tr.row { cursor: pointer; } .rank tr.row:hover { background: #8881; } .rank tr.cur { background: #3b9bff2e; }
+  .scroll { max-height: 470px; overflow: auto; border: 1px solid var(--rule); border-radius: 4px; }
+  .tag { display: inline-block; padding: 0 7px; border-radius: 8px; font-size: 12px; white-space: nowrap; }
+  .g0 { background: #15803d; color: #fff; } .g1 { background: #15803d26; color: #166534; } .g2 { background: #d9a10026; color: #8a6700; }
+  .g3 { background: #b91c1c1f; color: #b91c1c; } .g4 { background: #8882; color: #555; }
+  .ok { color: var(--ok); font-weight: 600; } .bad { color: var(--bad); } .part { color: #b45309; }
+  .cmd { display: inline-block; font-family: ui-monospace, Consolas, monospace; background: #8881; padding: 2px 8px; border-radius: 4px; user-select: all; margin: 2px 0; font-size: 13px; }
+  .cmdrow { margin: 6px 0; } .cmdrow b { display: inline-block; min-width: 92px; }
+  .trials { font-size: 12px; color: var(--muted); max-height: 110px; overflow: auto; margin: 4px 0; }
+  .trials span { display: inline-block; margin-right: 10px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; margin: 6px 0 8px; align-items: center; }
+  .sw.basket { background: var(--basket); } .sw.holder { background: var(--holder); } .sw.egg { background: var(--egg); }
+  .sw.okbox { background: none; border: 2px solid var(--okbox); }
+  rect.spawn.basket { stroke: var(--basket); } rect.spawn.holder { stroke: var(--holder); }
+  .rlabel.basket { fill: var(--basket); } .rlabel.holder { fill: var(--holder); } .rlabel.okbox { fill: var(--okbox); font-weight: 700; }
+  rect.okbox { fill: var(--okbox); fill-opacity: 0.08; stroke: var(--okbox); stroke-width: 2; }
+  .pt.basket { fill: var(--basket); } .pt.holder { fill: var(--holder); }
+  .pt.lv2 { opacity: 0.45; } .pt.lv3 { opacity: 0.2; }
+  .pt.lv0 { stroke: #15803d; stroke-width: 2.4; }
+  .foot.basket { fill: var(--basket); stroke: var(--basket); fill-opacity: 0.12; } .foot.holder { fill: var(--holder); stroke: var(--holder); }
+  .foot.egg { fill: var(--egg); stroke: var(--egg); fill-opacity: 0.5; stroke-width: 1; }
+  .camobj.basket { stroke: #ffb020; } .camobj.holder { stroke: #19e0c4; } .camobj.egg { stroke: #ff5fb0; stroke-width: 1.6; }
+  .camregion.okbox { stroke: #39ff14; stroke-width: 1.8; }
+  .cammark.cup { fill: #19e0c4; } .cammark.centre { fill: #ffb020; }
+  .note { border-left: 4px solid #d9a100; padding: 6px 10px; background: #d9a10012; margin: 8px 0; font-size: 13px; }
+  .camopts { font-size: 13px; display: flex; gap: 14px; flex-wrap: wrap; margin: 6px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>三任务摆放引导：高成功率 layout</h1>
+  <p class="lead">PlugCharger / InsertKey / FillEggHolder 三个任务合在一页，按标签切换。排序先看<b>真机实际跑出的成功</b>（franka zs/trials 全部 123 局），
+    再看仿真成功率和真机离线可达性（各任务原摆放页的数据）。
+    坐标是工位系：原点在两基座中点，x 向前，y 向左（+左 / −右），单位 cm。本页只读，不连机械臂。总线 T049。</p>
+
+  <div class="tabs" id="tabs"></div>
+  <div class="verdict" id="verdict"></div>
+  <div class="stats" id="stats"></div>
+
+  <div class="grid2" style="margin-top:12px">
+    <div>
+      <div class="filters">
+        <label><input type="radio" name="flt" value="rec" checked> 只看推荐（高成功率）</label>
+        <label><input type="radio" name="flt" value="all"> 全部可跑方向</label>
+        <span class="muted" id="counts"></span>
+      </div>
+      <svg id="topview" role="img" aria-label="俯视坐标图"></svg>
+      <div class="legend" id="legend"></div>
+      <h3 style="margin:14px 0 6px;font-size:15px">布局排序（点一行设为目标）</h3>
+      <div class="scroll"><table class="rank" id="ranktab"></table></div>
+      <div class="muted" id="tabnote" style="margin-top:6px"></div>
+    </div>
+    <div>
+      <div class="camwrap"><img id="camimg" alt="头部相机实时画面"><svg id="camsvg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg></div>
+      <div class="status" id="camstatus">正在连接头部画面…</div>
+      <div class="camopts">
+        <label><input type="checkbox" id="showregions" checked> 画面上显示“真机成功范围”框</label>
+        <label>布局 <select id="layoutsel"></select></label>
+      </div>
+      <div class="card">
+        <h3>当前目标：<span id="targetid"></span></h3>
+        <div id="targetinfo"></div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>怎么用</h3>
+        <ol>
+          <li>选标签页（任务），从表格最上面的 <span class="tag g0">真机成功</span> / <span class="tag g1">推荐</span> 开始。</li>
+          <li>按头部画面上的线框摆放，先对齐底边再对转角；两个基座上的<b style="color:#ff3b3b">红十字</b>没落在基座上，说明头部相机被碰过，叠加不准。</li>
+          <li>摆好后在 franka 的 <code>~/arx-x5-teleop</code> 下运行右侧命令（会动臂，人站在急停旁）。
+            <b>T1</b> = 仿真 pi05 + 纯仿真 KPNet（T048），<b>T3</b> = 仿真 pi05 + 真机遥操后训练 KPNet（之前成功的那套）。两档执行层完全相同，只差 KPNet。</li>
+        </ol>
+        <p class="muted">头部画面来自 franka 的只读查看器 cam_view.py（:8090）。从别的机器经隧道看时加 <code>?cam=http://127.0.0.1:18090</code>。投影用标定 v3.1 头部相机，桌面按 −10 mm。</p>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="../placement/layout_data.js"></script>
+<script src="../plug_t1/plug_data.js"></script>
+<script src="../t3_insertkey/t3_data.js"></script>
+<script src="../placement/egg_data.js"></script>
+<script src="real_data.js"></script>
+<script src="layouts3.js"></script>
+</body>
+</html>

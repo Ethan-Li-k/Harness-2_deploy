@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlugCharger T1 推荐摆放</title>
+<link rel="stylesheet" href="../placement/placement.css">
+<style>
+  .rank { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .rank th, .rank td { padding: 3px 6px; border-bottom: 1px solid #ddd3; text-align: left; white-space: nowrap; }
+  .rank th { position: sticky; top: 0; background: var(--paper); }
+  .rank tr.row { cursor: pointer; }
+  .rank tr.row:hover { background: #8882; }
+  .rank tr.cur { background: #3b9bff33; }
+  .tag { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 12px; }
+  .tA { background: #2e9d4e33; color: #1f7a3a; } .tB { background: #d9a10033; color: #8a6700; } .tC { background: #8883; color: #555; }
+  .tX { background: #d6454533; color: #b91c1c; } .tU { background: #3b9bff22; color: #2a6ab0; }
+  .scroll { max-height: 440px; overflow: auto; }
+  .cmd { font-family: ui-monospace, Consolas, monospace; background: #8882; padding: 2px 6px; border-radius: 4px; user-select: all; white-space: nowrap; }
+  .warnbox { border-left: 4px solid #2e9d4e; padding: 8px 12px; background: #2e9d4e10; margin: 10px 0 14px; max-width: 1100px; }
+  .note { border-left: 4px solid #d9a100; padding: 6px 10px; background: #d9a10012; margin: 10px 0; font-size: 13px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin: 6px 0 4px; }
+  .stat { background: var(--paper); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 12px; }
+  .stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .stat .k { font-size: 13px; color: var(--muted); }
+  .simtab td, .simtab th { text-align: center; font-variant-numeric: tabular-nums; }
+  .simtab td:first-child, .simtab th:first-child { text-align: left; }
+  .ok { color: #1f7a3a; } .bad { color: #b91c1c; }
+  .pt.unk { opacity: 0.35; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PlugCharger T1 推荐摆放（零样本：仿真 pi05 学生 + 仿真数据 KPNet）</h1>
+  <p class="lead">布局全部取自 RoboDojo 官方评测布局（Eval_Layout arx_x5 的 seed 0 / 1 / 2，各 55 个，共 165 个；另附 T022 用过的官方 18 个）。
+  排序依据两样：一是仿真成功率，用的是 harness 全流程（Astra + pi05 分阶段工具 + KPNet）；二是 T1 在真机上会走的流程能不能走通，用真机 FK、关节限位和标定 v3.1 离线算，不动臂。
+  默认只看 <b>右手抓 → 交接 → 左手插</b>（充电器在右、插排在左），zs 插头 T1 只跑这个方向。
+  坐标是工位系：原点在两基座中点、基座高度，x 向前，y 向左，单位 cm。win/claude/bcd30546 · 2026-11-16 · 总线 T039。</p>
+
+  <div class="warnbox" id="verdict"></div>
+
+  <div class="stats" id="stats"></div>
+
+  <h2>1. 仿真成功率（按 seed 和交接方向）</h2>
+  <div class="grid2">
+    <div class="card">
+      <table class="simtab" id="simtab"></table>
+      <p class="muted">"第一次"指 harness 链的第一次尝试（K1），"最终"指 3 次以内有一次成功（K≤3，成功即停）。
+      s13s-1600 就是 zs T1 在真机上用的学生（lzk5090 26520），数据来自 11-16 的全量 seed 测试。
+      seed1 那一列来自 11-08 的测试，学生是 s13g-final（同一配方，少了同侧数据，异侧的 S1–S3 行为基本相同），当时只跑了异侧。</p>
+    </div>
+    <div class="card">
+      <h3>档位怎么定</h3>
+      <ul>
+        <li><span class="tag tA">A</span> 部署学生 s13s-1600 第一次就成功；S0 观察位姿够得到；充电器、插排的 x / y / 转角 6 个量都在成功布局的 p5–p95 内。</li>
+        <li><span class="tag tB">B</span> 第一次成功，但有 1 个量略出 p5–p95（≤ 1.5 倍半宽）；或者只有 s13g 的结果（seed1）且 6 个量都在范围内。</li>
+        <li><span class="tag tC">C</span> 第一次成功但位置偏离分布较多，或要第 2、3 次才成功。</li>
+        <li><span class="tag tU">未跑</span> 没有逐布局的仿真结果（seed2 的结果没落盘，官方 18 个大多没跑过）。</li>
+        <li><span class="tag tX">✗</span> 仿真失败或 S0 够不到（右抓左插里没有这种）。</li>
+      </ul>
+      <p class="muted">同档内按"典型度"排：6 个量离成功布局中位数的距离（以 p5–p95 半宽为单位的均方根），越小越像仿真里最常见的摆法。
+      S0 = 插头 T1 开头左臂先到插排上方、用腕部相机锁定插排的观察位姿（真机两臂 HOME 时腕部相机看不到桌面上的插排）。</p>
+    </div>
+  </div>
+
+  <h2>2. 推荐范围和布局列表</h2>
+  <div class="controls">
+    <b>显示：</b>
+    <label><input type="radio" name="filter" value="rec" checked> 推荐（右抓左插 A + B 档）</label>
+    <label><input type="radio" name="filter" value="R->L"> 右抓左插全部</label>
+    <label><input type="radio" name="filter" value="L->R"> 左抓右插</label>
+    <label><input type="radio" name="filter" value="same_L"> 同在左</label>
+    <label><input type="radio" name="filter" value="same_R"> 同在右</label>
+  </div>
+  <div class="muted" id="counts"></div>
+  <div class="grid2">
+    <div>
+      <svg id="topview" role="img" aria-label="PlugCharger 俯视坐标图"></svg>
+      <div class="legend">
+        <span><span class="sw charger"></span>充电器</span><span><span class="sw socket"></span>插排</span>
+        <span>实线框 = 右抓左插仿真成功布局的范围（p5–p95）</span><span>虚线框 = 官方采样框</span>
+        <span>实心点 = 仿真成功；空心红圈 = 仿真失败；淡色点 = 没有逐布局结果</span><span>点圆点或表格行可设为目标</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>推荐范围（照着摆）</h3>
+      <div id="ranges"></div>
+      <h3 style="margin-top:12px">布局（按推荐程度排序）</h3>
+      <div class="scroll"><table class="rank" id="ranktab"></table></div>
+      <p class="muted">仿真列：✓1 = 第一次成功，✓2 / ✓3 = 第 2 / 3 次成功，✗ = 3 次都失败，g✓ = 只有 s13g 的结果，— = 没有结果。S0 = 观察位姿时左臂关节最大变化。卡 = zs 试验卡编号。</p>
+    </div>
+  </div>
+
+  <h2>3. 摆放引导（头部相机实时叠加）</h2>
+  <div class="controls">
+    <label>布局 <select id="layoutsel"></select></label>
+    <button id="rand" type="button">随机抽一个（当前列表里非失败的）</button>
+    <label><input type="checkbox" id="showregions" checked> 画面上显示范围框</label>
+    <label><input type="checkbox" id="shim"> 桌面已垫高 1 cm（和仿真同高）</label>
+  </div>
+  <div class="manual">
+    <span id="in_charger"><b style="color:var(--charger)">充电器</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"> 转角 <input class="iyaw" type="number" step="1"></span>
+    <span id="in_socket"><b style="color:var(--socket)">插排</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"> 转角 <input class="iyaw" type="number" step="1"></span>
+    <button id="manual" type="button">按输入的坐标显示</button>
+  </div>
+  <div class="grid2">
+    <div>
+      <div class="camwrap"><img id="camimg" alt="头部相机实时画面"><svg id="camsvg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg></div>
+      <div class="status" id="camstatus">正在连接头部画面…</div>
+    </div>
+    <div class="card">
+      <h3>当前目标：<span id="targetid"></span></h3>
+      <div id="targetinfo"></div>
+      <h3 style="margin-top:14px">怎么用</h3>
+      <ol>
+        <li>在表格或俯视图里选一个布局，建议从排在最前的 A 档开始。</li>
+        <li>按画面线框摆：<b style="color:#ffc21a">黄色</b> = 充电器（黄点 = 插脚那一端），<b style="color:#19e0c4">青色</b> = 插排（灰点 = 3 个插孔；官方 18 里指定了插孔的，那个孔画成<b style="color:#39ff14">绿点</b>）。先对齐底边，再看顶面对转角。</li>
+        <li>两个基座上各有一个红十字。<b>红十字没落在基座上，说明头部相机被碰过</b>，叠加会不准。</li>
+        <li>摆好后在 franka 终端运行右侧给出的命令（会动臂，人站在急停旁）。新布局建议先跑到 S0（只锁插排），再跑全流程。</li>
+      </ol>
+      <p class="muted">头部画面来自 franka 上的只读查看器 <code>cam_view.py</code>（:8090）。本页不连机械臂，不发任何指令。投影用标定 v3.1 的头部相机（11-11 调整后）。
+      充电器 0° = 平放、插脚朝机器人；插排 0° = 长边左右横放、插孔偏远离机器人那一侧；俯视逆时针为正。位置是资产原点：充电器 = 包围盒中心（42 × 63 × 27 mm），插排 = 底面中心（158.7 × 36.7 × 21 mm）。</p>
+    </div>
+  </div>
+</div>
+<script src="../placement/layout_data.js"></script>
+<script src="plug_data.js"></script>
+<script src="../placement/placement.js"></script>
+<script>
+(function () {
+  "use strict";
+  const { cm, fmt } = window.PlacementUtil;
+  const P = window.PLUG_DATA;
+  const $ = (s) => document.querySelector(s);
+  const RL = P.layouts.filter((L) => L.mode === "R->L").sort((a, b) => a.rank - b.rank);
+  const TCLS = { A: "tA", B: "tB", C: "tC", "未跑": "tU" };
+  const tcls = (L) => TCLS[L.tier] || "tX";
+  const SIDE = { "R->L": { charger: -1, socket: 1 }, "L->R": { charger: 1, socket: -1 }, same_L: { charger: 1, socket: 1 }, same_R: { charger: -1, socket: -1 } };
+  const MODE_CN = { "R->L": "右抓左插", "L->R": "左抓右插", same_L: "同在左（同侧）", same_R: "同在右（同侧）" };
+  const rng = (a) => `${cm(a[0])} – ${cm(a[1])}`;
+  const yrng = (a) => `${fmt(a[0] * 100)} – ${fmt(a[1] * 100)}`;
+  const seedName = (L) => (L.seed === "o18" ? "官方 18" : `seed${L.seed}`);
+  const simCell = (L) => {
+    if (L.k1 === true) return '<span class="ok">✓1</span>';
+    if (L.anyk === true && L.nk) return `<span class="ok">✓${L.nk}</span>`;
+    if (L.anyk === false) return '<span class="bad">✗</span>';
+    if (L.g1 === true) return '<span class="ok">g✓</span>';
+    if (L.g1 === false) return '<span class="bad">g✗</span>';
+    return "—";
+  };
+  const simText = (L) => {
+    const w = [];
+    if (L.k1 === true) w.push("部署学生 s13s-1600：第一次就成功");
+    else if (L.anyk === true) w.push(`部署学生 s13s-1600：第 ${L.nk} 次成功`);
+    else if (L.anyk === false) w.push("部署学生 s13s-1600：3 次都失败");
+    if (L.g1 !== null && L.g1 !== undefined) w.push(`s13g（11-08）：第一次${L.g1 ? "成功" : "失败"}`);
+    if (!w.length) w.push(L.seed === 2 ? "seed2 逐布局结果没落盘（汇总见上表）" : "没有逐布局的仿真结果");
+    return w.join("；");
+  };
+  const cardsOf = (L) => (L.cards || []).filter((c) => c[0] === "1");
+
+  // ---- verdict + stats
+  const S = P.summary;
+  const A = RL.filter((L) => L.tier === "A"), B = RL.filter((L) => L.tier === "B");
+  const s0ok = RL.filter((L) => L.s0 && L.s0.ok).length;
+  const top = RL[0];
+  $("#verdict").innerHTML = `<b>结论：先摆 ${top.id}（A 档第一，试验卡 ${cardsOf(top)[0]}），然后按表格顺序往下摆。</b>
+    右抓左插在 165 个官方布局里有 ${RL.filter((L) => L.seed !== "o18").length} 个。部署学生 s13s-1600 在 seed0 的右抓左插布局上第一次成功 ${S["0|R->L"].k1}/${S["0|R->L"].run}；
+    seed1 的右抓左插用 s13g 第一次成功 ${S["1|R->L"].g1}/${S["1|R->L"].g_run}。真机离线检查：${s0ok}/${RL.length} 个右抓左插布局（含官方 18）的 S0 观察位姿都够得到。
+    A 档 ${A.length} 个，B 档 ${B.length} 个，都已经有试验卡。`;
+  const sum = (m, k) => [0, 1, 2].reduce((a, s) => a + (S[`${s}|${m}`] ? S[`${s}|${m}`][k] : 0), 0);
+  const allS0 = ["R->L", "L->R", "same_L", "same_R"].reduce((a, m) => [a[0] + S[`0|${m}`].k1, a[1] + S[`0|${m}`].run, a[2] + S[`0|${m}`].anyk], [0, 0, 0]);
+  $("#stats").innerHTML = [
+    [`${S["0|R->L"].k1}/${S["0|R->L"].run}`, "seed0 右抓左插，s13s-1600 第一次成功"],
+    [`${allS0[0]}/${allS0[1]}`, `seed0 全部方向第一次成功（3 次以内 ${allS0[2]}/${allS0[1]}）`],
+    [`${S["1|R->L"].g1}/${S["1|R->L"].g_run}`, "seed1 右抓左插，s13g 第一次成功"],
+    [`${A.length} + ${B.length}`, "推荐布局（A 档 + B 档）"],
+  ].map(([v, k]) => `<div class="stat"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("");
+
+  // ---- sim table
+  const MODES = ["R->L", "L->R", "same_L", "same_R"];
+  const cell = (s, m) => {
+    const r = S[`${s}|${m}`];
+    if (s === 1) return r.g_run ? `${r.g1}/${r.g_run}` : `— <span class="muted">(${r.n})</span>`;
+    return r.run ? `${r.k1}/${r.run}${r.anyk !== r.k1 ? ` <span class="muted">→ ${r.anyk}</span>` : ""}` : `— <span class="muted">(${r.n})</span>`;
+  };
+  $("#simtab").innerHTML = `<tr><th>方向</th><th>seed0 · s13s-1600</th><th>seed1 · s13g</th><th>seed2 · s13s-1600</th></tr>` +
+    MODES.map((m) => `<tr><td>${MODE_CN[m]}</td><td>${cell(0, m)}</td><td>${cell(1, m)}</td><td>${cell(2, m)}</td></tr>`).join("") +
+    `<tr><td colspan="4" class="muted" style="text-align:left">seed2：11-16 17:53 时 55 条链完成 48 条，异侧第一次 28/29、同侧 19/20；逐布局结果在另一台机器上，没有落到共享盘，所以表里是"—"，排序时算"未跑"。括号里是布局数，箭头后是 3 次以内的成功数。</td></tr>`;
+
+  // ---- ranking table
+  const filt = (f) => (f === "rec" ? RL.filter((L) => L.tier === "A" || L.tier === "B") : f === "R->L" ? RL : P.layouts.filter((L) => L.mode === f));
+  let curList = [];
+  function table(f) {
+    curList = filt(f);
+    const rl = f === "rec" || f === "R->L";
+    const h = [`<tr><th>#</th><th>布局</th><th>档</th><th>仿真</th><th>充电器 x, y, 转角</th><th>插排 x, y, 转角</th>${rl ? "<th>S0</th><th>典型度</th>" : ""}<th>卡</th></tr>`];
+    curList.forEach((L, i) => h.push(`<tr class="row" data-i="${i}"><td>${rl ? L.rank : i + 1}</td><td><b>${L.id}</b></td>
+      <td>${L.tier ? `<span class="tag ${tcls(L)}">${L.tier}</span>` : ""}</td><td>${simCell(L)}</td>
+      <td>${cm(L.charger[0])}, ${fmt(L.charger[1] * 100)}, ${fmt(L.charger[2], 0)}°</td><td>${cm(L.socket[0])}, ${fmt(L.socket[1] * 100)}, ${fmt(L.socket[2], 0)}°</td>
+      ${rl ? `<td>${L.s0 && L.s0.ok ? L.s0.dq_max + "°" : "✗"}</td><td>${L.typ}</td>` : ""}<td>${cardsOf(L).join(", ") || ""}</td></tr>`));
+    const tab = $("#ranktab");
+    tab.innerHTML = h.join("");
+    tab.querySelectorAll("tr.row").forEach((tr) => tr.addEventListener("click", () => {
+      const s = $("#layoutsel"); s.value = tr.dataset.i; s.dispatchEvent(new Event("change"));
+    }));
+  }
+  function mark(id) {
+    document.querySelectorAll("#ranktab tr.row").forEach((tr) => tr.classList.toggle("cur", curList[+tr.dataset.i] && curList[+tr.dataset.i].id === id));
+  }
+  new MutationObserver(() => mark($("#targetid").textContent)).observe($("#targetid"), { childList: true, characterData: true, subtree: true });
+
+  function info(L) {
+    const c = cardsOf(L);
+    const rows = [`<tr><td>来源</td><td>${seedName(L)} 第 ${L.idx} 个${L.same_as ? `（与 ${L.same_as.join(", ")} 相同）` : ""} · ${MODE_CN[L.mode]}</td></tr>`,
+      `<tr><td>仿真</td><td>${simText(L)}</td></tr>`];
+    if (L.s0) rows.push(`<tr><td>S0 观察位姿</td><td>${L.s0.ok ? `够得到：左臂关节最大变化 ${L.s0.dq_max}°，相机距插孔 ${L.s0.dist_cm} cm、俯角 ${L.s0.el}°，指尖离桌 ${L.s0.tip_above_table_cm} cm` : "够不到"}</td></tr>`);
+    if (L.typ !== undefined) rows.push(`<tr><td>典型度</td><td>${L.typ}（最偏的一个量 ${L.zmax} 倍半宽）</td></tr>`);
+    if (L.target_outlet !== undefined && L.target_outlet !== null) rows.push(`<tr><td>插孔</td><td>官方指定第 ${L.target_outlet} 个（0 = 一端，2 = 另一端；画面上的绿点）</td></tr>`);
+    let run = "";
+    if (L.mode !== "R->L") run = `<p class="muted">zs 插头 T1 只做右抓左插，这个方向没有试验卡。</p>`;
+    else if (c.length) run = `<p>摆好后运行（会动臂）：<br><span class="cmd">bash robodojo/zs/plug_t1.sh ${c[c.length - 1]}</span></p>
+      <p class="muted">第一次摆新布局时，可以先跑只锁插排的卡 101（布局 seed1_L0）确认 S0；服务没起时先 <span class="cmd">bash robodojo/zs/plug_up.sh</span>。</p>`;
+    else run = `<p class="muted">这个布局还没有试验卡。</p>`;
+    return `<p>${L.tier ? `<span class="tag ${tcls(L)}">${L.tier} 档</span> ` : ""}${L.rank ? `推荐第 ${L.rank}` : ""}</p><table>${rows.join("")}</table>${run}`;
+  }
+
+  window.PlacementPage({
+    defaultFilter: "rec",
+    objs: ["charger", "socket"],
+    yawName: { charger: "转角", socket: "转角" },
+    regions(f) {
+      const m = f === "rec" ? "R->L" : f, R = [];
+      for (const obj of ["charger", "socket"]) {
+        const s = SIDE[m][obj], sp = P.spawn[obj];
+        R.push({ kind: "spawn", obj, x: sp.x, y: s > 0 ? sp.ay : [-sp.ay[1], -sp.ay[0]] });
+        if (m === "R->L") { const c = P.core_RL[obj]; R.push({ kind: "core", obj, x: c.x, y: c.y, label: obj === "charger" ? "充电器" : "插排" }); }
+      }
+      return R;
+    },
+    layouts(f) {
+      table(f);
+      return curList.map((L) => ({ id: L.id, ok: L.anyk === true || L.g1 === true ? true : L.anyk === false ? false : null,
+        objs: [["charger", L.charger], ["socket", L.socket, L.target_outlet === null || L.target_outlet === undefined ? -1 : L.target_outlet]], info: info(L) }));
+    },
+    demoPts() { return []; },
+    counts(f) {
+      const n = (t) => RL.filter((L) => L.tier === t).length;
+      return `当前列表 ${curList.length} 个 · 右抓左插 ${RL.length} 个（含官方 18 里的 ${RL.filter((L) => L.seed === "o18").length} 个）：A 档 ${n("A")} · B 档 ${n("B")} · C 档 ${n("C")} · 未跑 ${n("未跑")}`;
+    },
+    rangesHtml() {
+      const c = P.core_RL;
+      const row = (o, nm, side) => `<tr><td><span class="sw ${o}"></span><b>${nm}</b>（${side}）</td><td>${rng(c[o].x)}</td><td>${yrng(c[o].y)}</td>
+        <td>${fmt(c[o].med[2], 0)}°（${fmt(c[o].yaw[0], 0)}° – ${fmt(c[o].yaw[1], 0)}°）</td></tr>`;
+      return `<table><tr><th></th><th>x（前后）</th><th>y（左 + / 右 −）</th><th>转角 中位（p5–p95）</th></tr>
+        ${row("charger", "充电器", "右侧")}${row("socket", "插排", "左侧")}</table>
+        <p class="muted">右抓左插、仿真成功的布局（seed0 用 s13s-1600 的结果，seed1 用 s13g 的结果）的 p5–p95。
+        中位摆法：充电器 (${cm(c.charger.med[0])}, ${fmt(c.charger.med[1] * 100)}) cm、${fmt(c.charger.med[2], 0)}°；插排 (${cm(c.socket.med[0])}, ${fmt(c.socket.med[1] * 100)}) cm、${fmt(c.socket.med[2], 0)}°。</p>`;
+    },
+  });
+})();
+</script>
+</body>
+</html>

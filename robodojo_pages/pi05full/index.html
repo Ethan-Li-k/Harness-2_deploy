@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>全程 pi05 摆放</title>
+<style>
+  :root { --ink: #1c2420; --mute: #5b6660; --rule: #d5dbd7; --bg: #f7f8f6; --card: #fff; --acc: #0f766e; --warn: #b45309; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 14px 16px 0; max-width: 1280px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--mute); font-size: 13px; margin: 0; }
+  .tabs { display: flex; gap: 6px; margin: 12px 0 0; border-bottom: 2px solid var(--rule); flex-wrap: wrap; }
+  .tabs button { font: inherit; padding: 7px 14px; border: 1px solid var(--rule); border-bottom: none; background: #eef1ee; border-radius: 6px 6px 0 0; cursor: pointer; }
+  .tabs button.on { background: var(--card); font-weight: 600; color: var(--acc); }
+  main { max-width: 1280px; margin: 0 auto; padding: 12px 16px 40px; display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .view { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #111; border-radius: 6px; overflow: hidden; }
+  .view img, .view svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .view img.ref { opacity: 0; pointer-events: none; }
+  .ctl { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin: 10px 0 0; font-size: 14px; }
+  .ctl label { display: inline-flex; gap: 6px; align-items: center; }
+  .ctl input[type=range] { width: 160px; }
+  .ctl button { font: inherit; padding: 4px 12px; border: 1px solid var(--rule); background: var(--card); border-radius: 5px; cursor: pointer; }
+  .ctl button.on { background: var(--acc); color: #fff; border-color: var(--acc); }
+  .card { background: var(--card); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 14px; margin-bottom: 12px; }
+  .card h2 { font-size: 16px; margin: 0 0 6px; }
+  .card p { margin: 6px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th { color: var(--mute); font-weight: 500; }
+  td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
+  .thumbs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .thumbs img { width: 100%; border-radius: 4px; cursor: pointer; border: 2px solid transparent; }
+  .thumbs img.on { border-color: var(--acc); }
+  .note { color: var(--mute); font-size: 13px; }
+  .warn { color: var(--warn); }
+  #zoomcard { margin-top: 12px; }
+  .zooms { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+  .zpair h3 { font-size: 14px; margin: 0 0 4px; }
+  .zpair .two { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .zpair img, .zpair canvas { width: 100%; aspect-ratio: 4 / 3; border-radius: 4px; background: #222; display: block; }
+  .zpair .cap { display: grid; grid-template-columns: 1fr 1fr; font-size: 12px; color: var(--mute); text-align: center; }
+  #stale { position: absolute; left: 8px; bottom: 8px; background: rgba(180, 83, 9, .9); color: #fff; padding: 2px 8px; border-radius: 4px; font-size: 13px; display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>全程 pi05 摆放参考（T047）</h1>
+  <p class="sub">参考来自每个模型自己的训练数据：每条演示的开局头部画面 + 抓取 / 松开时刻的指尖位置（标定 v3.1 投影到头部相机）。
+    叠在实时头部画面上，把物体摆进圈里、和参考画面对齐即可。</p>
+  <div class="tabs" id="tabs"></div>
+</header>
+<main>
+  <section>
+    <div class="view" id="view">
+      <img id="live" alt="头部相机实时画面">
+      <img id="ref" class="ref" alt="">
+      <svg id="ov" viewBox="0 0 640 480" preserveAspectRatio="none"></svg>
+      <div id="stale">画面不是实时的：硬件节点没在跑。人在终端运行 bash robodojo/zs/hw_node.sh 后刷新</div>
+    </div>
+    <div class="ctl">
+      <label>参考画面 <select id="refsel"></select></label>
+      <label>透明度 <input type="range" id="op" min="0" max="100" value="0"><span id="opv">0%</span></label>
+      <button id="blink">闪烁对比</button>
+      <label><input type="checkbox" id="showpts" checked> 每条演示的点</label>
+      <label><input type="checkbox" id="showell" checked> 80% 范围圈</label>
+    </div>
+    <p class="note">十字 = 训练数据中位位置；圈 = 80% 的演示落在里面；小点 = 每条演示。抓取点是指尖（夹爪尖）位置，即物体被抓的地方；
+      插孔 / 锁孔 / 蛋托位是松手时的指尖位置。透明度拉到 50% 左右或点「闪烁对比」，看物体轮廓和桌边是否对齐。</p>
+    <div class="card" id="zoomcard" hidden>
+      <h2>朝向要和训练一样（放大对照：左 = 训练最典型开局，右 = 实时同一位置）</h2>
+      <p class="warn" id="zoomwarn"></p>
+      <div class="zooms" id="zooms"></div>
+    </div>
+  </section>
+  <aside>
+    <div class="card" id="info"></div>
+    <div class="card"><h2>最典型的训练开局（点一下作参考画面）</h2><div class="thumbs" id="thumbs"></div></div>
+    <div class="card note">
+      坐标：以两臂基座连线中点为原点，x 向前（远离操作者一侧的桌面方向），y 向左（左臂一侧为正），单位 cm。
+      头部相机外参 = v2（11-11 之后）；训练数据都在这之后采集。11-21 晚上的头部画面和训练画面背景对齐（偏移 < 1 px），相机没动。
+    </div>
+  </aside>
+</main>
+<script>
+const TASKS = [
+  { key: "plug", title: "PlugCharger（最常见布局）",
+    say: `<p>右手抓充电器 → 交给左手 → 左手插到插排。<b>3D 打印充电器</b>。</p>
+      <p>训练的 99 条分成 6 种固定摆法（每种 10–21 条），这里只显示<b>最常见的一种</b>（ep408–418、447–456 共 21 条）：
+        充电器<b>平放在右前方</b>，插排<b>斜放在左前方</b>、插孔朝上。<b>照「最典型」参考画面的位置和朝向摆</b>（透明度 50% 对齐），每条演示都在 ±1 cm 内。</p>
+      <p class="warn">11-23 之前这里显示的是 6 种摆法的平均位置（充电器 y −25 cm），不是任何一种真实摆法，已改。</p>` },
+  { key: "insertkey_key_R", title: "InsertKey（最常见布局）",
+    say: `<p>钥匙在<b>右</b>、锁在<b>左</b>：右手抓钥匙 → 交给左手 → 插入锁孔 → 转动。</p>
+      <p>训练的 100 条里最常见的摆法（ep221–281 中 38 条，位置几乎不变）：钥匙<b>竖立</b>在中线偏右，圆柱锁在左前方。
+        <b>锁孔缝的方向、锁的位置都照「最典型」参考画面对齐</b>（透明度 50% 或闪烁对比）。钥匙在左的另外 56 条摆法很散，不用。</p>` },
+  { key: "fillegg", title: "FillEggHolder",
+    say: `<p>右手从<b>右边篮子</b>里逐个抓蛋，放进<b>中间偏左</b>的蛋托（4 个位）。左手不动。</p>
+      <p class="warn"><b>注意蛋托位置：</b>训练数据里蛋托中心在 x 26.8、y +5.1 cm（中线<b>偏左约 5 cm</b>）。
+        11-21 晚上 T050 测试留下的摆放里蛋托在 y +0.4 cm（正中），按训练数据要<b>往左（左臂方向）挪约 4.5 cm</b>。</p>
+      <p>蛋横躺在篮子里，位置见圈（抓取顺序 蛋1 → 蛋4，蛋托位 1 左远、2 左近、3 右远、4 右近）。</p>` },
+];
+const COL = { charger: "#dc3c1e", socket: "#1e78dc", key: "#d9a000", keyhole: "#9628c8" };
+for (let i = 1; i <= 4; i++) { COL["egg" + i] = "#e63c96"; COL["slot" + i] = "#14967a"; }
+let REF = null, cur = null, blinkT = null;
+const $ = (id) => document.getElementById(id);
+
+function fmt(v) { return (v * 100).toFixed(1); }
+function render() {
+  const t = REF.tasks[cur.key], svg = $("ov");
+  const showP = $("showpts").checked, showE = $("showell").checked;
+  let s = "";
+  for (const [nm, o] of Object.entries(t.objects)) {
+    const c = COL[nm] || "#ff0";
+    if (showP) for (const [u, v] of o.uv_all) s += `<circle cx="${u}" cy="${v}" r="2.2" fill="${c}" fill-opacity=".6"/>`;
+    const e = o.ellipse;
+    if (showE) s += `<ellipse cx="${e.cx}" cy="${e.cy}" rx="${e.rx}" ry="${e.ry}" transform="rotate(${e.angle_deg} ${e.cx} ${e.cy})" fill="${c}" fill-opacity=".08" stroke="${c}" stroke-width="2"/>`;
+    const [u, v] = o.uv_median;
+    s += `<g stroke-linecap="round"><path d="M${u - 9} ${v}H${u + 9}M${u} ${v - 9}V${v + 9}" stroke="#fff" stroke-width="4"/>
+          <path d="M${u - 8} ${v}H${u + 8}M${u} ${v - 8}V${v + 8}" stroke="${c}" stroke-width="2"/></g>
+          <text x="${u + 10}" y="${v - 8}" font-size="13" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke">${REF.labels[nm] || nm}</text>`;
+  }
+  svg.innerHTML = s;
+}
+function info() {
+  const t = REF.tasks[cur.key];
+  let rows = "";
+  for (const [nm, o] of Object.entries(t.objects)) {
+    rows += `<tr><td><span class="sw" style="background:${COL[nm]}"></span>${REF.labels[nm] || nm}</td>
+      <td class="n">${fmt(o.median[0])}<br><span class="note">${fmt(o.p10[0])}–${fmt(o.p90[0])}</span></td>
+      <td class="n">${fmt(o.median[1])}<br><span class="note">${fmt(o.p10[1])}–${fmt(o.p90[1])}</span></td>
+      <td class="n">${fmt(o.median[2])}</td></tr>`;
+  }
+  $("info").innerHTML = `<h2>${cur.title}</h2>${cur.say}
+    <p class="note">${t.n_total && t.n_total !== t.n_eps ? `最常见布局：训练数据 ${t.n_total} 条中的 ${t.n_eps} 条` : `训练数据 ${t.n_eps} 条`}（ep${t.ep_min}–${t.ep_max}）。</p>
+    <table><tr><th>物体</th><th>x 前 cm<br>(10–90%)</th><th>y 左 cm<br>(10–90%)</th><th>高 cm</th></tr>${rows}</table>`;
+  const sel = $("refsel"), task = t.task;
+  sel.innerHTML = `<option value="img/${cur.key}_median.jpg">训练开局中位数（${t.n_eps} 条）</option>` +
+    t.typical.map((e, i) => `<option value="img/${task}_ep${e}.jpg">ep${e}${i === 0 ? "（最典型）" : ""}</option>`).join("");
+  sel.value = `img/${task}_ep${t.typical[0]}.jpg`;
+  $("thumbs").innerHTML = t.typical.map((e) => `<img src="img/${task}_ep${e}.jpg" data-v="img/${task}_ep${e}.jpg" title="ep${e}">`).join("");
+  for (const im of $("thumbs").querySelectorAll("img")) im.onclick = () => { sel.value = im.dataset.v; setRef(); if (+$("op").value === 0) setOp(50); };
+  setRef();
+  zoomInit();
+}
+const ZOOM_SAY = {
+  key: "钥匙平放：圆柄朝机器人（画面下方）、钥匙杆朝前，<b>齿朝右</b>（右手一侧）。翻面（齿朝左）就不对。",
+  keyhole: "锁孔缝（接近水平）和锁身上的接缝线方向照左图转好（11-23 实测锁转了约 45°，钥匙也翻了面）。",
+  charger: "充电器平放，插脚朝机器人（画面下方），朝向照左图。",
+  socket: "插排斜放的角度、开关端在左，照左图。",
+};
+function zoomInit() {
+  const t = REF.tasks[cur.key];
+  $("zoomcard").hidden = !t.zoom;
+  if (!t.zoom) { $("zooms").innerHTML = ""; return; }
+  $("zoomwarn").textContent = "位置对了但朝向不对，模型一样会失败：每样东西都转到和左图一样再开始。";
+  $("zooms").innerHTML = Object.keys(t.zoom).map((nm) => `<div class="zpair"><h3>${REF.labels[nm] || nm}</h3>
+      <div class="two"><img src="img/${cur.key}_zoom_${nm}.jpg" alt=""><canvas width="320" height="240" data-nm="${nm}"></canvas></div>
+      <div class="cap"><span>训练</span><span>实时</span></div><p class="note">${ZOOM_SAY[nm] || ""}</p></div>`).join("");
+}
+function zoomLive() {
+  const t = REF && cur && REF.tasks[cur.key], im = $("live");
+  if (!t || !t.zoom || !im.naturalWidth) return;
+  const sx = im.naturalWidth / 640, sy = im.naturalHeight / 480;
+  for (const cv of $("zooms").querySelectorAll("canvas")) {
+    const b = t.zoom[cv.dataset.nm];
+    try { cv.getContext("2d").drawImage(im, b[0] * sx, b[1] * sy, (b[2] - b[0]) * sx, (b[3] - b[1]) * sy, 0, 0, 320, 240); } catch (e) {}
+  }
+}
+setInterval(zoomLive, 400);
+function setRef() {
+  $("ref").src = $("refsel").value;
+  for (const im of $("thumbs").querySelectorAll("img")) im.classList.toggle("on", im.dataset.v === $("refsel").value);
+}
+function setOp(v) { $("op").value = v; $("ref").style.opacity = v / 100; $("opv").textContent = v + "%"; }
+function pick(k) {
+  cur = TASKS.find((t) => t.key === k) || TASKS[0];
+  for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.k === cur.key);
+  try { localStorage.setItem("pi05full_tab", cur.key); } catch (e) {}
+  if (location.hash !== "#" + cur.key) history.replaceState(null, "", "#" + cur.key);
+  info(); render();
+}
+$("op").oninput = (e) => setOp(+e.target.value);
+$("refsel").onchange = setRef;
+$("showpts").onchange = render; $("showell").onchange = render;
+$("blink").onclick = () => {
+  if (blinkT) { clearInterval(blinkT); blinkT = null; $("blink").classList.remove("on"); setOp(0); return; }
+  $("blink").classList.add("on"); let on = false;
+  blinkT = setInterval(() => { on = !on; setOp(on ? 100 : 0); }, 700);
+};
+// live head camera through the pages server (read-only pass-through of cam_view)
+$("live").src = "/cam/stream/cam_high";
+$("live").onerror = () => { $("live").src = "/cam/snap/cam_high.jpg?" + Date.now(); };
+setInterval(async () => {
+  try { const r = await fetch("/cam/state", { cache: "no-store" }); const s = await r.json();
+    const a = s.age_ms ? s.age_ms.cam_high : null;
+    $("stale").style.display = (a === null || a === undefined || a > 2000) ? "block" : "none";
+    if (a > 2000) $("stale").textContent = `画面不是实时的（最后一帧是 ${(a / 3600000).toFixed(1)} 小时前）：硬件节点没在跑。人在终端运行 bash robodojo/zs/hw_node.sh 后刷新`; }
+  catch (e) { $("stale").style.display = "block"; }
+}, 3000);
+fetch("ref.json").then((r) => r.json()).then((j) => {
+  REF = j;
+  $("tabs").innerHTML = TASKS.map((t) => `<button data-k="${t.key}">${t.title}</button>`).join("");
+  for (const b of $("tabs").children) b.onclick = () => pick(b.dataset.k);
+  let k = location.hash.slice(1);
+  if (!k) { try { k = localStorage.getItem("pi05full_tab") || ""; } catch (e) {} }
+  if (k === "insertkey" || k === "insertkey_key_L") k = "insertkey_key_R";
+  pick(k);
+});
+</script>
+</body>
+</html>

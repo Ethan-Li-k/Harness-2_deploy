@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlugCharger 真机摆放</title>
+<link rel="stylesheet" href="placement.css">
+</head>
+<body>
+<div class="wrap">
+  <h1>PlugCharger 真机摆放（按仿真分布还原）</h1>
+  <p class="lead">依据：官方 seed1 的 55 个评测布局（其中充电器在右、插排在左的 20 个，Astra + 仿真学生第一次就全部成功）、官方 18 个评测布局，以及官方 100 条示教的抓取点 / 插入点。
+  默认只看我们最擅长的 <b>右手抓 → 交接 → 左手插</b>（充电器在右、插排在左）。坐标是工位系：原点在两基座中点、基座高度，x 向前，y 向左，单位 cm。
+  插排按仿真插排（3D 打印件，158.7 × 36.7 × 21 mm，3 个插孔）摆，不再按 4 联插排的"右数第二片"摆。win/claude/c9edb982 · 2026-11-14 · T036。</p>
+
+  <div class="controls">
+    <b>布局类型：</b>
+    <label><input type="radio" name="filter" value="R->L" checked> 右抓左插（充电器在右、插排在左）</label>
+    <label><input type="radio" name="filter" value="L->R"> 左抓右插</label>
+    <label><input type="radio" name="filter" value="same_L"> 同在左</label>
+    <label><input type="radio" name="filter" value="same_R"> 同在右</label>
+  </div>
+  <div class="muted" id="counts"></div>
+
+  <h2>1. 摆放范围（俯视坐标图）</h2>
+  <div class="grid2">
+    <div>
+      <svg id="topview" role="img" aria-label="PlugCharger 俯视坐标图"></svg>
+      <div class="legend">
+        <span><span class="sw charger"></span>充电器</span><span><span class="sw socket"></span>插排</span>
+        <span>实线框 = 仿真布局的核心范围（p5–p95，只有右抓左插才画）</span><span>虚线框 = 仿真采样框</span>
+        <span style="color:var(--real)">紫色点线框 = 真机示教现在的摆法（插排那个框是插孔位置）</span>
+        <span>实心点 = 仿真成功或官方布局；空心红圈 = 仿真失败；灰点 = 官方示教的抓取 / 插入点</span><span>点任一圆点可把它设为目标</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>推荐范围（直接照着摆）</h3>
+      <div id="ranges"></div>
+      <p class="muted">转角都相对仿真默认摆法，俯视逆时针为正：充电器 0° = 平放、插脚朝机器人；插排 0° = 长边左右横放、插孔偏远离机器人那一侧。
+      位置是物体资产原点：充电器 = 包围盒中心（含插脚，42 × 63 × 27 mm）；插排 = 底面中心。</p>
+    </div>
+  </div>
+
+  <h2>2. 摆放引导（头部相机实时叠加）</h2>
+  <div class="controls">
+    <label>布局 <select id="layoutsel"></select></label>
+    <button id="rand" type="button">随机抽一个官方布局</button>
+    <label><input type="checkbox" id="showregions" checked> 画面上显示范围框</label>
+    <label><input type="checkbox" id="shim"> 桌面已垫高 1 cm（和仿真同高）</label>
+  </div>
+  <div class="manual">
+    <span id="in_charger"><b style="color:var(--charger)">充电器</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"> 转角 <input class="iyaw" type="number" step="1"></span>
+    <span id="in_socket"><b style="color:var(--socket)">插排</b> x <input class="ix" type="number" step="0.5"> y <input class="iy" type="number" step="0.5"> 转角 <input class="iyaw" type="number" step="1"></span>
+    <button id="manual" type="button">按输入的坐标显示</button>
+  </div>
+  <div class="grid2">
+    <div>
+      <div class="camwrap"><img id="camimg" alt="头部相机实时画面"><svg id="camsvg" viewBox="0 0 640 480" preserveAspectRatio="none"></svg></div>
+      <div class="status" id="camstatus">正在连接头部画面…</div>
+    </div>
+    <div class="card">
+      <h3>当前目标：<span id="targetid"></span></h3>
+      <div id="targetinfo"></div>
+      <h3 style="margin-top:14px">怎么用</h3>
+      <ol>
+        <li>选一个布局（或点俯视图上的圆点、随机抽一个、手动输入）。</li>
+        <li>按画面上的线框摆：<b style="color:#ffc21a">黄色</b> = 充电器（黄点 = 插脚那一端），<b style="color:#19e0c4">青色</b> = 插排（<b style="color:#39ff14">绿点</b> = 仿真里插的那个孔，灰点 = 其余两个孔）。底边先对齐，再看顶面定转角。</li>
+        <li>两个基座上各有一个红十字。<b>红十字没落在基座上，说明头部相机被碰过</b>，叠加不准，要重新标定头部相机。</li>
+        <li>单目叠加在桌面高度最准（约 2–3 mm）。</li>
+      </ol>
+      <p class="muted">头部画面来自 franka 上的只读查看器 <code>cam_view.py</code>（:8090），本页不连机械臂、不发任何指令。投影用标定 v3.1 的头部相机（11-11 调整后）。</p>
+    </div>
+  </div>
+</div>
+<script src="layout_data.js"></script>
+<script src="placement.js"></script>
+<script>
+(function () {
+  const { cm, fmt, D } = window.PlacementUtil;
+  const P = D.plug;
+  const REAL_NOW = { charger: { x: [0.310, 0.398], y: [-0.343, -0.268] }, socket: { x: [0.310, 0.396], y: [0.258, 0.351] } };  // 右抓左插示教 p5–p95（插排 = 插孔位置）
+  const SIDE = { "R->L": { charger: -1, socket: 1 }, "L->R": { charger: 1, socket: -1 }, same_L: { charger: 1, socket: 1 }, same_R: { charger: -1, socket: -1 } };
+  const GIVER = { "R->L": "right", "L->R": "left" };
+  const rng = (a) => `${cm(a[0])} – ${cm(a[1])}`;
+  const yrng = (a) => `${fmt(a[0] * 100)} – ${fmt(a[1] * 100)}`;
+  window.PlacementPage({
+    defaultFilter: "R->L",
+    objs: ["charger", "socket"],
+    yawName: { charger: "转角", socket: "转角" },
+    regions(f) {
+      const R = [];
+      for (const obj of ["charger", "socket"]) {
+        const s = SIDE[f][obj], sp = P.spawn[obj];
+        R.push({ kind: "spawn", obj, x: sp.x, y: s > 0 ? sp.ay : [-sp.ay[1], -sp.ay[0]] });
+        if (f === "R->L") {
+          const c = P.core_RL[obj];
+          R.push({ kind: "core", obj, x: c.x, y: c.y, label: obj === "charger" ? "充电器" : "插排" });
+          R.push({ kind: "real", obj, x: REAL_NOW[obj].x, y: REAL_NOW[obj].y, label: obj === "charger" ? "真机现在·充电器" : "真机现在·插孔" });
+        }
+      }
+      return R;
+    },
+    layouts(f) {
+      return P.layouts.filter((L) => L.mode === f).map((L) => ({ id: L.id, ok: L.ok, objs: [["charger", L.charger], ["socket", L.socket, L.target_outlet]],
+        info: `<p class="muted">${L.src === "seed1" ? (L.ok === true ? "仿真（Astra + 学生）第一次成功" : L.ok === false ? "仿真第一次失败" : "仿真没跑过这个布局") : "官方 18 个评测布局之一"}。</p>` }));
+    },
+    demoPts(f) {
+      const g = GIVER[f]; if (!g) return [];
+      const Pt = [];
+      for (const d of P.demos.filter((d) => d.giver === g)) { Pt.push([d.g[0], d.g[1], "charger"]); Pt.push([d.i[0], d.i[1], "socket"]); }
+      return Pt;
+    },
+    counts(f, Ls) {
+      const n18 = Ls.filter((L) => L.id.startsWith("off18")).length, ns = Ls.filter((L) => L.id.startsWith("seed1")).length;
+      const ok = Ls.filter((L) => L.ok === true).length, run = Ls.filter((L) => L.ok !== null && L.ok !== undefined).length;
+      const g = GIVER[f], nd = g ? P.demos.filter((d) => d.giver === g).length : 0;
+      return `seed1 布局 ${ns} 个（仿真跑过 ${run} 个，第一次成功 ${ok} 个）+ 官方 18 个里有 ${n18} 个 · 官方示教 ${nd} 条是这种交接`;
+    },
+    rangesHtml(f) {
+      const sp = P.spawn, s = SIDE[f];
+      const sy = (sg, a) => (sg > 0 ? `+${cm(a[0])} – +${cm(a[1])}` : `−${cm(a[1])} – −${cm(a[0])}`);
+      let h = `<table><tr><th></th><th>x（前后）</th><th>y（左 + / 右 −）</th><th>转角</th></tr>`;
+      if (f === "R->L") {
+        const c = P.core_RL;
+        h += `<tr><td><span class="sw charger"></span><b>充电器</b> 推荐</td><td>${rng(c.charger.x)}</td><td>${yrng(c.charger.y)}</td><td>${fmt(c.charger.yaw_p5_p95[0], 0)}° ~ ${fmt(c.charger.yaw_p5_p95[1], 0)}°</td></tr>`;
+        h += `<tr><td><span class="sw socket"></span><b>插排</b> 推荐</td><td>${rng(c.socket.x)}</td><td>${yrng(c.socket.y)}</td><td>${fmt(c.socket.yaw_p5_p95[0], 0)}° ~ ${fmt(c.socket.yaw_p5_p95[1], 0)}°</td></tr>`;
+      }
+      h += `<tr><td class="muted">充电器 仿真采样框</td><td class="muted">${rng(sp.charger.x)}</td><td class="muted">${sy(s.charger, sp.charger.ay)}</td><td class="muted">±30°</td></tr>`;
+      h += `<tr><td class="muted">插排 仿真采样框</td><td class="muted">${rng(sp.socket.x)}</td><td class="muted">${sy(s.socket, sp.socket.ay)}</td><td class="muted">±30°</td></tr></table>`;
+      if (f === "R->L") h += `<p><b>和真机示教比：</b>示教时充电器在 x 31–40、y −34 – −27，几乎不转；仿真在 x 19–32、y −38 – −14，转 ±25°。
+        <b>充电器往机器人方向挪约 7–15 cm</b>，左右在 −38 – −14 之间铺开，并转起来。插排的前后、左右已经在范围内，<b>要加 ±25° 转角</b>，并换成仿真插排按原点摆。</p>`;
+      return h;
+    },
+  });
+})();
+</script>
+</body>
+</html>

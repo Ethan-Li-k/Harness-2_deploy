@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>robodojo 真机部署计划</title>
+<style>
+:root { --bg: #f5f6f4; --paper: #fff; --ink: #1d2421; --muted: #5d6762; --rule: #d9ddd9; --accent: #1f5c7a; }
+@media (prefers-color-scheme: dark) { :root { --bg: #141917; --paper: #1b211e; --ink: #e3e8e5; --muted: #9aa49f; --rule: #2f3733; --accent: #6db3d6; color-scheme: dark; } }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; line-height: 1.7; }
+.wrap { max-width: 720px; margin: 0 auto; padding: 40px 16px; }
+h1 { font-size: 26px; margin: 0 0 6px; }
+p { color: var(--muted); margin: 0 0 24px; }
+a.card { display: block; background: var(--paper); border: 1px solid var(--rule); padding: 16px 18px; margin-bottom: 12px; color: var(--ink); text-decoration: none; }
+a.card:hover, a.card:focus-visible { border-color: var(--accent); outline: none; }
+a.card b { color: var(--accent); font-size: 17px; }
+a.card span { display: block; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>robodojo 真机部署实验计划</h1>
+  <p>2026-11-14 · T028 · win/claude/bcd30546。布局范围从数采示教反推，没有上机验证。</p>
+  <a class="card" href="layouts3/"><b>三任务摆放引导：高成功率 layout（T049）</b><span>PlugCharger / InsertKey / FillEggHolder 一页切换：按真机成功 + 仿真排序，俯视图 + 头部相机实时叠加，T1 / T3 运行命令</span></a>
+  <a class="card" href="insertkey_deploy_plan.html"><b>InsertKey 学生 pi05 真机部署实验计划</b><span>示教钥匙在左臂正前方，官方布局在两臂之间；范围图、P0–P5 实验、补数据建议</span></a>
+  <a class="card" href="plugcharger_deploy_plan.html"><b>PlugCharger 学生 pi05 真机部署实验计划</b><span>示教只有 opposite 且很集中；官方 18 个布局分区、范围图、实验安排</span></a>
+  <a class="card" href="placement/index.html"><b>真机摆放引导（按仿真分布还原，T036）</b><span>InsertKey / PlugCharger：俯视坐标图 + 头部相机实时叠加目标轮廓</span></a>
+</div>
+</body>
+</html>
