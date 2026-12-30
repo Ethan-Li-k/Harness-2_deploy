@@ -1,0 +1,16 @@
+[submodule "arx-x5-teleop/examples/hardware/arx_x5/SDK/X5"]
+	path = arx-x5-teleop/examples/hardware/arx_x5/SDK/X5
+	url = https://github.com/ARXroboticsX/ARX5_beta.git
+
+[submodule "arx-x5-teleop/examples/hardware/yam/SDK/i2rt"]
+	path = arx-x5-teleop/examples/hardware/yam/SDK/i2rt
+	url = https://github.com/Noietch/i2rt.git
+
+[submodule "Robodojo/ref/repo/ARX5_beta"]
+	path = Robodojo/ref/repo/ARX5_beta
+	url = https://github.com/ARXroboticsX/ARX5_beta.git
+
+[submodule "Robodojo/ref/repo/PhysRSI-Eval-code"]
+	path = Robodojo/ref/repo/PhysRSI-Eval-code
+	url = https://github.com/PhysRSI-Eval/PhysRSI-Eval-code.git
+	branch = plug-charger-three-arm-sim-real-20261103
