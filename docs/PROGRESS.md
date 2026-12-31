@@ -21,4 +21,20 @@ ARX X5 工位的代码分散在 franka 上 7 个目录：`~/arx-x5-teleop`、`~/
 - 数据和代码分开存放：本仓库只放代码，数据仍在原位置的 `data/`、`runs/`。
 - 密钥和本机批准文件永远不进版本库。
 
-**提交**：快照 `558002c`（arx-x5-teleop）、`723c081`（Robodojo），subtree `6ebd516`、`202743e`，快照 `e18b0bb`（exact_deploy）、`2822613`（pear-arx）、`1ad5513`（pages / handover），文档与 submodule `6cf2bbb`。本条记录与 README 计数修正为本提交之后的下一个提交。
+**提交**（2026-12-31 改写作者后的 ID）：快照 `9e207a4`（arx-x5-teleop）、`07f201e`（Robodojo），subtree `b44dea7`、`2082e8b`，快照 `e2fe0b0`（exact_deploy）、`cfe735e`（pear-arx）、`90952d8`（pages / handover），文档与 submodule `7315d49`、`9e8e67d`。
+
+## 2026-12-31 推送到 GitHub，作者改为 Ethan_Li_k，README 增加使用方法
+
+**为什么改**
+用户要求推送到 `Ethan-Li-k/Harness-2_deploy`，作者署名 Ethan_Li_k，并在 README 里说明使用方法。
+
+**改了什么**
+- 仓库本地 `user.name` / `user.email` 设为 Ethan_Li_k。合并时新建的 10 个提交，作者和提交者都改成 Ethan_Li_k。上游和原仓库的 156 个历史提交保持原作者和原哈希不变。
+- README 新增第 0 节「使用方法」：克隆和 submodule、软链原路径、一次性安装（CAN、3 个 conda 环境、adb）、离线验证、开机流程、各用途的入口，以及注意事项。
+
+**遇到的问题**
+第一次用 `git filter-branch` 改写全部分支时，上游 EVA-CLIENT 里带 GPG 签名（GitHub 网页合并）的提交被去掉了签名，导致其后所有历史提交的哈希都变了。
+解决办法：回退后用 `-- main --not 968229b 1f99efa` 把改写范围限制在本次新建的提交上，然后核对原仓库 HEAD 仍是 main 的祖先，并且 156 个哈希不变。
+
+**以后如何避免**
+改写作者时只改写自己的提交范围（`--not <上游 HEAD>`）。改写前先建备份分支，改写后核对上游 HEAD 仍是祖先。

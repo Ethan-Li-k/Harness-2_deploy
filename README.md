@@ -8,6 +8,77 @@ ARX X5(2023 款)双臂工位的**遥操作、数据采集与真机部署**全套
 
 ---
 
+## 0. 使用方法
+
+前提：Ubuntu 20.04（RT 内核）、Anaconda 装在 `~/anaconda3`、两台 ARX X5 2023 款、两个 USB2CAN 适配器、三台相机（型号见 [`docs/COMMANDS.md`](docs/COMMANDS.md#硬件)）。
+推理服务（学生策略、KPNet、pi05、EXACT、PEAR）运行在远端 GPU 服务器上，不在本仓库，通过 `ssh -L` 隧道连接。
+
+### 0.1 获取代码
+
+```bash
+cd ~
+git clone https://github.com/Ethan-Li-k/Harness-2_deploy.git
+cd Harness-2_deploy
+git submodule update --init Robodojo/ref/repo/ARX5_beta Robodojo/ref/repo/PhysRSI-Eval-code   # ARX SDK + PhysRSI-Eval
+```
+
+脚本里写的是原来的绝对路径（`~/arx-x5-teleop`、`~/Robodojo`、`~/exact_deploy` …），原因见第 4 节。在新机器上把这些路径软链到本仓库：
+
+```bash
+for d in arx-x5-teleop Robodojo exact_deploy robodojo_pages robodojo_pages_srv; do
+  [ -e ~/$d ] && echo "跳过：~/$d 已存在" || ln -s ~/Harness-2_deploy/$d ~/$d
+done
+```
+
+### 0.2 一次性安装
+
+| 步骤 | 命令 | 说明 |
+|---|---|---|
+| CAN（需要 sudo） | `sudo bash ~/Robodojo/scripts/setup_arx_can.sh` | 安装 can-utils，按适配器序列号写 udev 规则（`/dev/arxcan1` 左、`/dev/arxcan3` 右）。**换了适配器要先改脚本里的序列号** |
+| SDK / 相机环境 `arx5` | 见 [`Robodojo/CLAUDE.md`](Robodojo/CLAUDE.md) 里「Python 环境」一节的 4 条命令 | Python 3.12，numpy、pin、ruckig、pyrealsense2、pyorbbecsdk2 |
+| 遥操作环境 `eva-teleop` | `bash ~/arx-x5-teleop/robodojo/setup_env.sh` | Python 3.11，按 `requirements-main.lock` 安装 |
+| 硬件节点环境 `eva-x5` | `bash ~/arx-x5-teleop/robodojo/setup_hw_env.sh` | Python 3.12（ARX SDK 的 `.so` 只支持 cp312）|
+| adb（PICO 头显） | `sudo apt install -y adb` | |
+
+所有环境都设置了 `PYTHONNOUSERSITE=1`，不要往 base 或 `~/.local` 里装包。
+
+### 0.3 离线验证（不连硬件）
+
+```bash
+bash ~/arx-x5-teleop/robodojo/verify.sh                         # EVA + 工位适配，约 3 分钟
+cd ~/Robodojo && conda activate arx5
+python -m unittest physrsi_real.test_safety && python -m physrsi_real.test_offline
+bash ~/arx-x5-teleop/robodojo/start_stack.sh fake               # 模拟遥操作：浏览器打开 http://127.0.0.1:8080
+```
+
+### 0.4 每次开机（人在现场）
+
+1. 看实物：两臂都在折叠零位、J1 朝前，1.5 m 内无人，急停在手边，然后上电。
+2. `bash ~/Robodojo/scripts/boot.sh`：拉起 CAN 并自检，不会让臂动。
+3. `bash ~/arx-x5-teleop/robodojo/check_hw.sh`：检查 CAN、相机、硬件节点、EVA、PICO 的连接，失败项会给出处理命令。
+4. 第一次使用时，对每只臂执行只读检查：`PYTHONNOUSERSITE=1 ~/anaconda3/envs/eva-x5/bin/python ~/Robodojo/scripts/arx_readonly_check.py --port can1`（can3 同样做一次），并对照实物确认读数。
+
+### 0.5 选择用途
+
+| 用途 | 入口 | 详细文档 |
+|---|---|---|
+| VR 遥操作 + 数据采集 | `bash robodojo/start_real.sh` → 头显 ENTER MR → EVA 中选 COLLECT | [`arx-x5-teleop/robodojo/README.md`](arx-x5-teleop/robodojo/README.md) |
+| 学生策略 + KPNet 插充电器 | `bash robodojo/sim2real_run.sh up / lock / all` | [`STUDENT_REAL_TEST.md`](arx-x5-teleop/robodojo/STUDENT_REAL_TEST.md)、[交接文档](handover/项目进度总结_交接_20261111.md) |
+| 固定阶段流水线 | `bash robodojo/pipeline_run.sh --plan / --preflight / 运行` | `arx-x5-teleop/robodojo/pipeline/run.py` 文件头 |
+| zs 试验卡（全程 pi05 等） | `bash robodojo/zs/approve_safety.sh` → `go.sh --preflight` → `go.sh` | [`zs/README.md`](arx-x5-teleop/robodojo/zs/README.md) |
+| EXACT 策略 | `bash ~/exact_deploy/run_b0.sh tunnel-up / probe / dry / run` | 各 `run_*.sh` 文件头 |
+| PEAR（VLM 策略） | 需要上游完整仓库 | [`pear-arx/DEPLOY_TEST.md`](pear-arx/DEPLOY_TEST.md) |
+
+以上命令都在 `~/arx-x5-teleop` 下执行（EXACT 除外）。所有命令汇总在 [`docs/COMMANDS.md`](docs/COMMANDS.md)。注意三点：
+
+- 硬件节点是唯一连接 CAN 的进程。EVA 和各部署客户端都通过它下发指令，**同一时间只能运行一个客户端**，运行部署前先 `bash robodojo/stop_stack.sh` 停掉 EVA。
+- 运行 zs 之前，每台机器都要由人执行一次 `approve_safety.sh`，生成本机的 `safety.approved`（这个文件不进版本库）。
+- EXACT 的隧道私钥没有放进仓库，要放在 `~/exact_deploy/keys/b0_tunnel_ed25519`（也可以用环境变量 `B0_KEY` 指定）。
+
+结束：先在 EVA 里 HOME，再运行 `bash robodojo/stop_real.sh`。出现异常时**先断电**，再查原因。
+
+---
+
 ## 1. 目录与来源
 
 | 目录 | 原位置 | 作用 | 历史 |
@@ -94,7 +165,7 @@ ARX X5(2023 款)双臂工位的**遥操作、数据采集与真机部署**全套
 ## 4. 路径依赖（重要）
 
 代码没有改动，脚本里仍然写着原来的绝对路径，例如 `~/Robodojo/...`、`$HOME/exact_deploy`、`$HOME/pear-arx`、`ARX_ROBODOJO=~/arx-x5-teleop/robodojo`，以及 conda 环境 `eva-teleop` / `eva-x5` / `arx5`。
-本仓库的一级目录名与原目录名相同。在另一台机器上使用时，可以把 `~/<目录名>` 软链到本仓库对应子目录；在 franka 上原目录仍然有效，不需要改动。
+本仓库的一级目录名与原目录名相同。在另一台机器上使用时，按 0.1 节把 `~/<目录名>` 软链到本仓库对应子目录；在 franka 上原目录仍然有效，不需要改动。
 
 `arx-x5-teleop/.gitmodules` 是原仓库的文件，原样保留；本仓库根目录的 [`.gitmodules`](.gitmodules) 是加上前缀后实际生效的版本，另外加了 `Robodojo/ref/repo/` 下的两个外部仓库。
 
